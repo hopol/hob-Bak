@@ -1,5 +1,6 @@
 // 对话里的 markdown 渲染；原始 HTML 不进入 DOM。
 import { t } from "../../shared/i18n.ts";
+import { isMentionNameContinuation, isMentionPrefixBoundary } from "../../shared/mention.ts";
 import { Marked } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
 import type katex from "katex";
@@ -13,10 +14,30 @@ function escapeHtml(s: string): string {
 type Katex = typeof katex;
 let math: Katex | undefined;
 let loading: Promise<void> | undefined;
+let highlightFn: ((code: string, lang: string) => string | null) | undefined;
+let highlightLoading: Promise<void> | undefined;
 
 /** 只有遇到公式定界符时加载公式引擎和本地字体。 */
 export function loadMath(): Promise<void> {
   return loading ??= import("./math.ts").then((module) => { math = module.default; });
+}
+
+/** 只有遇到带语言标记的代码块时异步加载高亮引擎，不影响首屏。 */
+export function loadHighlight(): Promise<void> {
+  return highlightLoading ??= import("./highlight.ts").then((module) => {
+    highlightFn = module.highlightCode;
+  }).catch((error) => {
+    highlightLoading = undefined;
+    throw error;
+  });
+}
+
+export function isHighlightLoaded(): boolean {
+  return Boolean(highlightFn);
+}
+
+export function hasCode(text: string): boolean {
+  return /^[ \t]*(?:`{3,}|~{3,})[ \t]*[A-Za-z0-9_+#.-]+/m.test(text);
 }
 
 export function hasMath(text: string): boolean {
@@ -99,7 +120,10 @@ const markdown = new Marked({
     code(token) {
       const lang = token.lang?.trim().split(/\s+/)[0] ?? "";
       const head = lang ? `<div class="code-head">${escapeHtml(lang)}</div>` : "";
-      return `<div class="code-block">${head}<button type="button" class="code-copy" aria-label="${t("复制代码")}" title="${t("复制代码")}">${iconSvg("copy", 15)}</button><pre><code>${escapeHtml(token.text)}\n</code></pre></div>`;
+      const highlighted = lang && highlightFn ? highlightFn(token.text, lang) : null;
+      const body = highlighted ?? escapeHtml(token.text);
+      const cls = highlighted ? ' class="hljs"' : "";
+      return `<div class="code-block">${head}<button type="button" class="code-copy" aria-label="${t("复制代码")}" title="${t("复制代码")}">${iconSvg("copy", 15)}</button><pre><code${cls}>${body}\n</code></pre></div>`;
     },
   },
 });
@@ -109,13 +133,26 @@ markdown.use(markedCjkFriendly());
 const SAFE_HREF = /^(https?:|mailto:|\/|#|\.)/i;
 // 页面路由都在 hash 里，站内没有别的路径：/ 开头（不是 //、/api/）的链接是服务器上的文件，点开走文件预览
 const FILE_HREF = /^\/(?!\/|api\/)/;
+
+function enhanceLinks(html: string): string {
+  return html
+    .replace(/<a href="([^"]*)"/g, (_m, href: string) =>
+      parseKnowledgeLink(href) ? `<a class="knowledge-citation" href="${href}"` : FILE_HREF.test(href.trim()) ? `<a class="file-link" href="${href}"` : SAFE_HREF.test(href.trim()) ? `<a target="_blank" rel="noreferrer" href="${href}"` : "<a",
+    )
+    .replace(/(<a class="knowledge-citation"[^>]*>)/g, `$1${iconSvg("doc", 13)}`)
+    // 模型常照着附带资料的格式把出处写在括号里；标签本身已经够醒目，括号去掉
+    .replace(/[（(]\s*(<a class="knowledge-citation"[^>]*>[\s\S]*?<\/a>)\s*[）)]/g, "$1");
+}
+
+/** 渲染卡片副标题等单行/行内 Markdown（保留粗体、行内代码与链接，不包裹外层 p）。 */
+export function renderInlineMarkdown(text: string): string {
+  const html = markdown.parseInline(text, { async: false, gfm: true, breaks: true }) as string;
+  return enhanceLinks(html);
+}
+
 export function renderMarkdown(text: string, mentions?: string[]): string {
   const html = markdown.parse(text, { async: false, gfm: true, breaks: true }) as string;
-  const linked = html.replace(/<a href="([^"]*)"/g, (_m, href: string) =>
-    parseKnowledgeLink(href) ? `<a class="knowledge-citation" href="${href}"` : FILE_HREF.test(href.trim()) ? `<a class="file-link" href="${href}"` : SAFE_HREF.test(href.trim()) ? `<a target="_blank" rel="noreferrer" href="${href}"` : "<a",
-  ).replace(/(<a class="knowledge-citation"[^>]*>)/g, `$1${iconSvg("doc", 13)}`)
-    // 模型常照着附带资料的格式把出处写在括号里；标签本身已经够醒目，括号去掉
-    .replace(/[（(]\s*(<a class="knowledge-citation"[^>]*>[\s\S]*?<\/a>)\s*[）)]/g, "$1")
+  const linked = enhanceLinks(html)
     // 表格套一层：比栏宽时在框里左右滑，不把列挤成一字一行
     .replace(/<table>/g, '<div class="md-table"><table>').replace(/<\/table>/g, "</table></div>");
   return mentions?.length ? markMentions(linked, mentions) : linked;
@@ -137,9 +174,9 @@ function markMentions(html: string, mentions: string[]): string {
       const tag = html.slice(i, close + 1);
       out.push(tag);
       i = close + 1;
-      const code = /^<(code|pre)[\s>]/i.exec(tag);
-      if (code) {
-        const end = html.indexOf(`</${code[1]}`, i);
+      const skip = /^<(code|pre|a)[\s>]/i.exec(tag);
+      if (skip) {
+        const end = html.indexOf(`</${skip[1]}`, i);
         const stop = end < 0 ? html.length : end;
         out.push(html.slice(i, stop));
         i = stop;
@@ -158,10 +195,17 @@ function markedText(text: string, names: string[]): string {
   let out = "";
   let i = 0;
   while (i < text.length) {
-    const name = text[i] === "@" ? names.find((candidate) => text.startsWith(escapeHtml(candidate), i + 1)) : undefined;
+    const ch = text[i];
+    const name = (ch === "@" || ch === "＠") && isMentionPrefixBoundary(text[i - 1])
+      ? names.find((candidate) => {
+          const escaped = escapeHtml(candidate);
+          return text.startsWith(escaped, i + 1) && !isMentionNameContinuation(candidate, text[i + 1 + escaped.length]);
+        })
+      : undefined;
     if (name) {
-      out += `<span class="at">@${escapeHtml(name)}</span>`;
-      i += 1 + escapeHtml(name).length;
+      const escaped = escapeHtml(name);
+      out += `<span class="at">${ch}${escaped}</span>`;
+      i += 1 + escaped.length;
       continue;
     }
     out += text[i++];

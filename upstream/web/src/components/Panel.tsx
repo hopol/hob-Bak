@@ -1,6 +1,7 @@
 // 右栏：进行中的任务 + 定时任务列表 / 定时任务编辑 / 助手设置 / 应用设置。
-import { t } from "../../../shared/i18n.ts";
+import { currentLocale, t } from "../../../shared/i18n.ts";
 import { Select } from "./Select.tsx";
+import { DialogShell } from "./DialogShell.tsx";
 import { DelayedText, Empty } from "./Empty.tsx";
 import { SaveMessage, useSaveMessage } from "./SaveMessage.tsx";
 import { DetailRow } from "./DetailRow.tsx";
@@ -10,25 +11,32 @@ import { useMenu } from "./use-menu.ts";
 import { skillUsage } from "../skill-usage.ts";
 import { skillOriginText } from "../skill-origin.ts";
 import { commandSummary } from "../../../shared/command.ts";
-import type { PluginView, ActivityLine, Assistant, CustomProp, GroupSummary, ModelInfo, ModelsView, Routine, Rule, ThinkingLevel } from "../../../shared/types.ts";
+import type { PluginView, ActivityLine, Assistant, AssistantTopicSummary, EffectiveRule, Face, GroupSummary, LookPatch, ModelInfo, ModelsView, Routine, Rule, ThinkingLevel } from "../../../shared/types.ts";
 import { Icon } from "../icons.tsx";
 import { BrandIcon, brandForRef } from "../brand-icons.tsx";
 import { assistantStatus, followingModel, formatNext, nextRoutine, sidebarJobs } from "../sidebar-data.ts";
 import { PanelRootDetails } from "./PanelRootDetails.tsx";
 import { PluginIcon } from "./Plugins.tsx";
 import { fitThinking, rosterOptions } from "../model-list.ts";
-import { COLOR_IDS, COLORS, customSprite, parseSprite, PROP_IDS, PROPS, spriteId } from "../../../shared/sprites.ts";
+import { COLOR_IDS, COLORS, parseSprite } from "../../../shared/sprites.ts";
+import { PRESET_FACES, faceSprite } from "../../../shared/faces.ts";
+import { lookOf } from "../../../shared/look.ts";
+import { avatarName, canGenerateAvatars, characterForFace, getAvatarSeries, type AvatarSeries } from "../../../shared/avatar-series.ts";
 import { Avatar } from "../sprites.tsx";
 import { useLeave } from "../motion.ts";
 import { useDesktopScreens } from "../desktop-screens.ts";
 import {
+  addAssistantTopicRule,
   addRule,
   archiveGroup,
+  assistantSessionKey,
   backPanel,
   changeAssistantSkill,
   createRoutine,
+  deleteAssistantTopicRule,
   deleteRule,
   deleteRoutine,
+  enableAssistantTopics,
   jumpToJob,
   jumpToDelegation,
   loadPlugins,
@@ -36,6 +44,7 @@ import {
   loadModels,
   loadKnowledge,
   loadAssistantSkills,
+  loadAssistantTopicConfig,
   loadGroupProfile,
   openKnowledge,
   openFilePreview,
@@ -47,28 +56,44 @@ import {
   openJobs,
   openNewRoutine,
   openRoutine,
+  openSidebarPage,
   patchAssistant,
+  patchAssistantTopicConfig,
   patchGroup,
   patchGroupMemberModels,
+  resetAssistantTopicRule,
+  resetGroupRule,
   setNotice,
+  updateAssistantTopicRule,
   updateRule,
   runRoutine,
   saveRoutine,
+  openAssistantField,
+  openAssistantPick,
+  deleteAssistantFace,
+  createAssistantFace,
+  designAvatarSeries,
   showNowWide,
   setNowWide,
   toggleNowWide,
   useApp,
+  subscribeEvents,
+  writeAssistantLook,
+  type AssistantField,
+  type AssistantPick,
   type PanelPage,
 } from "../store.ts";
 import { cronText, fmtElapsed, fmtWhen, parseCron, routineRunUsage, scheduleCron, timePointText, WEEK, type Schedule } from "../util.ts";
 import { CollapsePanelButton, PanelHead } from "./PanelHead.tsx";
 import { Disclosure } from "./Disclosure.tsx";
-import { panelAssistant, panelDesk } from "../panel-stack.ts";
+import { desktopUserWhere, panelAssistant, panelDesk } from "../panel-stack.ts";
+import { AttrAction, AttrEditor, AttrRow, AttrText, AttrToggle, PickRow, firstLine } from "./AssistantRows.tsx";
 import { DesktopWakeTracker } from "../desktop-wake.ts";
 import { DELEGATION_STATUS, JOB_STATUS, StatusTag, jobStatusIcon } from "./status-meta.tsx";
 import { GroupCluster, membersOf } from "./Groups.tsx";
 import { PlaceJobs, TopicClose } from "./Topics.tsx";
 import { topicsOf } from "../topics.ts";
+import { isFollowUpRoutine } from "../../../shared/proactive.ts";
 
 // noVNC 要顶层 await，单独分包按需加载
 const DesktopMini = lazy(() => import("./DesktopView.tsx").then((m) => ({ default: m.DesktopMini })));
@@ -86,6 +111,19 @@ export function activityParts(line: ActivityLine): [string, string] {
   return [verbLabel(line.verb), line.verb === "跑" ? commandSummary(line.text) : line.text];
 }
 
+/** 长文本编辑页的标题。 */
+function assistantFieldTitle(field: AssistantField): string {
+  return field === "dutyLong" ? t("详细职责") : t("补充提示词");
+}
+
+/** 选择类属性点开后那一层的标题。 */
+function assistantPickTitle(field: AssistantPick): string {
+  if (field === "conversationModel") return t("对话模型");
+  if (field === "workModel") return t("默认任务模型");
+  if (field === "allowed") return t("可分派的模型");
+  return t("代表色");
+}
+
 export function Panel({ mobile = false, page }: { mobile?: boolean; page?: PanelPage | null }) {
   const s = useApp();
   const top = page === undefined ? s.panelStack.at(-1) : page;
@@ -94,18 +132,24 @@ export function Panel({ mobile = false, page }: { mobile?: boolean; page?: Panel
   const member = panel.kind === "member";
   const kind = member ? "now" : panel.kind;
   // 选中群时右栏的根页是群信息（推进了成员页时除外）
+  const memberOpen = s.panelStack.some((item) => item.kind === "member");
   const group = s.gsel && !member ? s.groups.find((g) => g.id === s.gsel) : undefined;
-  const groupScope = "groupId" in panel && (panel.kind === "routines" || panel.kind === "skills" || panel.kind === "rules" || panel.kind === "newRoutine") ? panel.groupId : undefined;
+  const scopedPanel = panel.kind === "routines" || panel.kind === "skills" || panel.kind === "rules" || panel.kind === "topicRules" || panel.kind === "topicModels" || panel.kind === "newRoutine";
+  const groupScope = scopedPanel ? (("groupId" in panel ? panel.groupId : undefined) ?? (!memberOpen ? s.gsel ?? undefined : undefined)) : undefined;
+  const assistantTopic = !group && !member && s.sel && s.tsel ? (s.assistantTopics ?? []).find((item) => item.id === s.tsel && item.assistantId === s.sel) : undefined;
+  const topicScope = panel.kind === "routines" || panel.kind === "topicRules" || panel.kind === "topicModels" || panel.kind === "newRoutine"
+    ? (("topicId" in panel ? panel.topicId : undefined) ?? (!group && !memberOpen ? s.tsel ?? undefined : undefined))
+    : undefined;
   const [rootScrolled, setRootScrolled] = useState(false);
   const selectedAssistant = s.profiles[panelAssistant(s.panelStack, s.sel)]?.assistant ?? s.assistants.find((a) => a.id === (panelAssistant(s.panelStack, s.sel)));
   const desktop = useDesktopScreens();
-  const focus = !mobile && kind === "now" && s.nowWide && panelDesk(s.panelStack, s.sel, s.gsel, s.groups, desktop).running;
-  useEffect(() => setRootScrolled(false), [s.sel, s.gsel]);
-  const title = panel.kind === "routine" ? s.routines.find((r) => r.id === panel.id)?.name ?? t("定时任务") : kind === "newRoutine" ? t("新建定时任务") : kind === "routines" ? t("定时任务") : kind === "skills" ? t("技能") : kind === "knowledge" ? t("知识库") : kind === "rules" ? t("执行前确认") : kind === "now" ? "" : kind === "groupSettings" ? t("编辑群") : t("编辑助手");
+  const focus = !mobile && kind === "now" && s.nowWide && panelDesk(s.panelStack, s.sel, s.gsel, s.groups, desktop, s.tsel ? { topicId: s.tsel } : undefined, Boolean(!s.gsel && !s.tsel && selectedAssistant?.topics)).running;
+  useEffect(() => setRootScrolled(false), [s.sel, s.gsel, s.tsel]);
+  const title = panel.kind === "routine" ? s.routines.find((r) => r.id === panel.id)?.name ?? t("定时任务") : panel.kind === "assistantField" ? assistantFieldTitle(panel.field) : panel.kind === "assistantPick" ? assistantPickTitle(panel.field) : kind === "newRoutine" ? t("新建定时任务") : kind === "routines" ? t("定时任务") : kind === "skills" ? t("技能") : kind === "knowledge" ? t("知识库") : kind === "rules" || kind === "topicRules" ? t("规则") : kind === "topicModels" ? t("模型") : kind === "now" ? "" : kind === "groupSettings" ? t("编辑群") : t("编辑助手");
   return (
     <aside className={`panel${focus ? " desktop-focus" : ""}`} onScroll={(event) => { if (kind === "now") { const card = event.currentTarget.querySelector(".sidebar-card"); const head = event.currentTarget.querySelector(".phead"); setRootScrolled(!!card && !!head && card.getBoundingClientRect().bottom <= head.getBoundingClientRect().bottom); } }}>
-      {!focus ? <PanelHead className="phead" root={kind === "now" && !member} close={false} title={<span className="t">{kind === "now" && !group && !focus && rootScrolled && selectedAssistant ? <span className="sidebar-head-identity"><Avatar sprite={selectedAssistant.sprite} prop={selectedAssistant.prop} size={24} />{selectedAssistant.name}</span> : title}</span>}>
-        {kind === "now" && !group ? <button className="hob-icon-btn" title={t("编辑助手")} onClick={openAssistantPanel}><Icon name="edit" size={17} /></button> : null}
+      {!focus ? <PanelHead className="phead" root={kind === "now" && !member} close={false} title={<span className="t">{kind === "now" && !group && !focus && rootScrolled && selectedAssistant ? <span className="sidebar-head-identity"><Avatar assistantId={selectedAssistant.id} sprite={selectedAssistant.sprite} size={24} />{selectedAssistant.name}</span> : title}</span>}>
+        {kind === "now" && !group && !assistantTopic ? <button className="hob-icon-btn" title={t("编辑助手")} onClick={openAssistantPanel}><Icon name="edit" size={17} /></button> : null}
         {kind === "now" && group ? <button className="hob-icon-btn" title={t("编辑群")} onClick={() => openGroupSettings(group.parentId ?? group.id)}><Icon name="edit" size={17} /></button> : null}
         {kind === "routines" ? <button className="hob-icon-btn" title={t("新建定时任务")} onClick={openNewRoutine}><Icon name="plus" size={17} /></button> : null}
         {panel.kind === "routine" ? <button className="hob-btn hob-btn-primary hob-btn-compact" onClick={() => void runRoutine(panel.id)}>{t("立即运行")}</button> : null}
@@ -114,42 +158,74 @@ export function Panel({ mobile = false, page }: { mobile?: boolean; page?: Panel
         {kind === "routine" ? (
           <RoutineEditor key={panel.kind === "routine" ? panel.id : ""} id={panel.kind === "routine" ? panel.id : ""} />
         ) : kind === "newRoutine" ? (
-          <NewRoutine groupId={groupScope} />
+          <NewRoutine groupId={groupScope} topicId={topicScope} />
         ) : panel.kind === "groupSettings" ? (
           <GroupSettings id={panel.id} />
         ) : kind === "assistant" ? (
           <AssistantSettings key={panelAssistant(s.panelStack, s.sel)} />
-        ) : kind === "routines" ? <RoutineList groupId={groupScope} /> : kind === "skills" ? <AssistantSkills aid={groupScope ?? panelAssistant(s.panelStack, s.sel)} /> : kind === "knowledge" ? <AssistantKnowledge aid={panelAssistant(s.panelStack, s.sel)} /> : kind === "rules" ? <AssistantRules aid={groupScope ?? panelAssistant(s.panelStack, s.sel)} group={!!groupScope} /> : group && !focus ? (
+        ) : panel.kind === "assistantField" ? (
+          <AssistantFieldPage field={panel.field} />
+        ) : panel.kind === "assistantPick" ? (
+          <AssistantPickPage field={panel.field} />
+        ) : kind === "routines" ? <RoutineList groupId={groupScope} topicId={topicScope} /> : kind === "skills" ? <AssistantSkills aid={groupScope ?? panelAssistant(s.panelStack, s.sel)} /> : kind === "knowledge" ? <AssistantKnowledge aid={panelAssistant(s.panelStack, s.sel)} /> : kind === "rules" ? <AssistantRules aid={groupScope ?? panelAssistant(s.panelStack, s.sel)} group={!!groupScope} /> : kind === "topicRules" ? <TopicRules groupId={groupScope} assistantId={groupScope ? undefined : panelAssistant(s.panelStack, s.sel)} topicId={groupScope ? undefined : topicScope} /> : kind === "topicModels" ? <TopicModels groupId={groupScope} assistantId={groupScope ? undefined : panelAssistant(s.panelStack, s.sel)} topicId={groupScope ? undefined : topicScope} /> : group && !focus ? (
           group.parentId ? <><GroupPanel mobile={mobile} g={s.groups.find((g) => g.id === group.parentId) ?? group} topic={group} /><TopicClose topic={group} /></> : <GroupPanel mobile={mobile} g={group} />
         ) : (
-          <PanelNow mobile={mobile} focus={focus}>{(desktopRow) => <>{!focus && member && s.gsel ? <GroupMemberModels aid={panelAssistant(s.panelStack, s.sel)} groupId={s.gsel} /> : null}{!focus ? <PanelRootDetails desktopRow={desktopRow} /> : null}</>}</PanelNow>
+          <>
+            <PanelNow mobile={mobile} focus={focus} topic={assistantTopic}>{(desktopRow) => <>{!focus && member && s.gsel ? <GroupMemberModels aid={panelAssistant(s.panelStack, s.sel)} groupId={s.gsel} /> : null}{!focus ? <PanelRootDetails topicId={assistantTopic?.id} desktopRow={desktopRow} modelsRow={assistantTopic ? <TopicModelsRow assistantId={assistantTopic.assistantId} topic={assistantTopic} /> : undefined} exportable={!member} /> : null}</>}</PanelNow>
+            {!focus && assistantTopic ? <TopicClose topic={assistantTopic} /> : null}
+          </>
         )}
       </div>
     </aside>
   );
 }
 
+function TopicModelsRow({ assistantId, topic }: { assistantId: string; topic: AssistantTopicSummary }) {
+  const s = useApp();
+  const config = s.assistantTopicConfigs?.[assistantSessionKey(assistantId, topic.id)];
+  const hasOverrides = config?.value
+    ? config.value.models.conversation.source === "topic" || config.value.models.work.source === "topic"
+    : Boolean(topic.overrides?.models?.conversation || topic.overrides?.models?.work);
+  return (
+    <button onClick={() => openSidebarPage("topicModels", undefined, topic.id)}>
+      <Icon name="layers" size={15} />
+      <span>{t("模型")}</span>
+      <small>{hasOverrides ? t("本话题") : t("跟随助手")}</small>
+      <b>›</b>
+    </button>
+  );
+}
+
 /**
- * 右栏：群信息——群头像和名字、群主和人数、状态、负责什么、成员（空闲 / 在办几件）、添加成员、结束这个群。
+ * 右栏：群信息——群头像和名字、群主和人数、状态、负责什么、成员（任务模型下拉 + 头像忙碌点）、添加成员、结束这个群（话题为关闭这个话题）。
  * 成员的「设为群主 / 移出群」在成员行右边的 ⋯ 里（手机上一直看得见，桌面上悬停才出现）。
  */
 function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummary; mobile: boolean }) {
   const s = useApp();
   const members = membersOf(g, s.assistants);
   const owner = members.find((m) => m.id === g.ownerId);
-  // 群的事连同各话题一起算：成员在哪个话题里做事，群信息里都看得到
-  const places = [g, ...topicsOf(s.groups, g.id)];
+  const target = topic ?? g;
+  const places = topic ? [topic] : [g, ...topicsOf(s.groups, g.id)];
   const ids = places.map((place) => place.id);
   const busy = new Set(places.flatMap((place) => place.busy));
   const jobs = Object.values(s.jobs);
   const doing = (id: string) => jobs.filter((job) => job.groupId && ids.includes(job.groupId) && job.assistantId === id && (job.status === "running" || job.status === "queued" || job.status === "waiting")).length;
   const [adding, setAdding] = useState(false);
   const [ending, setEnding] = useState(false);
+  const [view, setView] = useState<ModelsView | null>(null);
+  const [memberModelError, setMemberModelError] = useState("");
+  useEffect(() => { void loadModels().then(setView); }, []);
+  useEffect(() => { setMemberModelError(""); }, [target.id]);
   const menu = useMenu();
   const replyMenu = useMenu();
   const picked = menu.menu ? s.assistants.find((a) => a.id === menu.menu!.id) : undefined;
-  const target = topic ?? g;
+  const resolved = s.groupProfiles[target.id];
+  const settings = s.settings.settings.models;
+  const modelNameOf = (ref: string) => view?.models.find((model) => model.ref === ref)?.name ?? ref;
   const replyMode = target.replyMode ?? "owner";
+  const replyIsTopic = Boolean(topic && (resolved?.value?.replyMode ? resolved.value.replyMode.source === "topic" : topic.overrides?.replyMode !== undefined));
+  const replyLabel = replyMode === "all" ? t("全员回应") : t("群主回应");
+  const groupReplyLabel = (g.replyMode ?? "owner") === "all" ? t("全员回应") : t("群主回应");
 
   const change = async (patch: { ownerId?: string; members?: string[] }) => {
     const failure = await patchGroup(g.id, patch);
@@ -157,10 +233,21 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
     return !failure;
   };
 
-  const changeReplyMode = async (mode: "owner" | "all") => {
+  const changeReplyMode = async (mode: "owner" | "all" | null) => {
     const failure = await patchGroup(target.id, { replyMode: mode });
     if (failure) setNotice(t("保存失败：{error}", { error: failure }));
   };
+
+  const hasTopicModelOverrides = Boolean(
+    topic && (
+      resolved?.value?.models?.conversation.source === "topic" ||
+      resolved?.value?.models?.work.source === "topic" ||
+      Object.values(resolved?.value?.memberModels ?? {}).some((item) => item.work.source === "topicMember") ||
+      topic.overrides?.models?.conversation ||
+      topic.overrides?.models?.work ||
+      Object.keys(topic.overrides?.memberModels ?? {}).length > 0
+    ),
+  );
 
   return (
     <>
@@ -168,8 +255,8 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
         <div className="sidebar-identity">
           <GroupCluster g={g} assistants={s.assistants} size={44} />
           <span>
-            <strong>{g.name}</strong>
-            <small>{t("群主 · {name} · {n} 位成员", { name: owner?.name ?? g.ownerId, n: g.members.length })}</small>
+            <strong>{topic ? topic.name : g.name}</strong>
+            <small>{topic ? t("群「{group}」· 群主 · {name} · {n} 位成员", { group: g.name, name: owner?.name ?? g.ownerId, n: g.members.length }) : t("群主 · {name} · {n} 位成员", { name: owner?.name ?? g.ownerId, n: g.members.length })}</small>
           </span>
           <em className={busy.size ? "active" : ""}><span key={busy.size ? "busy" : "idle"}>{busy.size ? t("执行中") : t("空闲")}</span></em>
         </div>
@@ -185,40 +272,107 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
         ) : null}
       </div>
 
-      <PanelNow mobile={mobile} focus={false} deskOnly />
-
-      <PanelRootDetails
-        groupId={g.id}
-        part="info"
-        replyModeRow={(
-          <button
-            type="button"
-            aria-haspopup="menu"
-            aria-expanded={replyMenu.menu !== null}
-            onClick={(event) => replyMenu.toggle("replyMode", event.currentTarget)}
-          >
-            <Icon name="reply" size={15} />
-            <span>{t("没点名时")}</span>
-            <small>{replyMode === "all" ? t("全员回应") : t("群主回应")}</small>
-            <b>›</b>
-          </button>
+      <PanelNow mobile={mobile} focus={false} deskOnly>
+        {(desktopRow) => (
+          <PanelRootDetails
+            groupId={target.id}
+            part="info"
+            desktopRow={desktopRow}
+            exportable
+            modelsRow={topic ? (
+              <button onClick={() => openSidebarPage("topicModels", target.id)}>
+                <Icon name="layers" size={15} />
+                <span>{t("模型")}</span>
+                <small>{hasTopicModelOverrides ? t("本话题") : t("跟随群")}</small>
+                <b>›</b>
+              </button>
+            ) : undefined}
+            replyModeRow={(
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={replyMenu.menu !== null}
+                onClick={(event) => replyMenu.toggle("replyMode", event.currentTarget)}
+              >
+                <Icon name="reply" size={15} />
+                <span>{t("没点名时")}</span>
+                <small>{topic ? (replyIsTopic ? t("本话题 · {mode}", { mode: replyLabel }) : t("跟随群 · {mode}", { mode: replyLabel })) : replyLabel}</small>
+                <b>›</b>
+              </button>
+            )}
+          />
         )}
-      />
+      </PanelNow>
 
-      <PlaceJobs ids={ids} />
+      <PlaceJobs ids={ids} where={!topic} />
 
       <div className="group-card gmembers">
-        <span className="gm-title">{t("成员")}</span>
+        {topic ? (
+          <div className="gm-head">
+            <span className="gm-title">{t("成员")}</span>
+            <small>{t("成员随群")}</small>
+          </div>
+        ) : <span className="gm-title">{t("成员")}</span>}
         {members.map((m) => {
           const count = doing(m.id);
+          const speaking = busy.has(m.id);
+          const statusText = count ? t("进行中 {n}", { n: count }) : speaking ? t("正在发言") : "";
+          const effective = resolved?.value?.memberModels[m.id]?.work;
+          const isOwnOverride = effective?.source === (topic ? "topicMember" : "member");
+          const inherited = effective?.inherited;
+          const follow = inherited ? followingModel(inherited.source, modelNameOf(inherited.pick.ref)) : undefined;
+          const shownName = effective ? modelNameOf(effective.pick.ref) : "";
+          const modelTitle = effective ? (isOwnOverride ? shownName : follow?.text ?? shownName) : undefined;
           return (
             <div className="gm-row" key={m.id}>
               {/* 点头像或名字：右栏进这个助手的信息页，返回回到群信息 */}
-              <button className="gm-open" title={t("{name}的设置", { name: m.name })} onClick={() => openMemberPanel(m.id)}>
-                <Avatar sprite={m.sprite} prop={m.prop} size={30} />
-                <span><strong>{m.name}</strong><small>{m.id === g.ownerId ? t("群主 · {duty}", { duty: m.duty }) : m.duty}</small></span>
+              <button
+                className="gm-open"
+                title={statusText ? `${t("{name}的设置", { name: m.name })} · ${statusText}` : t("{name}的设置", { name: m.name })}
+                onClick={() => openMemberPanel(m.id)}
+              >
+                <span className="gm-avatar">
+                  <Avatar assistantId={m.id} sprite={m.sprite} size={30} />
+                  {count > 0 || speaking ? <i className="gm-dot" aria-hidden="true" /> : null}
+                </span>
+                <span className="gm-info">
+                  <strong>{m.name}</strong>
+                  <small>{m.id === g.ownerId ? t("群主 · {duty}", { duty: m.duty }) : m.duty}</small>
+                </span>
+                {statusText ? <span className="sr-only">{statusText}</span> : null}
               </button>
-              <em className={count ? "busy" : ""}>{count ? t("进行中 {n}", { n: count }) : busy.has(m.id) ? t("正在发言") : t("空闲")}</em>
+              <Select
+                className={`gm-model-pick${!resolved?.value || !isOwnOverride ? " following" : ""}`}
+                aria-label={t("{name}的任务模型", { name: m.name })}
+                title={modelTitle}
+                align="right"
+                minPopupWidth={220}
+                disabled={!resolved?.value}
+                value={isOwnOverride ? effective.pick.ref : ""}
+                displayIcon={resolved?.value && effective ? <BrandIcon size={16} brand={brandForRef(effective.pick.ref, view?.models, s.settings.settings.providers)} /> : undefined}
+                displayLabel={resolved?.error ? t("加载失败") : !resolved?.value ? t("正在加载…") : shownName}
+                onChange={(ref) => {
+                  const thinking = fitThinking(
+                    view?.models.find((model) => model.ref === ref),
+                    settings.roster.find((entry) => entry.ref === ref)?.thinking ?? inherited?.pick.thinking ?? settings.work.thinking,
+                  );
+                  void patchGroupMemberModels(target.id, m.id, { work: ref ? { ref, thinking } : null }).then((failure) => {
+                    setMemberModelError(failure ?? "");
+                    if (!failure) void loadGroupProfile(target.id);
+                  });
+                }}
+                options={[
+                  {
+                    value: "",
+                    label: follow?.option ?? t("跟随"),
+                    icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} />,
+                  },
+                  ...rosterOptions(settings.roster, isOwnOverride ? effective?.pick.ref : undefined, modelNameOf).map((option) => ({
+                    ...option,
+                    icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} />,
+                  })),
+                ]}
+              />
               {/* 群主没有操作菜单：占住同样的宽度，状态和别的行对齐 */}
               {m.id === g.ownerId ? <i className="gm-dots gm-dots-gap" aria-hidden="true"><Icon name="more" size={18} /></i> : (
                 <button className="gm-dots" aria-label={t("{name}的操作", { name: m.name })} onClick={(event) => menu.toggle(m.id, event.currentTarget)}><Icon name="more" size={18} /></button>
@@ -226,6 +380,7 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
             </div>
           );
         })}
+        {memberModelError ? <div className="badline gm-error">{t("保存失败：{error}", { error: memberModelError })}</div> : null}
         {adding ? (
           <div className="gm-add">
             <div className="gm-add-head">
@@ -234,7 +389,7 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
             </div>
             {s.assistants.filter((a) => !g.members.includes(a.id)).map((a) => (
               <button key={a.id} className="gm-row gm-pick" onClick={() => void change({ members: [...g.members, a.id] }).then((ok) => { if (ok) setAdding(false); })}>
-                <Avatar sprite={a.sprite} prop={a.prop} size={30} />
+                <Avatar assistantId={a.id} sprite={a.sprite} size={30} />
                 <span><strong>{a.name}</strong><small>{a.duty}</small></span>
                 <em className="gm-pick-add"><Icon name="plus" size={14} />{t("加入")}</em>
               </button>
@@ -248,19 +403,21 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
         )}
       </div>
 
-      <PanelRootDetails groupId={g.id} part="tabs" />
+      <PanelRootDetails groupId={target.id} part="tabs" />
 
-      {ending ? (
-        <div className="group-card sidebar-card-group mergeconfirm">
-          {t("结束「{name}」？群会归档，时间线与任务均保留，不会转交给其他助手。", { name: g.name })}
-          <div className="acts">
-            <button className="hob-btn hob-btn-primary" onClick={() => void archiveGroup(g.id)}>{t("确认结束")}</button>
-            <button className="hob-btn" onClick={() => setEnding(false)}>{t("取消")}</button>
+      {!topic ? (
+        ending ? (
+          <div className="group-card sidebar-card-group mergeconfirm">
+            {t("结束「{name}」？群会归档，时间线与任务均保留，不会转交给其他助手。", { name: g.name })}
+            <div className="acts">
+              <button className="hob-btn hob-btn-primary" onClick={() => void archiveGroup(g.id)}>{t("确认结束")}</button>
+              <button className="hob-btn" onClick={() => setEnding(false)}>{t("取消")}</button>
+            </div>
           </div>
-        </div>
-      ) : (
-        <button className="gm-end" onClick={() => setEnding(true)}>{t("结束这个群")}</button>
-      )}
+        ) : (
+          <button className="gm-end" onClick={() => setEnding(true)}>{t("结束这个群")}</button>
+        )
+      ) : null}
 
       {picked && menu.menu ? createPortal(
         <div className="amenu" ref={menu.box}>
@@ -272,25 +429,44 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
 
       {replyMenu.menu ? createPortal(
         <div className="amenu select-popup" ref={replyMenu.box} role="menu" style={{ minWidth: 160 }}>
+          {topic ? (
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={!replyIsTopic}
+              aria-selected={!replyIsTopic}
+              onClick={() => {
+                replyMenu.close();
+                if (replyIsTopic) void changeReplyMode(null);
+              }}
+            >
+              <span>{t("跟随群（{mode}）", { mode: groupReplyLabel })}</span>
+              {!replyIsTopic ? <Icon name="check" size={15} /> : null}
+            </button>
+          ) : null}
           {([
             { mode: "owner" as const, label: t("群主回应") },
             { mode: "all" as const, label: t("全员回应") },
-          ]).map(({ mode, label }) => (
-            <button
-              key={mode}
-              type="button"
-              role="menuitemradio"
-              aria-checked={replyMode === mode}
-              aria-selected={replyMode === mode}
-              onClick={() => {
-                replyMenu.close();
-                if (replyMode !== mode) void changeReplyMode(mode);
-              }}
-            >
-              <span>{label}</span>
-              {replyMode === mode ? <Icon name="check" size={15} /> : null}
-            </button>
-          ))}
+          ]).map(({ mode, label }) => {
+            const checked = topic ? replyIsTopic && replyMode === mode : replyMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                role="menuitemradio"
+                aria-checked={checked}
+                aria-selected={checked}
+                onClick={() => {
+                  replyMenu.close();
+                  if (!checked) void changeReplyMode(mode);
+                }}
+              >
+                <span>{label}</span>
+                {checked ? <Icon name="check" size={15} /> : null}
+              </button>
+            );
+          })}
+          {!topic ? <div className="amenu-note">{t("本群默认，没单独改过的话题都会用")}</div> : null}
         </div>,
         document.body,
       ) : null}
@@ -298,32 +474,61 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
   );
 }
 
-/** children 拿到「云桌面 · 待机」那一行（屏幕没开时才有），放进下面定时任务那组；打开全屏仍由这里管。 */
-function PanelNow({ mobile, focus, deskOnly = false, children }: { mobile: boolean; focus: boolean; deskOnly?: boolean; children?: (desktopRow: ReactNode) => ReactNode }) {
+/** children 拿到云桌面行（空闲或别处正在用时才有），放进下面定时任务那组；打开全屏仍由这里管。 */
+function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile: boolean; focus: boolean; deskOnly?: boolean; topic?: AssistantTopicSummary; children?: (desktopRow: ReactNode) => ReactNode }) {
   const s = useApp();
   // 群信息页上讲的是屏幕在跑的那个成员，其余就是右栏讲的那个助手
   const desktop = useDesktopScreens();
-  const deskOf = panelDesk(s.panelStack, s.sel, s.gsel, s.groups, desktop);
+  const panelAid = panelAssistant(s.panelStack, s.sel);
+  const panelAsst = s.profiles[panelAid]?.assistant ?? s.assistants.find((a) => a.id === panelAid);
+  const deskOf = panelDesk(
+    s.panelStack,
+    s.sel,
+    s.gsel,
+    s.groups,
+    desktop,
+    topic ? { topicId: topic.id } : undefined,
+    Boolean(!s.gsel && !topic && panelAsst?.topics),
+  );
   const aid = deskOf.aid;
   const assistant = s.profiles[aid]?.assistant ?? s.assistants.find((a) => a.id === aid);
-  const jobs = Object.values(s.jobs);
-  const { running: job, last } = sidebarJobs(jobs, aid);
-  const status = assistant ? assistantStatus(assistant, jobs, Object.values(s.approvals), Object.values(s.delegations)) : "空闲";
-  const next = nextRoutine(s.routines.filter((r) => r.assistantId === aid && !r.groupId), s.settings.settings.general.timezone);
+  const allJobs = Object.values(s.jobs);
+  const scopedJobs = topic ? allJobs.filter((j) => j.assistantId === aid && !j.groupId && j.topicId === topic.id) : allJobs;
+  const scopedApprovals = topic
+    ? Object.values(s.approvals).filter((ap) => !ap.groupId && ap.topicId === topic.id)
+    : Object.values(s.approvals);
+  const scopedDelegations = topic ? [] : Object.values(s.delegations);
+  const { running: job, last } = sidebarJobs(scopedJobs, aid);
+  const status = assistant
+    ? assistantStatus(topic ? { id: aid, busy: topic.busy } : assistant, scopedJobs, scopedApprovals, scopedDelegations)
+    : "空闲";
+  const next = nextRoutine(
+    s.routines.filter((r) => r.assistantId === aid && !r.groupId && (!topic || r.topicId === topic.id)),
+    s.settings.settings.general.timezone,
+  );
+  const topicTag = (topicId?: string) => {
+    if (!topicId || topic || !assistant?.topics) return "";
+    const found = (s.assistantTopics ?? []).find((item) => item.id === topicId && item.assistantId === aid);
+    return found ? t("「{name}」", { name: found.name }) : "";
+  };
 
-  // 只有当前助手的屏幕运行时显示小屏，屏幕关闭后恢复命令行。
+  // 只有当前会话正在用且屏幕运行时显示小屏，别处在用或空闲时显示一行入口。
   const screenId = deskOf.screenId;
   const desk = deskOf.running;
-  // 配了云桌面、这个助手的屏幕还没开：定时任务那组里留一行，点开全屏看（打开时会启动屏幕），比如先替助手登录网站
-  const deskIdle = !desk && !!screenId && desktop.screens.some((entry) => entry.id === screenId && !entry.running);
-  const desktopRow = deskIdle ? <button onClick={() => setScreen("view")}><Icon name="monitor" size={15} /><span>{t("云桌面")}</span><small>{t("待机")}</small><b>›</b></button> : null;
+  const usedWhere = deskOf.status === "elsewhere" && deskOf.usedBy ? desktopUserWhere(deskOf.usedBy, s.groups, s.assistants, s.gsel, s.assistantTopics) : undefined;
+  const desktopRow = deskOf.status === "elsewhere" && usedWhere ? (
+    <button onClick={() => setScreen("view")}><Icon name="monitor" size={15} /><span>{t("云桌面")}</span><small>{t("「{where}」正在用", { where: usedWhere })}</small><b>›</b></button>
+  ) : deskOf.status === "idle" ? (
+    <button onClick={() => setScreen("view")}><Icon name="monitor" size={15} /><span>{t("云桌面")}</span><small>{t("空闲")}</small><b>›</b></button>
+  ) : null;
   const currentPanel = s.panelStack.at(-1);
   const wakeEligible = !mobile && s.page === "main" && Boolean(s.sel ?? s.gsel) && (!currentPanel || currentPanel.kind === "member");
+  const sessionKey = s.gsel ? `g:${s.gsel}` : `a:${s.sel ?? ""}${topic ? `@${topic.id}` : ""}`;
   useEffect(() => {
-    const action = desktopWakeTracker.observe(desktop.screens, deskOf.watch, wakeEligible, s.collapsed, s.nowWide);
+    const action = desktopWakeTracker.observe(desktop.screens, deskOf.watch, deskOf.activeWatch, wakeEligible, s.collapsed, s.nowWide, sessionKey);
     if (action === "restore") setNowWide(false);
     else if (action === "expand") showNowWide();
-  }, [desktop.screens, deskOf.watch.join(), wakeEligible, s.collapsed, s.nowWide]);
+  }, [desktop.screens, deskOf.watch.join(), deskOf.activeWatch.join(), wakeEligible, s.collapsed, s.nowWide, sessionKey]);
   useEffect(() => () => desktopWakeTracker.unwatch(), []);
   const [screen, setScreen] = useState<null | "view" | "take">(null);
   const wide = desk && s.nowWide;
@@ -375,12 +580,12 @@ function PanelNow({ mobile, focus, deskOnly = false, children }: { mobile: boole
           {job ? log("strip", wide ? t("缩小右栏") : t("在侧栏展开"), toggleNowWide) : null}
         </div>
       ) : null}
-      {screen && screenId ? <Suspense fallback={null}><DesktopScreen initialScreen={screenId} takeOver={screen === "take"} onClose={() => setScreen(null)} /></Suspense> : null}
+      {screen && screenId ? <Suspense fallback={null}><DesktopScreen initialScreen={screenId} takeOver={screen === "take"} usedBy={usedWhere} onClose={() => setScreen(null)} /></Suspense> : null}
       {desktop.error ? <div className="badline">{t("云桌面状态读取失败：{error}", { error: desktop.error })}</div> : null}
     </>;
 
-  // 群信息页：只放屏幕在跑的那个成员的小屏，身份和任务由群信息自己讲
-  if (deskOnly) return desk ? <div className="group-card sidebar-card">{deskBlock}</div> : deskBlock;
+  // 群信息页：只放屏幕在跑的那个成员的小屏，身份和任务由群信息自己讲；非本会话占用时通过 children 放进信息卡
+  if (deskOnly) return <>{desk ? <div className="group-card sidebar-card">{deskBlock}</div> : deskBlock}{children?.(desktopRow)}</>;
 
   if (focus && desk) return <div className="focus-desktop">
     <div className="focus-head"><strong>{assistant?.name}</strong><span className="focus-live">{t("实时")}</span><span className="sp" />
@@ -397,21 +602,28 @@ function PanelNow({ mobile, focus, deskOnly = false, children }: { mobile: boole
   return (
     <>
     <div className="group-card sidebar-card">
-      {assistant ? <div className="sidebar-identity"><Avatar sprite={assistant.sprite} prop={assistant.prop} size={44} /><span><strong>{assistant.name}</strong><small>{assistant.duty}</small></span><em className={status !== "空闲" ? "active" : ""}><span key={status}>{t(status)}</span></em></div> : null}
-      {!assistant?.primary && assistant?.cwd ? (
+      {assistant ? <div className="sidebar-identity"><Avatar assistantId={assistant.id} sprite={assistant.sprite} size={44} /><span><strong>{assistant.name}</strong><small>{topic ? topic.name : assistant.duty}</small></span><em className={status !== "空闲" ? "active" : ""}><span key={status}>{t(status)}</span></em></div> : null}
+      {topic ? (
+        assistant?.cwd ? (
+          <div className="gpanel-origin"><small>{t("工作目录")} · {t("跟随助手")}</small>{assistant.cwd}</div>
+        ) : topic.cwd ? (
+          <div className="gpanel-origin"><small>{t("工作目录")} · {t("本话题")}</small>{topic.cwd}</div>
+        ) : null
+      ) : !assistant?.primary && assistant?.cwd ? (
         <div className="gpanel-origin"><small>{t("工作目录")}</small>{assistant.cwd}</div>
       ) : null}
       {deskBlock}
       {!desk ? <div className={`now-log${job ? " open" : ""}`} inert={!job}><div>{logPresence.mounted && job ? log("jd-open", t("打开任务详情"), () => openJob(job.id)) : logPresence.mounted ? log("jd-open", t("打开任务详情"), () => {}) : null}</div></div> : null}
       {job ? (
         <>
-          <div className="caprow"><span className="cap">{job.title}{job.routineId ? ` · ${t("定时执行")}` : ""} · {t("已进行 {time}", { time: fmtElapsed(job.startedAt ?? job.createdAt) })}</span><button className="more" onClick={() => openJob(job.id)}>{t("任务详情")} ›</button></div>
+          <div className="caprow"><span className="cap">{[job.title, topicTag(job.topicId), job.routineId ? t("定时执行") : "", t("已进行 {time}", { time: fmtElapsed(job.startedAt ?? job.createdAt) })].filter(Boolean).join(" · ")}</span><button className="more" onClick={() => openJob(job.id)}>{t("任务详情")} ›</button></div>
         </>
-      ) : <div className="sidebar-facts">{last ? <button onClick={() => openJob(last.id)}>{t("上次")} <span>{jobStatusIcon(last.status, 14)}<span>{last.title}</span></span><small>{fmtWhen(last.endedAt!)}</small></button> : null}{next ? <div>{t("下一次")} <span><span aria-hidden="true">⏱</span><span>{next.routine.name}</span></span><small>{formatNext(next.at, s.settings.settings.general.timezone)}</small></div> : null}</div>}
+      ) : <div className="sidebar-facts">{last ? <button onClick={() => openJob(last.id)}>{t("上次")} <span>{jobStatusIcon(last.status, 14)}<span>{last.title}{topicTag(last.topicId) ? ` · ${topicTag(last.topicId)}` : ""}</span></span><small>{fmtWhen(last.endedAt!)}</small></button> : null}{next ? <div>{t("下一次")} <span><span aria-hidden="true">⏱</span><span>{next.routine.name}{topicTag(next.routine.topicId) ? ` · ${topicTag(next.routine.topicId)}` : ""}</span></span><small>{formatNext(next.at, s.settings.settings.general.timezone)}</small></div> : null}</div>}
 
-      {Object.values(s.delegations).filter((delegation) => delegation.from === aid && (delegation.status === "running" || delegation.status === "waiting")).map((delegation) => {
+      {Object.values(s.delegations).filter((delegation) => delegation.from === aid && (topic ? delegation.fromTopicId === topic.id : true) && (delegation.status === "running" || delegation.status === "waiting")).map((delegation) => {
         const target = s.assistants.find((assistant) => assistant.id === delegation.to);
-        return <button className="sidebar-delegation" key={delegation.id} onClick={() => void jumpToDelegation(aid, delegation.id, false)}>{target ? <Avatar sprite={target.sprite} prop={target.prop} size={22} /> : null}<span>{t("交给「{name}」", { name: target?.name ?? delegation.to })}</span><small><StatusTag meta={DELEGATION_STATUS[delegation.status]} /></small> ›</button>;
+        const fromTopic = topicTag(delegation.fromTopicId);
+        return <button className="sidebar-delegation" key={delegation.id} onClick={() => void jumpToDelegation(aid, delegation.id, false)}>{target ? <Avatar assistantId={target.id} sprite={target.sprite} size={22} /> : null}<span>{fromTopic ? `${fromTopic} · ` : ""}{t("交给「{name}」", { name: target?.name ?? delegation.to })}</span><small><StatusTag meta={DELEGATION_STATUS[delegation.status]} /></small> ›</button>;
       })}
     </div>
     {children?.(desktopRow)}
@@ -451,29 +663,45 @@ function GroupMemberModels({ aid, groupId }: { aid: string; groupId: string }) {
   const s = useApp();
   const selected = s.groups.find((g) => g.id === groupId);
   const group = s.groups.find((g) => g.id === (selected?.parentId ?? groupId));
+  const target = selected ?? group;
+  const isTopic = Boolean(target?.parentId);
   const assistant = s.profiles[aid]?.assistant ?? s.assistants.find((a) => a.id === aid);
   const [view, setView] = useState<ModelsView | null>(null);
   const [error, setError] = useState("");
-  useEffect(() => { void loadModels().then(setView); if (group) void loadGroupProfile(group.id); }, [group?.id]);
-  if (!group || !assistant) return null;
-  const resolved = s.groupProfiles[group.id];
+  useEffect(() => { void loadModels().then(setView); if (target) void loadGroupProfile(target.id); }, [target?.id]);
+  if (!group || !target || !assistant) return null;
+  const resolved = s.groupProfiles[target.id];
   const settings = s.settings.settings.models;
   const name = (ref: string) => view?.models.find((model) => model.ref === ref)?.name ?? ref;
+  // 成员层已取消单设对话模型（统一在群/话题设置里改），只读展示实际生效的对话模型与来源，只留任务模型下拉
+  const conv = resolved?.value?.memberModels[aid]?.conversation;
+  const convText = conv
+    ? conv.source === "topic" || conv.source === "topicMember"
+      ? t("本话题 · {model}", { model: name(conv.pick.ref) })
+      : followingModel(conv.source, name(conv.pick.ref)).text
+    : resolved?.error ? t("加载失败") : t("正在加载…");
+  const effective = resolved?.value?.memberModels[aid]?.work;
+  const inherited = effective?.inherited;
+  const follow = inherited ? followingModel(inherited.source, name(inherited.pick.ref)) : undefined;
+  const pick = effective?.source === (isTopic ? "topicMember" : "member") ? effective.pick : undefined;
+  const label = t("默认任务模型");
   return <div className="group-card sidebar-info group-member-models">
-    <div className="group-member-models-head"><span>{t("在「{name}」里", { name: group.name })}</span><small>{t("只在本群生效")}</small></div>
-    {([["conversation", t("对话模型")], ["work", t("默认任务模型")]] as const).map(([key, label]) => {
-      const effective = resolved?.value?.memberModels[aid]?.[key];
-      const inherited = effective?.inherited;
-      const follow = inherited ? followingModel(inherited.source, name(inherited.pick.ref)) : undefined;
-      const pick = effective?.source === "member" ? effective.pick : undefined;
-      return <label className="group-member-model-row" key={key}>
-        <span>{label}</span><span className={pick ? "" : "following"}><BrandIcon size={20} brand={brandForRef(pick?.ref ?? inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} />{pick ? name(pick.ref) : follow ? follow.text : resolved?.error ? t("加载失败") : t("正在加载…")}</span><Icon name="updown" size={14} />
-        <Select aria-label={label} value={pick?.ref ?? ""} onChange={(ref) => {
-          const thinking = fitThinking(view?.models.find((model) => model.ref === ref), settings.roster.find((entry) => entry.ref === ref)?.thinking ?? inherited?.pick.thinking ?? settings[key].thinking);
-          void patchGroupMemberModels(group.id, aid, { [key]: ref ? { ref, thinking } : null }).then((failure) => { setError(failure ?? ""); if (!failure) void loadGroupProfile(group.id); });
-        }} options={[{ value: "", label: follow?.option ?? t("跟随"), icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> }, ...rosterOptions(settings.roster, pick?.ref, name).map((option) => ({ ...option, icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} /> }))]} />
-      </label>;
-    })}
+    <div className="group-member-models-head"><span>{t("在「{name}」里", { name: target.name })}</span><small>{isTopic ? t("只在本话题生效") : t("只在本群生效")}</small></div>
+    <div className="group-member-model-row ro">
+      <span>{t("对话模型")}</span>
+      <span className="following">
+        {conv ? <BrandIcon size={20} brand={brandForRef(conv.pick.ref, view?.models, s.settings.settings.providers)} /> : null}
+        <span className="gm-model-text">{convText}</span>
+      </span>
+    </div>
+    <label className="group-member-model-row">
+      <span>{label}</span><span className={pick ? "" : "following"}><BrandIcon size={20} brand={brandForRef(pick?.ref ?? inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /><span className="gm-model-text">{pick ? name(pick.ref) : follow ? follow.text : resolved?.error ? t("加载失败") : t("正在加载…")}</span></span><Icon name="updown" size={14} />
+      <Select aria-label={label} value={pick?.ref ?? ""} onChange={(ref) => {
+        const thinking = fitThinking(view?.models.find((model) => model.ref === ref), settings.roster.find((entry) => entry.ref === ref)?.thinking ?? inherited?.pick.thinking ?? settings.work.thinking);
+        void patchGroupMemberModels(target.id, aid, { work: ref ? { ref, thinking } : null }).then((failure) => { setError(failure ?? ""); if (!failure) void loadGroupProfile(target.id); });
+      }} options={[{ value: "", label: follow?.option ?? t("跟随"), icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> }, ...rosterOptions(settings.roster, pick?.ref, name).map((option) => ({ ...option, icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} /> }))]} />
+    </label>
+    <div className="group-member-models-note">{t("成员只能单设任务模型，对话模型在群设置里改")}</div>
     {error ? <div className="badline">{t("保存失败：{error}", { error })}</div> : null}
   </div>;
 }
@@ -482,18 +710,23 @@ function GroupMemberModels({ aid, groupId }: { aid: string; groupId: string }) {
 function stoppedText(routine: Routine): string | undefined {
   if (routine.stopReason === "hit") return t("已触发，已停止");
   if (routine.stopReason === "finished") return t("已完成");
+  if (routine.stopReason === "expiredWhileClosed") return t("已过期，已停止");
   return undefined;
 }
 
 function routineDetail(r: Routine, s: ReturnType<typeof useApp>) {
   const topic = r.groupId ? s.groups.find((g) => g.id === r.groupId) : undefined;
-  return <>{r.active ? <>{cronText(r.schedules[0] ?? "")}{r.check ? r.checks?.failing ? <> · <span className="rt-bad">{t("检查失败")}</span></> : ` · ${t("检查 {total} 次 · 触发 {hits} 次", { total: r.checks?.total ?? 0, hits: r.checks?.hits ?? 0 })}` : r.runs[0] ? <> · {t("上次")} {r.runs[0].status === "handed" ? t("交给群主") : <StatusTag meta={JOB_STATUS[r.runs[0].status]} />} {fmtWhen(r.runs[0].at)}</> : null}</> : stoppedText(r) ?? t("已暂停")}{topic?.parentId ? ` · ${t("发到话题「{name}」", { name: topic.name })}` : ""}</>;
+  const assistantTopic = !r.groupId && r.topicId ? (s.assistantTopics ?? []).find((item) => item.id === r.topicId && item.assistantId === r.assistantId) : undefined;
+  const topicName = topic?.parentId ? topic.name : assistantTopic?.name;
+  return <>{isFollowUpRoutine(r) ? `${t("跟进")} · ` : ""}{r.active ? <>{cronText(r.schedules[0] ?? "")}{r.check ? r.checks?.failing ? <> · <span className="rt-bad">{t("检查失败")}</span></> : ` · ${t("检查 {total} 次 · 触发 {hits} 次", { total: r.checks?.total ?? 0, hits: r.checks?.hits ?? 0 })}` : r.runs[0] ? <> · {t("上次")} {r.runs[0].status === "handed" ? t("交给群主") : <StatusTag meta={JOB_STATUS[r.runs[0].status]} />} {fmtWhen(r.runs[0].at)}</> : null}</> : stoppedText(r) ?? t("已暂停")}{topicName ? ` · ${t("发到话题「{name}」", { name: topicName })}` : ""}</>;
 }
 
-function RoutineList({ groupId }: { groupId?: string }) {
+function RoutineList({ groupId, topicId }: { groupId?: string; topicId?: string }) {
   const s = useApp();
-  const routines = s.routines.filter((r) => groupId ? r.groupId === groupId || s.groups.some((g) => g.id === r.groupId && g.parentId === groupId) : r.assistantId === panelAssistant(s.panelStack, s.sel) && !r.groupId);
-  return routines.length ? <div className="group-card sidebar-card-group card-rows">{routines.map((r) => <DetailRow key={r.id} leading={<Icon name={r.active ? "clock" : "pause"} size={18} />} title={r.name} detail={routineDetail(r, s)} onClick={() => openRoutine(r.id)} />)}</div> : <Empty>{groupId ? t("这个群还没有定时任务") : t("这个助手还没有定时任务")}</Empty>;
+  const target = groupId ? s.groups.find((g) => g.id === groupId) : undefined;
+  const isTopic = Boolean(target?.parentId);
+  const routines = s.routines.filter((r) => groupId ? (isTopic ? r.groupId === groupId : r.groupId === groupId || s.groups.some((g) => g.id === r.groupId && g.parentId === groupId)) : r.assistantId === panelAssistant(s.panelStack, s.sel) && !r.groupId && (!topicId || r.topicId === topicId));
+  return routines.length ? <div className="group-card sidebar-card-group card-rows">{routines.map((r) => <DetailRow key={r.id} leading={<Icon name={r.active ? "clock" : "pause"} size={18} />} title={r.name} detail={routineDetail(r, s)} onClick={() => openRoutine(r.id)} />)}</div> : <Empty>{isTopic || topicId ? t("这个话题还没有定时任务") : groupId ? t("这个群还没有定时任务") : t("这个助手还没有定时任务")}</Empty>;
 }
 
 function AssistantRules({ aid, group = false }: { aid: string; group?: boolean }) {
@@ -501,7 +734,216 @@ function AssistantRules({ aid, group = false }: { aid: string; group?: boolean }
   const rules = group ? s.groupProfiles[aid]?.value?.rules ?? [] : s.profiles[aid]?.rules ?? [];
   useEffect(() => { if (group) void loadGroupProfile(aid); }, [aid, group]);
   if (group && s.groupProfiles[aid]?.error) return <div className="badline">{t("加载失败：{error}", { error: s.groupProfiles[aid].error })} <button onClick={() => void loadGroupProfile(aid)}>{t("重试")}</button></div>;
-  return <><div className="note">{t("标为「需确认」的事项，助手执行前会先征求你的同意。")}</div>{!rules.length ? <Empty>{t("还没有执行前确认事项")}</Empty> : null}<div className="group-card sidebar-card-group card-rows">{rules.map((rule) => <RuleRow key={rule.id} aid={aid} rule={rule} />)}<RuleCreator aid={aid} /></div></>;
+  return <>
+    <div className="note">{t("每条写清要怎么做、什么情况下先向你确认。")}{group ? ` ${t("本群默认，没单独改过的话题都会用。")}` : ""}</div>
+    {!rules.length ? <Empty>{t("还没有规则")}</Empty> : null}
+    <div className="group-card sidebar-card-group card-rows">{rules.map((rule) => <RuleRow key={rule.id} aid={aid} rule={rule} />)}<RuleCreator aid={aid} /></div>
+  </>;
+}
+
+function TopicRules({ groupId, assistantId, topicId }: { groupId?: string; assistantId?: string; topicId?: string }) {
+  const s = useApp();
+  const isGroup = Boolean(groupId);
+  const configKey = assistantId && topicId ? assistantSessionKey(assistantId, topicId) : "";
+  const resolved = isGroup ? s.groupProfiles[groupId!] : s.assistantTopicConfigs?.[configKey];
+  useEffect(() => {
+    if (groupId) void loadGroupProfile(groupId);
+    else if (assistantId && topicId) void loadAssistantTopicConfig(assistantId, topicId);
+  }, [groupId, assistantId, topicId]);
+  if (isGroup ? !groupId : !assistantId || !topicId) return null;
+  if (resolved?.error) return <div className="badline">{t("加载失败：{error}", { error: resolved.error })} <button onClick={() => void (isGroup ? loadGroupProfile(groupId!) : loadAssistantTopicConfig(assistantId!, topicId!))}>{t("重试")}</button></div>;
+  if (!resolved?.value) return <SidebarLoading />;
+  const rules = resolved.value.rules;
+  const hidden = resolved.value.hiddenRules ?? [];
+  const parentLabel = isGroup ? t("跟随群") : t("跟随助手");
+  const targetAid = groupId ?? assistantId!;
+  const onUpdate = isGroup ? undefined : (id: string, text: string) => updateAssistantTopicRule(assistantId!, topicId!, { id, text });
+  const onDelete = isGroup ? undefined : (id: string) => deleteAssistantTopicRule(assistantId!, topicId!, id);
+  const onAdd = isGroup ? undefined : (text: string) => addAssistantTopicRule(assistantId!, topicId!, text);
+  const onResetRule = (id: string) => isGroup ? void resetGroupRule(groupId!, id) : void resetAssistantTopicRule(assistantId!, topicId!, id);
+  return <>
+    <div className="note">{t("每条写清要怎么做、什么情况下先向你确认。")} {t("只在本话题生效")}</div>
+    {!rules.length ? <Empty>{t("还没有规则")}</Empty> : null}
+    <div className="group-card sidebar-card-group card-rows">
+      {rules.map((rule) => (
+        <RuleRow
+          key={rule.id}
+          aid={targetAid}
+          rule={rule}
+          topic
+          parentLabel={parentLabel}
+          onUpdate={onUpdate ? (text) => onUpdate(rule.id, text) : undefined}
+          onDelete={onDelete ? () => onDelete(rule.id) : undefined}
+          onReset={rule.from === "parent" && rule.changed ? () => onResetRule(rule.id) : undefined}
+        />
+      ))}
+      <RuleCreator aid={targetAid} onAdd={onAdd} />
+    </div>
+    {hidden.length ? (
+      <>
+        <div className="lbl">{t("已在本话题停用")}</div>
+        <div className="group-card sidebar-card-group card-rows hidden-rules">
+          {hidden.map((rule) => (
+            <div className="rule-wrap" key={rule.id}>
+              <div className="rule">
+                <span className="rule-text muted">{rule.text}</span>
+                <span className="v">
+                  <button type="button" className="rule-reset" onClick={() => onResetRule(rule.id)}>{t("恢复跟随")}</button>
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </>
+    ) : null}
+  </>;
+}
+
+function TopicModels({ groupId, assistantId, topicId }: { groupId?: string; assistantId?: string; topicId?: string }) {
+  const s = useApp();
+  const isGroup = Boolean(groupId);
+  const groupTopic = groupId ? s.groups.find((g) => g.id === groupId) : undefined;
+  const parent = groupTopic?.parentId ? s.groups.find((g) => g.id === groupTopic.parentId) ?? groupTopic : groupTopic;
+  const assistant = !isGroup && assistantId ? s.profiles[assistantId]?.assistant ?? s.assistants.find((a) => a.id === assistantId) : undefined;
+  const assistantTopic = !isGroup && assistantId && topicId ? (s.assistantTopics ?? []).find((item) => item.id === topicId && item.assistantId === assistantId) : undefined;
+  const [view, setView] = useState<ModelsView | null>(null);
+  const [error, setError] = useState("");
+  const configKey = assistantId && topicId ? assistantSessionKey(assistantId, topicId) : "";
+  useEffect(() => {
+    void loadModels().then(setView);
+    if (groupId) void loadGroupProfile(groupId);
+    else if (assistantId && topicId) void loadAssistantTopicConfig(assistantId, topicId);
+  }, [groupId, assistantId, topicId]);
+  if (isGroup ? (!groupTopic || !parent) : (!assistant || !assistantTopic)) return <Empty>{t("这个话题已不存在")}</Empty>;
+  const resolved = isGroup ? s.groupProfiles[groupId!] : s.assistantTopicConfigs?.[configKey];
+  if (resolved?.error) return <div className="badline">{t("加载失败：{error}", { error: resolved.error })} <button onClick={() => void (isGroup ? loadGroupProfile(groupId!) : loadAssistantTopicConfig(assistantId!, topicId!))}>{t("重试")}</button></div>;
+  if (!resolved?.value) return <SidebarLoading />;
+  const profile = resolved.value;
+  const settings = s.settings.settings.models;
+  const nameOf = (ref: string) => view?.models.find((model) => model.ref === ref)?.name ?? ref;
+  const members = isGroup && parent ? membersOf(parent, s.assistants) : [];
+
+  const saveDefault = (key: "conversation" | "work", ref: string | null) => {
+    const inherited = profile.models?.[key]?.inherited;
+    const thinking = ref
+      ? fitThinking(view?.models.find((item) => item.ref === ref), settings.roster.find((entry) => entry.ref === ref)?.thinking ?? inherited?.pick.thinking ?? settings[key].thinking)
+      : undefined;
+    if (isGroup) {
+      void patchGroup(groupId!, { models: { [key]: ref ? { ref, thinking: thinking! } : null } }).then((failure) => {
+        setError(failure ?? "");
+        if (!failure) void loadGroupProfile(groupId!);
+      });
+    } else {
+      void patchAssistantTopicConfig(assistantId!, topicId!, { models: { [key]: ref ? { ref, thinking: thinking! } : null } }).then((failure) => {
+        setError(failure ?? "");
+      });
+    }
+  };
+
+  const saveMember = (aid: string, ref: string | null) => {
+    if (!isGroup || !("memberModels" in profile) || !profile.memberModels) return;
+    const inherited = profile.memberModels[aid]?.work?.inherited;
+    const thinking = ref
+      ? fitThinking(view?.models.find((item) => item.ref === ref), settings.roster.find((entry) => entry.ref === ref)?.thinking ?? inherited?.pick.thinking ?? settings.work.thinking)
+      : undefined;
+    void patchGroupMemberModels(groupId!, aid, { work: ref ? { ref, thinking: thinking! } : null }).then((failure) => {
+      setError(failure ?? "");
+      if (!failure) void loadGroupProfile(groupId!);
+    });
+  };
+
+  return <>
+    <div className="pgroup">
+      <div className="sech"><span>{t("话题默认")}</span></div>
+      <div className="group-card sidebar-card-group">
+        {([["conversation", t("对话模型")], ["work", t("默认任务模型")]] as const).map(([key, label]) => {
+          const effective = profile.models?.[key];
+          const isTopicSet = effective?.source === "topic";
+          const inherited = effective?.inherited;
+          const inheritedName = inherited ? nameOf(inherited.pick.ref) : "";
+          const followText = inherited
+            ? inherited.source === "group"
+              ? t("跟随群 · {model}", { model: inheritedName })
+              : inherited.source === "assistant"
+                ? t("跟随助手 · {model}", { model: inheritedName })
+                : t("跟随全局 · {model}", { model: inheritedName })
+            : isGroup ? t("跟随群") : t("跟随助手");
+          const followOption = inherited
+            ? inherited.source === "group"
+              ? t("跟随群（{name}）", { name: inheritedName })
+              : inherited.source === "assistant"
+                ? t("跟随助手（{name}）", { name: inheritedName })
+                : t("跟随全局（{name}）", { name: inheritedName })
+            : isGroup ? t("跟随群") : t("跟随助手");
+          const shownName = effective ? nameOf(effective.pick.ref) : "";
+          const roster = !isGroup && key === "work" && assistant?.models?.allowed?.length
+            ? settings.roster.filter((entry) => assistant.models!.allowed!.includes(entry.ref))
+            : settings.roster;
+          return (
+            <div key={key}>
+              <div className="lbl tm-lbl">
+                <span>{label}</span>
+                {isTopicSet ? <button type="button" className="rule-reset" onClick={() => saveDefault(key, null)}>{t("恢复跟随")}</button> : null}
+              </div>
+              <Select
+                className={isTopicSet ? undefined : "following"}
+                aria-label={label}
+                value={isTopicSet ? effective.pick.ref : ""}
+                displayLabel={isTopicSet ? t("本话题 · {model}", { model: shownName }) : followText}
+                displayIcon={effective ? <BrandIcon size={20} brand={brandForRef(effective.pick.ref, view?.models, s.settings.settings.providers)} /> : undefined}
+                onChange={(ref) => saveDefault(key, ref || null)}
+                options={[
+                  { value: "", label: followOption, icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> },
+                  ...rosterOptions(roster, isTopicSet ? effective?.pick.ref : undefined, nameOf).map((option) => ({
+                    ...option,
+                    icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} />,
+                  })),
+                ]}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+
+    {isGroup && "memberModels" in profile && profile.memberModels && members.length ? <div className="pgroup">
+      <div className="sech"><span>{t("成员任务模型")}</span></div>
+      <div className="group-card sidebar-card-group">
+        {members.map((m) => {
+          const effective = profile.memberModels![m.id]?.work;
+          const isTopicMember = effective?.source === "topicMember";
+          const inherited = effective?.inherited;
+          const follow = inherited ? followingModel(inherited.source, nameOf(inherited.pick.ref)) : undefined;
+          const shownName = effective ? nameOf(effective.pick.ref) : "";
+          return (
+            <div key={m.id}>
+              <div className="lbl tm-lbl">
+                <span className="tm-member"><Avatar assistantId={m.id} sprite={m.sprite} size={18} />{m.name}</span>
+                {isTopicMember ? <button type="button" className="rule-reset" onClick={() => saveMember(m.id, null)}>{t("恢复跟随")}</button> : null}
+              </div>
+              <Select
+                className={isTopicMember ? undefined : "following"}
+                aria-label={t("{name}的任务模型", { name: m.name })}
+                value={isTopicMember ? effective.pick.ref : ""}
+                displayLabel={isTopicMember ? t("本话题 · {model}", { model: shownName }) : follow?.text ?? shownName}
+                displayIcon={effective ? <BrandIcon size={20} brand={brandForRef(effective.pick.ref, view?.models, s.settings.settings.providers)} /> : undefined}
+                onChange={(ref) => saveMember(m.id, ref || null)}
+                options={[
+                  { value: "", label: follow?.option ?? t("跟随"), icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> },
+                  ...rosterOptions(settings.roster, isTopicMember ? effective?.pick.ref : undefined, nameOf).map((option) => ({
+                    ...option,
+                    icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} />,
+                  })),
+                ]}
+              />
+            </div>
+          );
+        })}
+      </div>
+      <div className="note">{t("成员只能单设任务模型，对话模型在群设置里改")}</div>
+    </div> : null}
+    {error ? <div className="badline">{t("保存失败：{error}", { error })}</div> : null}
+  </>;
 }
 
 function ScheduleRow({
@@ -587,9 +1029,10 @@ function ScheduleRow({
 }
 
 /** 新建定时任务：先在本地填写，名称和任务内容都有了才创建（建好后切到它的编辑页）。 */
-function NewRoutine({ groupId }: { groupId?: string }) {
+function NewRoutine({ groupId, topicId }: { groupId?: string; topicId?: string }) {
   const s = useApp();
-  const group = s.groups.find((g) => g.id === groupId);
+  const selectedGroup = s.groups.find((g) => g.id === groupId);
+  const group = selectedGroup?.parentId ? s.groups.find((g) => g.id === selectedGroup.parentId) ?? selectedGroup : selectedGroup;
   const aid = groupId ? group?.ownerId ?? "" : panelAssistant(s.panelStack, s.sel);
   const [destination, setDestination] = useState(groupId ?? "");
   const [name, setName] = useState("");
@@ -603,6 +1046,7 @@ function NewRoutine({ groupId }: { groupId?: string }) {
     await createRoutine({
       assistantId: aid,
       ...(groupId ? { groupId: destination } : {}),
+      ...(!groupId && topicId ? { topicId } : {}),
       name: name.trim(),
       instruction: instruction.trim(),
       schedules: [schedule],
@@ -790,7 +1234,7 @@ function RoutineEditor({ id }: { id: string }) {
 function useAssistantSave(aid: string) {
   const [message, setMessage] = useSaveMessage();
   const [busy, setBusy] = useState(false);
-  const save = async (patch: Partial<Assistant>) => {
+  const save = async (patch: Partial<Assistant> & { look?: LookPatch }) => {
     setBusy(true);
     const error = await patchAssistant(aid, patch);
     setBusy(false);
@@ -804,96 +1248,242 @@ function PanelSaveStatus({ message }: { message: string | null }) {
   return <SaveMessage message={message} />;
 }
 
-function PanelText({ value, multiline, placeholder, long, save }: { value: string; multiline?: boolean; placeholder?: string; long?: boolean; save: (text: string) => Promise<boolean> }) {
+function PanelText({ value, multiline, placeholder, long, label, save }: { value: string; multiline?: boolean; placeholder?: string; long?: boolean; label?: string; save: (text: string) => Promise<boolean> }) {
   const [text, setText] = useState(value);
   useEffect(() => setText(value), [value]);
-  const props = { value: text, placeholder, onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setText(e.target.value), onBlur: () => { if (text !== value) void save(text).then((ok) => { if (!ok) setText(value); }); }, onKeyDown: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !long) { e.preventDefault(); e.currentTarget.blur(); } } };
-  return <label className={`field${long ? " instructions-field" : ""}`}>{multiline ? <textarea aria-label={long ? t("补充提示词") : undefined} rows={long ? 8 : 2} {...props} /> : <input {...props} />}</label>;
+  const props = { value: text, placeholder, "aria-label": label ?? (multiline && long ? t("补充提示词") : undefined), onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setText(e.target.value), onBlur: () => { if (text !== value) void save(text).then((ok) => { if (!ok) setText(value); }); }, onKeyDown: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !long) { e.preventDefault(); e.currentTarget.blur(); } } };
+  return <label className={`field${long ? " instructions-field" : ""}`}>{multiline ? <textarea rows={long ? 8 : 2} {...props} /> : <input {...props} />}</label>;
 }
 
-function AssistantModels({ aid }: { aid: string }) {
+/**
+ * 头像下面那一组的两行：标志物和代表色。
+ * 标志物点一下行内改；旁边一个小的「让模型写」，有了以后是「重新写」。正在写时按钮显示进行中的状态，失败显示原因。
+ * 代表色只显示，点进去是颜色列表。主助手是整套头像的基准，没有标志物，也就没有可写的东西，不放按钮。
+ */
+function AssistantLookRows({ aid }: { aid: string }) {
   const s = useApp();
+  const feedback = useAssistantSave(aid);
+  const profile = s.profiles[aid];
+  const [writing, setWriting] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  // 新建助手后的后台写、别的页面点的「让模型写」也在这里显示成进行中
+  useEffect(() => subscribeEvents((ev) => {
+    if (ev.type === "assistant-look" && ev.assistantId === aid) setWriting(ev.writing);
+  }), [aid]);
+  if (!profile) return null;
+  const a = profile.assistant;
+  const look = lookOf(a);
+  const parsed = parseSprite(a.sprite);
+  // 存的是整份：改过内容就带上；不带 error，改过内容上一次写失败的原因就不用了
+  const save = (emblem: string) => feedback.save({ look: { ...(emblem.trim() ? { emblem } : {}) } });
+  const write = async (rewrite: boolean) => {
+    if (writing) return;
+    setFailure(null);
+    setWriting(true);
+    try {
+      // 写完的结果（含记在 look.error 里的原因）已并进助手；这里只记请求本身的失败（比如没配模型）
+      const error = await writeAssistantLook(aid, rewrite);
+      if (error) setFailure(error);
+    } finally {
+      setWriting(false);
+    }
+  };
+  const error = failure ?? a.faceError;
+  return (
+    <>
+      {a.primary ? (
+        <AttrRow label={t("标志物")} value={t("主助手没有标志物")} />
+      ) : (
+        <AttrText
+          label={t("标志物")}
+          value={writing ? t("正在写…") : look.emblem ?? ""}
+          placeholder={t("还没写")}
+          disabled={writing}
+          action={{
+            label: writing ? t("正在写…") : look.emblem ? t("重新写") : t("让模型写"),
+            disabled: writing || feedback.busy,
+            onClick: () => void write(!look.emblem),
+          }}
+          onSave={save}
+        />
+      )}
+      {parsed ? (
+        <AttrRow
+          label={t("代表色")}
+          leading={<span className="look-swatch" style={{ background: COLORS[look.color].o }} />}
+          value={t(COLORS[look.color].name)}
+          onClick={() => openAssistantPick("color")}
+        />
+      ) : null}
+      {error ? <div className="as-err">{error}</div> : null}
+      <SaveMessage message={feedback.message} toast />
+    </>
+  );
+}
+
+/** 长文本的编辑页：一层盖在助手设置上，整页一块输入框，标题栏的返回即保存。 */
+function AssistantFieldPage({ field }: { field: AssistantField }) {
+  const s = useApp();
+  const aid = panelAssistant(s.panelStack, s.sel);
+  const feedback = useAssistantSave(aid);
+  const a = s.profiles[aid]?.assistant;
+  if (!a) return <Empty><DelayedText text={t("正在读取档案…")} /></Empty>;
+  const save = (text: string) => feedback.save({ [field]: text } as Partial<Assistant>);
+  return (
+    <>
+      <AttrEditor
+        value={(field === "dutyLong" ? a.dutyLong : a.instructions) ?? ""}
+        placeholder={
+          field === "dutyLong"
+            ? t("具体管哪些事，什么情况下找它。")
+            : t("写给这个助手的话：性格、说话方式、工作方法、格式要求……都可以。会原样接进它的提示词。")
+        }
+        onSave={save}
+      />
+      <SaveMessage message={feedback.message} toast />
+    </>
+  );
+}
+
+/**
+ * 选择类属性点开后的选项列表：对话模型、默认任务模型、可分派的模型、代表色。
+ * 单选的点一下保存再回来；可分派的模型是多选，改完留在这里，再点标题栏的返回。
+ */
+function AssistantPickPage({ field }: { field: AssistantPick }) {
+  const s = useApp();
+  const aid = panelAssistant(s.panelStack, s.sel);
   const feedback = useAssistantSave(aid);
   const profile = s.profiles[aid];
   const [view, setView] = useState<ModelsView | null>(null);
   useEffect(() => {
     void loadModels().then(setView);
   }, []);
-  const roster = s.settings.settings.models.roster;
+  if (!profile) return <Empty><DelayedText text={t("正在读取档案…")} /></Empty>;
+  const a = profile.assistant;
+  const models = a.models ?? {};
+  const globals = s.settings.settings.models;
+  const roster = globals.roster;
+  const nameOf = (ref: string) => view?.models.find((model) => model.ref === ref)?.name ?? ref;
+  const brandOf = (ref: string) => <BrandIcon size={20} brand={brandForRef(ref, view?.models, s.settings.settings.providers)} />;
+  // 选完就回来；保存失败留在这一页，原因在下面的提示里
+  const pickThenBack = async (patch: Partial<Assistant>) => {
+    if (await feedback.save(patch)) backPanel();
+  };
+
+  if (field === "color") {
+    const look = lookOf(a);
+    const parsed = parseSprite(a.sprite);
+    return (
+      <>
+        <div className="group-card card-rows">
+          {parsed
+            ? COLOR_IDS.map((color) => (
+                <PickRow
+                  key={color}
+                  label={t(COLORS[color].name)}
+                  icon={<span className="look-swatch" style={{ background: COLORS[color].o }} />}
+                  checked={color === look.color}
+                  onClick={() => void pickThenBack({ sprite: faceSprite(parsed.face, color) })}
+                />
+              ))
+            : null}
+        </div>
+        <SaveMessage message={feedback.message} toast />
+      </>
+    );
+  }
+
+  if (field === "allowed") {
+    const allowed = models.allowed ?? [];
+    const current = allowed.length ? allowed : roster.map((entry) => entry.ref);
+    const save = (refs: string[]) => {
+      const next = { ...models };
+      const all = roster.every((entry) => refs.includes(entry.ref));
+      if (refs.length && !all) next.allowed = refs;
+      else delete next.allowed;
+      return feedback.save({ models: next });
+    };
+    return (
+      <>
+        <div className="group-card card-rows">
+          <PickRow label={t("全部")} checked={!allowed.length} onClick={() => void save([])} />
+          {roster.map((entry) => (
+            <PickRow
+              key={entry.ref}
+              label={nameOf(entry.ref)}
+              icon={brandOf(entry.ref)}
+              checked={current.includes(entry.ref)}
+              onClick={() => void save(current.includes(entry.ref) ? current.filter((ref) => ref !== entry.ref) : [...current, entry.ref])}
+            />
+          ))}
+        </div>
+        <SaveMessage message={feedback.message} toast />
+      </>
+    );
+  }
+
+  const key = field === "conversationModel" ? "conversation" : "work";
+  const fallback = globals[key].thinking;
+  const options = [
+    { ref: "", label: t("跟随全局（{name}）", { name: nameOf(globals[key].ref) }), icon: brandOf(globals[key].ref) },
+    ...roster.map((entry) => ({ ref: entry.ref, label: nameOf(entry.ref), icon: brandOf(entry.ref) })),
+  ];
+  const pick = (ref: string) => {
+    const next = { ...models };
+    if (ref) {
+      const thinking = fitThinking(view?.models.find((model) => model.ref === ref), roster.find((entry) => entry.ref === ref)?.thinking ?? fallback);
+      next[key] = { ref, thinking };
+    } else {
+      delete next[key];
+    }
+    void pickThenBack({ models: next });
+  };
+  return (
+    <>
+      <div className="group-card card-rows">
+        {options.map((option) => (
+          <PickRow
+            key={option.ref || "global"}
+            label={option.label}
+            icon={option.icon}
+            checked={(models[key]?.ref ?? "") === option.ref}
+            onClick={() => pick(option.ref)}
+          />
+        ))}
+      </div>
+      <SaveMessage message={feedback.message} toast />
+    </>
+  );
+}
+
+function AssistantModelRows({ aid }: { aid: string }) {
+  const s = useApp();
+  const profile = s.profiles[aid];
+  const [view, setView] = useState<ModelsView | null>(null);
+  useEffect(() => {
+    void loadModels().then(setView);
+  }, []);
   if (!profile) return null;
   const models = profile.assistant.models ?? {};
   const globals = s.settings.settings.models;
   const nameOf = (ref: string) => view?.models.find((model) => model.ref === ref)?.name ?? ref;
-  const entryOf = (ref: string) => roster.find((entry) => entry.ref === ref);
-  const save = (next: NonNullable<typeof models>) => void feedback.save({ models: next });
-
-  const pick = (key: "conversation" | "work") => (ref: string) => {
-    const next = { ...models };
-    if (ref) {
-      const fallback = key === "conversation" ? globals.conversation.thinking : globals.work.thinking;
-      next[key] = { ref, thinking: fitThinking(view?.models.find((model) => model.ref === ref), entryOf(ref)?.thinking ?? fallback) };
-    } else {
-      delete next[key];
-    }
-    save(next);
-  };
-
   const allowed = models.allowed ?? [];
-  const restrict = (refs: string[]) => {
-    const next = { ...models };
-    if (refs.length) next.allowed = refs;
-    else delete next.allowed;
-    save(next);
-  };
-
   const roleRow = (label: string, key: "conversation" | "work") => (
-    <>
-      <div className="lbl">{label}</div>
-      <div className="ctl">
-        <Select className="grow" aria-label={label} value={models[key]?.ref ?? ""} onChange={pick(key)} options={[{ value: "", label: t("跟随全局（{name}）", { name: nameOf(key === "conversation" ? globals.conversation.ref : globals.work.ref) }), icon: <BrandIcon size={20} brand={brandForRef(globals[key].ref, view?.models, s.settings.settings.providers)} /> }, ...rosterOptions(roster, models[key]?.ref, nameOf).map((option) => ({ ...option, icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} /> }))]} />
-      </div>
-    </>
+    <AttrRow
+      label={label}
+      value={models[key]?.ref ? nameOf(models[key]!.ref) : t("跟随全局（{name}）", { name: nameOf(globals[key].ref) })}
+      onClick={() => openAssistantPick(key === "conversation" ? "conversationModel" : "workModel")}
+    />
   );
-
   return (
     <>
-      <PanelSaveStatus message={feedback.message} />
       {roleRow(t("对话模型"), "conversation")}
       {roleRow(t("默认任务模型"), "work")}
-
-      <div className="lbl">{t("可分派的模型")}</div>
-      <div className="ctl">
-        <button className={`hob-btn${allowed.length ? "" : " hob-btn-primary"}`} onClick={() => restrict([])}>
-          {t("全部")}
-        </button>
-        <button
-          className={`hob-btn${allowed.length ? " hob-btn-primary" : ""}`}
-          onClick={() => restrict(roster.map((entry) => entry.ref))}
-        >
-          {t("指定")}
-        </button>
-        <span className="note" style={{ margin: 0 }}>
-          {allowed.length ? t("已选 {n} 个", { n: allowed.length }) : t("可用模型共 {n} 个", { n: roster.length })}
-        </span>
-      </div>
-      {allowed.length ? (
-        <div className="chips" style={{ marginTop: 8 }}>
-          {roster.map((entry) => {
-            const on = allowed.includes(entry.ref);
-            return (
-              <button
-                key={entry.ref}
-                className={`chip${on ? " on" : ""}`}
-                onClick={() =>
-                  restrict(on ? allowed.filter((ref) => ref !== entry.ref) : [...allowed, entry.ref])
-                }
-              >
-                <BrandIcon size={20} brand={brandForRef(entry.ref, view?.models, s.settings.settings.providers)} />{nameOf(entry.ref)}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+      <AttrRow
+        label={t("可分派的模型")}
+        value={allowed.length ? t("已选 {n} 个", { n: allowed.length }) : t("全部")}
+        onClick={() => openAssistantPick("allowed")}
+      />
     </>
   );
 }
@@ -908,41 +1498,17 @@ function AssistantAbilities({ aid }: { aid: string }) {
   const imageReady = s.settings.settings.image.source !== "off";
   const save = (patch: Partial<typeof abilities>) =>
     void feedback.save({ abilities: { ...abilities, ...patch } });
-
-  const row = (label: string, on: boolean, onToggle: () => void, hint?: string) => (
-    <>
-      <div className="ctl">
-        <span style={{ fontSize: 14 }}>{label}</span>
-        <span className="sp" />
-        <button className={`tog${on ? "" : " off"}`} title={on ? t("关闭") : t("开启")} onClick={onToggle} />
-      </div>
-      {hint ? <div className="note">{hint}</div> : null}
-    </>
-  );
-
   return (
     <>
-      <PanelSaveStatus message={feedback.message} />
-      {row(t("执行命令"), abilities.exec, () => save({ exec: !abilities.exec }), t("开启后，任务可以运行命令，并可通过命令访问网络。"))}
-      {row(t("修改文件"), abilities.write, () => save({ write: !abilities.write }), t("开启后，任务可以创建和修改文件。"))}
-      {imageReady ? (
-        row(
-          t("图像生成"),
-          abilities.image,
-          () => save({ image: !abilities.image }),
-          t("开启后，任务可以生成图片，图片以缩略图显示在对话中。"),
-        )
-      ) : (
-        <>
-          <div className="ctl" style={{ marginTop: 8 }}>
-            <span style={{ fontSize: 14, color: "var(--text3)" }}>{t("图像生成")}</span>
-            <span className="sp" />
-            <button className="tog off" disabled title={t("需要先在 设置 → 图像生成 中完成配置")} />
-          </div>
-          <div className="note">{t("需要先在 设置 → 图像生成 中完成配置。")}</div>
-        </>
-      )}
-      <div className="note">{t("读取文件始终可用。")}</div>
+      <AttrToggle label={t("执行命令")} on={abilities.exec} disabled={feedback.busy} onToggle={() => save({ exec: !abilities.exec })} />
+      <AttrToggle label={t("修改文件")} on={abilities.write} disabled={feedback.busy} onToggle={() => save({ write: !abilities.write })} />
+      <AttrToggle
+        label={t("图像生成")}
+        on={imageReady && abilities.image}
+        disabled={!imageReady || feedback.busy}
+        title={imageReady ? undefined : t("需要先在 设置 → 图像生成 中完成配置")}
+        onToggle={() => save({ image: !abilities.image })}
+      />
     </>
   );
 }
@@ -982,47 +1548,94 @@ function AssistantSkills({ aid }: { aid: string }) {
   </>;
 }
 
-/** 换头像：自画的道具（有就排第一个）+ 内置道具，都按当前颜色预览，下面一排换颜色。 */
-function SpritePicker({ aid, sprite, prop, onDone }: { aid: string; sprite: string; prop?: CustomProp; onDone: () => void }) {
+/**
+ * 换头像：所有头像（预设加自己做的）摆成一个网格，主一个网格，不分火苗和别的形象。
+ * 每格画这个头像在当前这一套里的图；没有图的画它火苗里的样子，淡一些。当前的高亮；下面一排颜色。
+ * 自己做的头像、没有助手在用时可以删（接口也会拒还有人在用的）。
+ * 这一套能生成时，最后一格是「＋」：新做一个自定义头像、指过去、开始画（失败能重试）。火苗下没有「＋」。
+ * 不管当前是哪一套，换的都是助手指向的头像（所有形象一起变）。
+ */
+export function SpritePicker({ aid, sprite, series: seriesOverride, onDone }: { aid: string; sprite: string; series?: AvatarSeries; onDone: () => void }) {
+  const s = useApp();
   const feedback = useAssistantSave(aid);
-  const parsed = parseSprite(sprite) ?? { prop: "hob" as const, color: "slate" as const };
+  const series = seriesOverride ?? getAvatarSeries(s.settings.settings.general.avatarSeries);
+  const parsed = parseSprite(sprite);
+  const color = parsed?.color ?? "slate";
   const pick = (next: string) => {
     if (next !== sprite) void feedback.save({ sprite: next });
+  };
+  // 这一套里有图的排前面，没图的（挑了要补画）排后面；火苗里每个头像都有图，顺序不变
+  const all = [...PRESET_FACES, ...s.faces];
+  const faces = [...all.filter((face) => characterForFace(series, face.id)), ...all.filter((face) => !characterForFace(series, face.id))];
+  const usersOf = (faceId: string) => s.assistants.filter((a) => parseSprite(a.sprite)?.face === faceId).length;
+  const canGenerate = canGenerateAvatars(series) && !series.supportsProps && s.settings.settings.image.source !== "off";
+  const [newFace, setNewFace] = useState<{ faceId?: string; error: string | null } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const addFace = async () => {
+    setBusy(true);
+    const result = await createAssistantFace(aid);
+    setBusy(false);
+    setNewFace(result);
+  };
+  const retryNewFace = async () => {
+    if (!newFace?.faceId) return;
+    setBusy(true);
+    const { error } = await designAvatarSeries.generate(series.id, newFace.faceId);
+    setBusy(false);
+    setNewFace(error ? { faceId: newFace.faceId, error } : null);
+  };
+  const removeFace = async (face: Face) => {
+    if (!window.confirm(t("删除头像「{name}」？", { name: face.name }))) return;
+    const error = await deleteAssistantFace(face.id);
+    if (error) feedback.fail(error);
   };
   return (
     <>
       <PanelSaveStatus message={feedback.message} />
       <div className="sprite-pick">
-        {prop ? (
-          <button
-            className={parsed.prop === "custom" ? "on" : undefined}
-            title={t("自画道具")}
-            onClick={() => pick(customSprite(parsed.color))}
-          >
-            <Avatar sprite={customSprite(parsed.color)} prop={prop} size={34} />
+        {faces.map((face) => (
+          <div className="sprite-face" key={face.id}>
+            <button
+              className={face.id === parsed?.face ? "on" : undefined}
+              title={face.name}
+              onClick={() => pick(faceSprite(face.id, color))}
+            >
+              <span className={characterForFace(series, face.id) ? undefined : "sprite-face-missing"}>
+                <Avatar series={series} sprite={faceSprite(face.id, color)} size={34} />
+              </span>
+            </button>
+            {!face.preset && !usersOf(face.id) ? (
+              <button className="sprite-face-del" title={t("删除头像")} aria-label={t("删除头像")} onClick={() => void removeFace(face)}>
+                <Icon name="close" size={10} />
+              </button>
+            ) : null}
+          </div>
+        ))}
+        {canGenerate ? (
+          <button type="button" className="sprite-face sprite-new" title={t("新做一个头像")} aria-label={t("新做一个头像")} disabled={busy} onClick={() => void addFace()}>
+            <span className="series-pending"><Icon name="plus" size={20} /></span>
           </button>
         ) : null}
-        {PROP_IDS.map((p) => (
-          <button
-            key={p}
-            className={p === parsed.prop ? "on" : undefined}
-            title={PROPS[p].label}
-            onClick={() => pick(spriteId(p, parsed.color))}
-          >
-            <Avatar sprite={spriteId(p, parsed.color)} size={34} />
-          </button>
-        ))}
       </div>
+      {newFace?.error ? (
+        <div className="gen-result">
+          <div className="gen-fail">{newFace.error}</div>
+          <div className="gen-actions"><button type="button" className="hob-btn hob-btn-primary" disabled={busy || !newFace.faceId} onClick={() => void retryNewFace()}>{t("重试")}</button></div>
+        </div>
+      ) : null}
       <div className="sprite-colors">
-        {COLOR_IDS.map((c) => (
-          <button
-            key={c}
-            className={c === parsed.color ? "on" : undefined}
-            title={COLORS[c].name}
-            style={{ background: COLORS[c].o }}
-            onClick={() => pick(parsed.prop === "custom" ? customSprite(c) : spriteId(parsed.prop, c))}
-          />
-        ))}
+        {/* 生图系列不跟助手颜色变，这一排没有意义，就不摆出来 */}
+        {series.kind !== "image"
+          ? COLOR_IDS.map((c) => (
+              <button
+                key={c}
+                className={c === color ? "on" : undefined}
+                title={COLORS[c].name}
+                style={{ background: COLORS[c].o }}
+                onClick={() => pick(faceSprite(parsed?.face ?? "hob", c))}
+              />
+            ))
+          : null}
         <button className="hob-btn" onClick={onDone}>
           {t("完成")}
         </button>
@@ -1031,16 +1644,26 @@ function SpritePicker({ aid, sprite, prop, onDone }: { aid: string; sprite: stri
   );
 }
 
-function RuleRow({ aid, rule }: { aid: string; rule: Rule }) {
+function RuleRow({ aid, rule, topic = false, parentLabel, onUpdate, onDelete, onReset }: { aid: string; rule: Rule | EffectiveRule; topic?: boolean; parentLabel?: string; onUpdate?: (text: string) => Promise<string | null>; onDelete?: () => Promise<void>; onReset?: () => void }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(rule.text);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useSaveMessage();
   const cancel = useRef(false);
-  const save = async (patch: { text?: string; mode?: "ask" | "allow" }) => {
+  const effective = "from" in rule ? rule : undefined;
+  const badge = topic && effective
+    ? effective.from === "topic"
+      ? t("本话题的")
+      : effective.changed
+        ? t("本话题改过")
+        : parentLabel ?? t("跟随群")
+    : undefined;
+  const save = async (nextText: string) => {
     setBusy(true);
-    const error = await updateRule(aid, { id: rule.id, ...patch });
+    const error = await (onUpdate ? onUpdate(nextText) : updateRule(aid, { id: rule.id, text: nextText }));
+    setBusy(false);
+    if (!error) setEditing(false);
     setMessage(error ?? t("已保存"));
   };
   const commitText = () => {
@@ -1048,7 +1671,7 @@ function RuleRow({ aid, rule }: { aid: string; rule: Rule }) {
     const value = text.trim();
     if (value === rule.text) { setEditing(false); return; }
     if (!value) { setMessage(t("规则内容不能为空。")); return; }
-    void save({ text: value });
+    void save(value);
   };
   return (
     <div className="rule-wrap">
@@ -1064,31 +1687,38 @@ function RuleRow({ aid, rule }: { aid: string; rule: Rule }) {
           <button className="rule-text" onClick={() => { cancel.current = false; setText(rule.text); setEditing(true); }} disabled={busy} title={t("编辑规则")}>{rule.text}</button>
         )}
         <span className="v">
-          <button className={`rule-mode ${rule.mode}`} disabled={busy} onClick={() => void save({ mode: rule.mode === "ask" ? "allow" : "ask" })} title={t("切换确认方式")}>{rule.mode === "ask" ? t("需确认") : t("直接执行")}</button>
-          <button className="del" title={t("删除这条规则")} disabled={busy} onClick={() => setConfirming(true)}><Icon name="close" size={13} /></button>
+          {badge ? <span className={`rule-badge${effective?.from === "topic" ? " own" : effective?.changed ? " changed" : ""}`}>{badge}</span> : null}
+          {onReset ? <button type="button" className="rule-reset" disabled={busy} onClick={onReset}>{t("恢复跟随")}</button> : null}
+          <button className="del" title={topic && effective?.from === "parent" ? t("本话题不用这条") : t("删除这条规则")} disabled={busy} onClick={() => setConfirming(true)}><Icon name="close" size={13} /></button>
         </span>
       </div>
+      {confirming ? (
+        <div className="rule-confirm">
+          <span>{topic && effective?.from === "parent" ? t("本话题不用这条") : t("删除这条规则")}</span>
+          <span className="sp" />
+          <button type="button" className="hob-btn hob-btn-danger" disabled={busy} onClick={() => { setBusy(true); void (onDelete ? onDelete() : deleteRule(aid, rule.id)).finally(() => { setBusy(false); setConfirming(false); }); }}>{topic && effective?.from === "parent" ? t("停用") : t("删除")}</button>
+          <button type="button" className="hob-btn" disabled={busy} onClick={() => setConfirming(false)}>{t("取消")}</button>
+        </div>
+      ) : null}
       {message ? <SaveMessage message={message} /> : null}
     </div>
   );
 }
 
-function RuleCreator({ aid }: { aid: string }) {
+function RuleCreator({ aid, onAdd }: { aid: string; onAdd?: (text: string) => Promise<string | null> }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
-  const [mode, setMode] = useState<"ask" | "allow">("ask");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useSaveMessage();
-  const cancel = () => { setEditing(false); setText(""); setMode("ask"); setMessage(null); };
+  const cancel = () => { setEditing(false); setText(""); setMessage(null); };
   const save = async () => {
     if (busy || !text.trim()) return;
     setBusy(true);
     setMessage(null);
-    const error = await addRule(aid, text.trim(), mode);
+    const error = await (onAdd ? onAdd(text.trim()) : addRule(aid, text.trim()));
     setBusy(false);
     if (error) { setMessage(error); return; }
     setText("");
-    setMode("ask");
     setEditing(false);
     setMessage(t("已保存"));
   };
@@ -1096,7 +1726,6 @@ function RuleCreator({ aid }: { aid: string }) {
     {editing ? <form className="rule-new" onSubmit={(e) => { e.preventDefault(); void save(); }} onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.preventDefault(); cancel(); } }}>
       <input className="rule-input" autoFocus aria-label={t("规则文字")} placeholder={t("输入规则内容")} maxLength={1000} value={text} disabled={busy} onChange={(e) => setText(e.target.value)} />
       <div className="ctl">
-        <Select aria-label={t("规则确认方式")} value={mode} disabled={busy} onChange={(value) => setMode(value as "ask" | "allow")} options={[{ value: "ask", label: t("需确认") }, { value: "allow", label: t("直接执行") }]} />
         <span className="sp" />
         <button type="button" className="hob-btn" disabled={busy} onClick={cancel}>{t("取消")}</button>
         <button type="submit" className="hob-btn hob-btn-primary" disabled={busy || !text.trim()}>{busy ? t("正在保存…") : t("保存")}</button>
@@ -1111,11 +1740,18 @@ function AssistantPlugins({ aid }: { aid: string }) {
   const [items, setItems] = useState<PluginView[]>([]);
   const [error, setError] = useState("");
   useEffect(() => { void loadPlugins().then(view => setItems(view.plugins)).catch(e => setError(e instanceof Error ? e.message : String(e))); }, [aid]);
-  return <div className="group-card sidebar-card-group">{error && <div className="badline">{error}</div>}{items.map(item => {
+  return <div className="group-card card-rows">{error && <div className="as-err">{error}</div>}{items.map(item => {
     const selected = item.plugin.assistants ?? assistants.map(a => a.id);
     const enabled = selected.includes(aid);
-    return <div className="ctl sidebar-plugin-row" key={item.plugin.id}><PluginIcon name={String(item.manifest.name ?? item.plugin.id)} id={item.plugin.id} manifest={item.manifest} /><span>{String(item.manifest.name ?? item.plugin.id)}</span><span className="sp" /><button className={`tog${enabled ? "" : " off"}`} role="switch" aria-label={String(item.manifest.name ?? item.plugin.id)} aria-checked={enabled} onClick={() => { const next = enabled ? selected.filter(id => id !== aid) : [...selected, aid]; void patchPlugin(item.plugin.id, { assistants: next }).then(updated => setItems(current => current.map(p => p.plugin.id === updated.plugin.id ? updated : p))).catch(e => setError(e instanceof Error ? e.message : String(e))); }} /></div>;
+    const name = String(item.manifest.name ?? item.plugin.id);
+    return <AttrToggle key={item.plugin.id} label={name} icon={<PluginIcon name={name} id={item.plugin.id} manifest={item.manifest} />} on={enabled} onToggle={() => { const next = enabled ? selected.filter(id => id !== aid) : [...selected, aid]; void patchPlugin(item.plugin.id, { assistants: next }).then(updated => setItems(current => current.map(p => p.plugin.id === updated.plugin.id ? updated : p))).catch(e => setError(e instanceof Error ? e.message : String(e))); }} />;
   })}</div>;
+}
+
+function formatTopicModeDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return new Intl.DateTimeFormat(currentLocale() === "en" ? "en-US" : "zh-CN", { year: "numeric", month: "short", day: "numeric" }).format(date);
 }
 
 function AssistantSettings() {
@@ -1124,56 +1760,89 @@ function AssistantSettings() {
   const profile = s.profiles[aid];
   const [picking, setPicking] = useState(false);
   const [archiving, setArchiving] = useState(false);
+  const [confirmTopics, setConfirmTopics] = useState(false);
+  const [topicModeBusy, setTopicModeBusy] = useState(false);
+  const [topicModeError, setTopicModeError] = useState("");
   const feedback = useAssistantSave(aid);
   if (!profile) return <Empty><DelayedText text={t("正在读取档案…")} /></Empty>;
   const a = profile.assistant;
+  const switchTopics = async () => {
+    if (topicModeBusy) return;
+    setTopicModeBusy(true);
+    setTopicModeError("");
+    const err = await enableAssistantTopics(aid);
+    setTopicModeBusy(false);
+    if (err) setTopicModeError(err);
+    else setConfirmTopics(false);
+  };
 
   return (
     <>
       <div className="pgroup">
         <div className="bigav">
-          <Avatar sprite={a.sprite} prop={a.prop} size={96} motion="home" onClick={() => setPicking((v) => !v)} title={t("更换头像")} />
+          <Avatar assistantId={a.id} sprite={a.sprite} size={96} motion="home" onClick={() => setPicking((v) => !v)} title={t("更换头像")} />
         </div>
-        <div className="avatar-hint">{t("点击头像更换")}</div>
-        {picking ? <SpritePicker aid={aid} sprite={a.sprite} prop={a.prop} onDone={() => setPicking(false)} /> : null}
+        <div className="as-name">{a.name}</div>
+        {picking ? <SpritePicker aid={aid} sprite={a.sprite} onDone={() => setPicking(false)} /> : null}
 
-        <PanelSaveStatus message={feedback.message} />
+        <div className="group-card card-rows">
+          <AssistantLookRows aid={aid} />
+        </div>
+
         <div className="sech"><span>{t("基本信息")}</span></div>
-        <div className="group-card sidebar-card-group">
-        <div className="lbl">{t("名字")}</div>
-        <PanelText value={a.name} save={(name) => {
-          if (name.trim()) return feedback.save({ name: name.trim() });
-          feedback.fail(t("名字不能为空。"));
-          return Promise.resolve(false);
-        }} />
-
-        <div className="lbl">{t("职责简介")}</div>
-        <PanelText value={a.duty} save={(duty) => feedback.save({ duty })} />
-
-        <div className="lbl">{t("详细职责")}</div>
-        <PanelText multiline value={a.dutyLong ?? ""} placeholder={t("具体管哪些事，什么情况下找它。")} save={(dutyLong) => feedback.save({ dutyLong })} />
-
-        <div className="lbl">{t("补充提示词")}</div>
-        <PanelText multiline long value={a.instructions ?? ""} placeholder={t("写给这个助手的话：性格、说话方式、工作方法、格式要求……都可以。会原样接进它的提示词。")} save={(instructions) => feedback.save({ instructions })} />
-
-        {!a.primary && a.cwd ? (
-          <>
-            <div className="lbl">{t("工作目录")}</div>
-            <div className="field ro" title={a.cwd}>{a.cwd}</div>
-            <div className="note">{t("创建时已绑定，不可修改。")}</div>
-          </>
-        ) : null}
-
+        <div className="group-card card-rows">
+          <AttrText
+            label={t("名字")}
+            value={a.name}
+            onSave={(name) => {
+              if (!name.trim()) {
+                feedback.fail(t("名字不能为空。"));
+                return Promise.resolve(false);
+              }
+              return feedback.save({ name: name.trim() });
+            }}
+          />
+          <AttrText label={t("职责简介")} value={a.duty} onSave={(duty) => feedback.save({ duty })} />
+          <AttrRow label={t("详细职责")} value={firstLine(a.dutyLong)} onClick={() => openAssistantField("dutyLong")} />
+          <AttrRow label={t("补充提示词")} value={firstLine(a.instructions)} onClick={() => openAssistantField("instructions")} />
+          {!a.primary && a.cwd ? <AttrRow label={t("工作目录")} value={a.cwd} title={a.cwd} /> : null}
+          {!a.primary ? (
+            <AttrRow
+              label={t("对话方式")}
+              value={a.topics ? t("多话题 · 开启于 {date}", { date: formatTopicModeDate(a.topics.enabledAt) }) : t("单会话")}
+              onClick={a.topics ? undefined : () => { setTopicModeError(""); setConfirmTopics(true); }}
+            />
+          ) : null}
         </div>
+        <SaveMessage message={feedback.message} toast />
       </div>
+
+      {confirmTopics ? (
+        <DialogShell
+          label={t("改成多话题")}
+          title={t("改成多话题")}
+          className="topic-mode-dialog"
+          onClose={() => { if (!topicModeBusy) setConfirmTopics(false); }}
+          onSubmit={(event) => { event.preventDefault(); void switchTopics(); }}
+          actions={
+            <>
+              <button type="button" className="hob-btn" disabled={topicModeBusy} onClick={() => setConfirmTopics(false)}>{t("取消")}</button>
+              <button type="submit" className="hob-btn hob-btn-primary" disabled={topicModeBusy}>{t("改成多话题")}</button>
+            </>
+          }
+        >
+          <div className="topic-mode-body">{t("现在这条对话会成为主对话，历史都保留。之后可以为不同的事创建话题，每个话题是独立的对话。改成多话题后不能改回单会话。")}</div>
+          {topicModeError ? <div className="gcreate-error">{topicModeError}</div> : null}
+        </DialogShell>
+      ) : null}
 
       <div className="pgroup">
         <div className="sech">
           <span>{t("模型")}</span>
         </div>
-        <div className="group-card sidebar-card-group"><AssistantModels aid={aid} /></div>
+        <div className="group-card card-rows"><AssistantModelRows aid={aid} /></div>
         <div className="sech"><span>{t("能力")}</span></div>
-        <div className="group-card sidebar-card-group"><AssistantAbilities aid={aid} /></div>
+        <div className="group-card card-rows"><AssistantAbilities aid={aid} /></div>
         <div className="sech"><span>{t("插件")}</span></div>
         <AssistantPlugins aid={aid} />
       </div>
@@ -1183,63 +1852,51 @@ function AssistantSettings() {
           <span>{t("通知与位置")}</span>
         </div>
 
-        <div className="group-card sidebar-card-group">
-        <div className="lbl">{t("通知")}</div>
-        <div className="ctl">
-          <span style={{ fontSize: 14 }}>{t("需要我回答或做完时通知我")}</span>
-          <span className="sp" />
-          <button
-            className={`tog${a.notify ? "" : " off"}`}
-            title={a.notify ? t("关闭通知") : t("开启通知")}
+        <div className="group-card card-rows">
+          <AttrToggle
+            label={t("需要我回答或做完时通知我")}
+            on={a.notify}
             disabled={feedback.busy}
-            onClick={() => void feedback.save({ notify: !a.notify })}
+            onToggle={() => void feedback.save({ notify: !a.notify })}
           />
-        </div>
-        <div className="note">{t("如需在手机上接收推送，请先在 设置 → 通知 中开启本机推送。")}</div>
-
-        {a.primary ? null : (
-          <>
-            <div className="lbl">{t("位置")}</div>
-            <div className="ctl">
-              <span style={{ fontSize: 14 }}>{t("放在顶部")}</span>
-              <span className="sp" />
-              <button
-                className={`tog${a.pinned ? "" : " off"}`}
-                title={a.pinned ? t("取消置顶") : t("放在顶部")}
-                disabled={feedback.busy}
-                onClick={() => void feedback.save({ pinned: !a.pinned })}
-              />
-            </div>
-          </>
-        )}
-
-        {a.primary ? null : <div className="mergebar"><button className="hob-btn" onClick={() => void feedback.save({ hidden: !a.hidden })}>{a.hidden ? t("放回列表") : t("收起这个助手")}</button></div>}
+          {a.primary ? null : (
+            <AttrToggle label={t("放在顶部")} on={a.pinned} disabled={feedback.busy} onToggle={() => void feedback.save({ pinned: !a.pinned })} />
+          )}
+          {a.primary ? null : (
+            <AttrToggle
+              label={t("收起这个助手")}
+              on={Boolean(a.hidden)}
+              disabled={feedback.busy}
+              onToggle={() => void feedback.save({ hidden: !a.hidden })}
+            />
+          )}
         </div>
       </div>
       {a.primary ? null : (
         <div className="pgroup">
           <div className="sech"><span>{t("危险操作")}</span></div>
-          <div className="mergebar sidebar-group">
-            {archiving ? (
-              <div className="mergeconfirm">
-                {t("归档「{name}」？它将从列表中移除，定时任务一并停止。对话、规则和历史任务均保留，不会转交给 Hob。", { name: a.name })}
-                <div className="acts">
-                  <button className="hob-btn hob-btn-primary" onClick={() => void archiveAssistant(aid)}>
-                    {t("确认归档")}
-                  </button>
-                  <button className="hob-btn" onClick={() => setArchiving(false)}>
-                    {t("取消")}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <button className="hob-btn hob-btn-danger" onClick={() => setArchiving(true)}>
-                {t("归档这个助手")}
-              </button>
-            )}
+          <div className="group-card card-rows">
+            <AttrAction label={t("归档这个助手")} danger onClick={() => setArchiving(true)} />
           </div>
         </div>
       )}
+      {archiving ? (
+        <DialogShell
+          label={t("归档这个助手")}
+          title={t("归档这个助手")}
+          className="topic-mode-dialog"
+          onClose={() => setArchiving(false)}
+          onSubmit={(event) => { event.preventDefault(); void archiveAssistant(aid); }}
+          actions={
+            <>
+              <button type="button" className="hob-btn" onClick={() => setArchiving(false)}>{t("取消")}</button>
+              <button type="submit" className="hob-btn hob-btn-danger">{t("确认归档")}</button>
+            </>
+          }
+        >
+          <div className="topic-mode-body">{t("归档「{name}」？它将从列表中移除，定时任务一并停止。对话、规则和历史任务均保留，不会转交给 Hob。", { name: a.name })}</div>
+        </DialogShell>
+      ) : null}
     </>
   );
 }

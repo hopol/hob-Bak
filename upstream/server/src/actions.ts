@@ -1,17 +1,25 @@
 import { t } from "../../shared/i18n.ts";
-import { distinctSprite, parseSprite } from "../../shared/sprites.ts";
+import { allowAlwaysRuleText, askFirstRuleText, matchesRememberRule } from "../../shared/rules.ts";
+import { parseSprite } from "../../shared/sprites.ts";
+import { faceById } from "../../shared/faces.ts";
+import { spriteForFace } from "./faces.ts";
+import { ensureFacePicture } from "./avatar-auto.ts";
+import { EMBLEM_MAX, clampLookText } from "../../shared/look.ts";
 import type { AnswerApprovalBody, Approval, ApprovalAnswer, ApprovalQuestion, Assistant, CardActionRequest, CardActionResult, CardElement, CardRecord, Draft, LoginEntryApproval } from "../../shared/types.ts";
 import { newId, slugify } from "./ids.ts";
+import { placeOf } from "./place.ts";
 import { checkAssistantModels } from "./models.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { clampDuty } from "./text.ts";
 import { monthDayText } from "./time.ts";
 import { cronToChinese } from "./cron-text.ts";
 import { validate } from "./routines.ts";
-import { cardTitle, validateCard } from "./cards.ts";
+import { cardTitle, validateCard, type PluginCardSettlement } from "./cards.ts";
 import { candidateId, fillCandidate, fillLoginPage, hideSecrets, rememberAutoLogin } from "./login.ts";
+import { parseUrl } from "./uri-match.ts";
 import { generateSaveAndFill, newPasswordModeText, passwordCharactersText, NewPasswordError } from "./new-password.ts";
-import { CWD_IMMUTABLE, PRIMARY_CWD_FORBIDDEN, normalizeWorkspaceCwdInput, validateWorkspaceCwd } from "./workspace.ts";
+import { CWD_IMMUTABLE, PRIMARY_CWD_FORBIDDEN, isWorkspaceCwdChanged, normalizeWorkspaceCwdInput, validateWorkspaceCwd } from "./workspace.ts";
+import { setTopicRule } from "./topic-config.ts";
 
 export interface ActionResult {
   status: number;
@@ -96,9 +104,8 @@ function answersText(approval: Approval, questions: ApprovalQuestion[], answers:
 /** 答案的去向：转交回合回到目标助手，群里回到群会话，其余回到这个助手的对话。 */
 async function routeAnswer(runtime: HobRuntime, approval: Approval, reply: string, delegationId?: string): Promise<void> {
   if (delegationId) {
-    void runtime.router.relay(approval.assistantId, reply, delegationId).catch(() => runtime.delegations.turnEnded(delegationId, "目标助手处理失败", true));
-  } else if (approval.groupId) await runtime.router.answerEvent(approval.assistantId, reply, approval.groupId);
-  else await runtime.router.answerEvent(approval.assistantId, reply);
+    void runtime.router.relay(approval.assistantId, reply, delegationId, { userInitiated: true }).catch(() => runtime.delegations.turnEnded(delegationId, "目标助手处理失败", true));
+  } else await runtime.router.answerEvent(approval.assistantId, reply, placeOf(approval));
 }
 
 function cardChildren(element: CardElement): CardElement[] {
@@ -220,13 +227,33 @@ function pluginCard(value: unknown): { card?: CardRecord["card"]; unsupported?: 
   return { card, unsupported: validation.value.unsupportedCount };
 }
 
-/** 插件更新后，它更新前出的、还没处理的卡作废：卡片内容是出卡时旧版定下的，字段和回调可能已经变了。 */
-export function retirePluginCards(runtime: HobRuntime, pluginId: string): void {
+/** 把一张还开着的插件卡结算掉：锁成 done，写上结果或作废原因，推给界面。已经不是 open 的（用户刚答过）不动。 */
+export function settlePluginCard(runtime: HobRuntime, cardId: string, settlement: PluginCardSettlement): CardRecord | undefined {
+  const current = runtime.store.card(cardId);
+  if (!current || current.status !== "open") return undefined;
+  let next: CardRecord = { ...current, status: "done", updatedAt: new Date().toISOString() };
+  if ("result" in settlement) {
+    delete next.feedback;
+    next.result = settlement.result;
+  } else {
+    next.feedback = { unavailable: settlement.unavailable };
+  }
+  runtime.store.saveCard(next);
+  runtime.bus.emit({ type: "card", card: next });
+  return next;
+}
+
+/**
+ * 插件更新后，它更新前出的、还没处理的卡作废：卡片内容是出卡时旧版定下的，字段和回调可能已经变了。
+ * 给了 reason（进程重启）时只作废表单卡：挂着的请求没了；回调卡不靠进程里的状态，照常能点。
+ */
+export function retirePluginCards(runtime: HobRuntime, pluginId: string, reason?: string): void {
   for (const card of runtime.store.cards()) {
     if (card.status !== "open" || card.processing || card.owner.type !== "plugin" || card.owner.pluginId !== pluginId) continue;
-    const next: CardRecord = { ...card, status: "done", feedback: { unavailable: t("{plugin} 更新了，这张卡是更新前出的，已作废。还需要的话，请助手重新发起。", { plugin: card.plugin?.pluginName ?? pluginId }) }, updatedAt: new Date().toISOString() };
-    runtime.store.saveCard(next);
-    runtime.bus.emit({ type: "card", card: next });
+    if (reason && !card.plugin?.elicitation) continue;
+    settlePluginCard(runtime, card.id, {
+      unavailable: reason ?? t("{plugin} 更新了，这张卡是更新前出的，已作废。还需要的话，请助手重新发起。", { plugin: card.plugin?.pluginName ?? pluginId }),
+    });
   }
 }
 
@@ -234,7 +261,22 @@ const pluginCardCalls = new WeakMap<HobRuntime, Set<string>>();
 
 async function answerPluginCard(runtime: HobRuntime, record: CardRecord, input: CardActionRequest): Promise<ActionResult> {
   const plugin = record.plugin;
-  if (!plugin || record.owner.type !== "plugin" || !plugin.callbackTool) return { status: 400, body: { error: "插件卡片没有可用的回调工具" } };
+  if (!plugin || record.owner.type !== "plugin") return { status: 400, body: { error: "插件卡片没有可用的回调工具" } };
+  if (plugin.elicitation) {
+    const outcome = runtime.plugins.answerElicitation(record.id, input);
+    if (!outcome.found) {
+      const error = t("这项确认已失效，请让助手重新发起。");
+      return { status: 409, body: { error, card: settlePluginCard(runtime, record.id, { unavailable: error }) } };
+    }
+    if (!outcome.ok) {
+      const next: CardRecord = { ...record, feedback: { errors: outcome.errors }, updatedAt: new Date().toISOString() };
+      runtime.store.saveCard(next);
+      runtime.bus.emit({ type: "card", card: next });
+      return { status: 200, body: { card: next } };
+    }
+    return { status: 200, body: { card: settlePluginCard(runtime, record.id, { result: outcome.cardResult }) } };
+  }
+  if (!plugin.callbackTool) return { status: 400, body: { error: "插件卡片没有可用的回调工具" } };
   const pluginId = record.owner.type === "plugin" ? record.owner.pluginId : "";
   const installed = runtime.plugins.store.list().find((item) => item.id === pluginId);
   const service = runtime.plugins.states(pluginId).find((item) => item.name === plugin.service);
@@ -285,7 +327,7 @@ async function answerPluginCard(runtime: HobRuntime, record: CardRecord, input: 
     runtime.store.saveCard(next);
     runtime.bus.emit({ type: "card", card: next });
     const text = pluginText(response, runtime, pluginId, redact);
-    if (text) await runtime.router.answerEvent(record.owner.assistantId, `用户在 ${plugin.pluginName} 的卡片「${cardTitle(record.card) || "未命名"}」上点了「${buttonText}」，${plugin.pluginName} 返回：${text}`, record.groupId);
+    if (text) await runtime.router.answerEvent(record.owner.assistantId, `用户在 ${plugin.pluginName} 的卡片「${cardTitle(record.card) || "未命名"}」上点了「${buttonText}」，${plugin.pluginName} 返回：${text}`, placeOf(record));
     return { status: 200, body: { card: next } };
   } catch (error) {
     const message = redact(error instanceof Error ? error.message : String(error));
@@ -345,7 +387,7 @@ export async function answerCard(runtime: HobRuntime, cardId: string, input: Car
   store.saveCard(answered);
   bus.emit({ type: "card", card: answered });
   try {
-    await router.answerEvent(record.owner.assistantId, text, record.groupId);
+    await router.answerEvent(record.owner.assistantId, text, placeOf(record));
   } catch {
     return { status: 503, body: { error: "卡片操作已保存，但没有送回助手" } };
   }
@@ -407,9 +449,9 @@ async function answerFillLoginApproval(runtime: HobRuntime, approval: Approval, 
     reply = `用户没有允许在 ${fill.host} 填写登录。`;
   } else {
     try {
-      const result = await fillCandidate(runtime, approval.assistantId, candidate!, fill.host);
+      const result = await fillCandidate(runtime, approval.assistantId, candidate!, fill.host, fill.pageUrl);
       nextFill = { ...nextFill, state: "filled", result: result.kind === "username" ? `已填好用户名 ${result.username}` : option.key === "C" ? "已登录 · 以后都允许" : "已登录 · 这次允许" };
-      if (option.key === "C") rememberAutoLogin(runtime, candidate!, fill.host);
+      if (option.key === "C") rememberAutoLogin(runtime, candidate!, result.scope);
       reply = result.kind === "username"
         ? `用户允许了在 ${fill.host} 登录，Hob 已填好用户名 ${result.username}，点下一步后再调一次 login 填密码。`
         : `用户允许了在 ${fill.host} 登录，Hob 已填好 ${result.username} 的账号和密码，接下来点登录按钮。`;
@@ -459,9 +501,11 @@ async function answerLoginEntryApproval(runtime: HobRuntime, approval: Approval,
       runtime.bus.emit({ type: "approval", approval: failed });
       return { status: 400, body: { error: message } };
     }
-    // 存进密码管理器的名称用助手写的网站名（去掉「」这类引号），网址用当前主机
+    // 存进密码管理器的名称用助手写的网站名（去掉「」这类引号）；网址带非标准端口时保留协议和端口
     const name = site.trim().replace(/^[「『"'“]+|[」』"'”]+$/g, "") || entry.host;
-    const uris = [`https://${entry.host}`];
+    const parsedEntryUrl = entry.pageUrl ? parseUrl(entry.pageUrl) : undefined;
+    const savedUri = parsedEntryUrl?.port ? parsedEntryUrl.origin : `https://${entry.host}`;
+    const uris = [savedUri];
     let savedId: string;
     try {
       const saved = await runtime.plugins.callCredential(provider, { name, uris, username, password });
@@ -478,7 +522,7 @@ async function answerLoginEntryApproval(runtime: HobRuntime, approval: Approval,
     }
     const candidate = { provider: provider.pluginId, providerName: provider.providerName, id: savedId, uris };
     try {
-      const result = await fillLoginPage(runtime, approval.assistantId, candidate, entry.host, async () => ({ username, password }));
+      const result = await fillLoginPage(runtime, approval.assistantId, candidate, entry.host, async () => ({ username, password }), entry.pageUrl);
       const withoutError = { ...entry };
       delete withoutError.error;
       next = { ...withoutError, provider: provider.pluginId, username, twoStep: result.kind === "username", state: "filled", result: result.kind === "username" ? "已填好用户名" : "已填好" };
@@ -589,22 +633,45 @@ export async function answerApproval(runtime: HobRuntime, approvalId: string, in
 
   if (option?.always) {
     const assistant = store.assistant(approval.assistantId);
-    const ruleText = approval.ruleText?.trim() || option.label;
-    const rules = approval.groupId && store.group(approval.groupId) ? store.groupRules(approval.groupId) : store.rules(approval.assistantId);
-    const existing = rules.find((rule) => rule.text === ruleText);
-    if (existing) {
-      existing.mode = "allow";
-      existing.changedAt = new Date().toISOString();
+    const remember = approval.ruleText?.trim() || option.label;
+    const ruleText = allowAlwaysRuleText(remember);
+    const matchesExisting = (text: string) => matchesRememberRule(text, remember);
+    const group = approval.groupId ? store.group(approval.groupId) : undefined;
+    const assistantTopic = !group && approval.topicId
+      ? store.assistantTopic(approval.assistantId, approval.topicId)
+      : undefined;
+    if (group?.parentId) {
+      const existing = store.groupRules(group.id).find((rule) => matchesExisting(rule.text));
+      setTopicRule(store.groupTopicConfigHost(group.id), {
+        ...(existing ? { id: existing.id } : {}),
+        text: ruleText,
+      });
+    } else if (assistantTopic) {
+      const existing = store.topicRules(approval.assistantId, assistantTopic.id).find((rule) => matchesExisting(rule.text));
+      setTopicRule(store.assistantTopicConfigHost(approval.assistantId, assistantTopic.id), {
+        ...(existing ? { id: existing.id } : {}),
+        text: ruleText,
+      });
     } else {
-      rules.push({ id: newId("r-"), text: ruleText, mode: "allow", changedAt: new Date().toISOString() });
+      const rules = group ? store.groupParentRules(group.id) : store.rules(approval.assistantId);
+      const existing = rules.find((rule) => matchesExisting(rule.text));
+      if (existing) {
+        existing.text = ruleText;
+        existing.changedAt = new Date().toISOString();
+      } else {
+        rules.push({ id: newId("r-"), text: ruleText, changedAt: new Date().toISOString() });
+      }
+      if (group) store.saveGroupRules(group.id, rules);
+      else store.saveRules(approval.assistantId, rules);
     }
-    if (approval.groupId && store.group(approval.groupId)) store.saveGroupRules(approval.groupId, rules);
-    else store.saveRules(approval.assistantId, rules);
     await router.addItem(approval.assistantId, {
       kind: "note",
       icon: "rule",
-      text: t("已记入{owner}的规则 · {rule}", { owner: approval.groupId && store.group(approval.groupId) ? "本群" : assistant?.name ?? approval.assistantId, rule: ruleText }),
-    }, approval.groupId);
+      text: t("已记入{owner}的规则 · {rule}", {
+        owner: group ? (group.parentId ? t("这个话题") : "本群") : assistantTopic ? t("这个话题") : (assistant?.name ?? approval.assistantId),
+        rule: ruleText,
+      }),
+    }, placeOf(approval));
     bus.emit({ type: "profile", assistantId: approval.assistantId });
   }
 
@@ -638,6 +705,10 @@ export interface AssistantPatch {
   abilities?: unknown;
   knowledge?: unknown;
   cwd?: unknown;
+  /** 标志物：写在这个助手指向的头像上（预设头像会被换成一个自定义头像）；模型写失败的原因走 faceError */
+  look?: unknown;
+  /** 上一次让模型选标志物失败的原因（空字符串 = 清掉） */
+  faceError?: unknown;
 }
 
 /**
@@ -648,10 +719,32 @@ export async function updateAssistant(runtime: HobRuntime, id: string, body: Ass
   const { store, bus, router } = runtime;
   const assistant = store.assistant(id);
   if (!assistant) return { status: 404, body: { error: "助手不存在" } };
-  if (body.cwd !== undefined) {
+  if (isWorkspaceCwdChanged(body.cwd, assistant.primary ? undefined : assistant.cwd)) {
     return { status: 400, body: { error: assistant.primary ? PRIMARY_CWD_FORBIDDEN : CWD_IMMUTABLE } };
   }
   if (body.instructions !== undefined && typeof body.instructions !== "string") return { status: 400, body: { error: "说明必须是文字。" } };
+  // 标志物写在头像上：自定义头像原地改（共用的助手一起变），预设头像新建一个头像再指过去
+  let emblemWrite: { emblem?: string; emblemBy?: "model" | "user" } | undefined;
+  if (body.look !== undefined) {
+    if (!body.look || typeof body.look !== "object" || Array.isArray(body.look)) return { status: 400, body: { error: t("头像特征无效。") } };
+    const { emblem, error, emblemBy } = body.look as Record<string, unknown>;
+    if ((emblem !== undefined && typeof emblem !== "string") || (error !== undefined && typeof error !== "string")) {
+      return { status: 400, body: { error: t("标志物要是文字。") } };
+    }
+    if (emblemBy !== undefined && emblemBy !== "model" && emblemBy !== "user") {
+      return { status: 400, body: { error: t("标志物来源无效。") } };
+    }
+    // 主助手是整套头像的基准，没有标志物
+    if (!assistant.primary) {
+      const text = clampLookText(emblem, EMBLEM_MAX);
+      emblemWrite = text ? { emblem: text, emblemBy: emblemBy === "model" ? "model" : "user" } : {};
+    }
+  }
+  let faceError: { value?: string } | undefined;
+  if (body.faceError !== undefined) {
+    if (typeof body.faceError !== "string") return { status: 400, body: { error: t("写标志物失败的原因要是文字。") } };
+    faceError = { ...(body.faceError.trim() ? { value: body.faceError.trim() } : {}) };
+  }
   if (body.knowledge !== undefined) {
     if (!Array.isArray(body.knowledge) || body.knowledge.some((item) => typeof item !== "string")) return { status: 400, body: { error: "知识库绑定无效。" } };
     const collections = (await runtime.knowledge.list()).collections;
@@ -659,8 +752,8 @@ export async function updateAssistant(runtime: HobRuntime, id: string, body: Ass
   }
   if (typeof body.sprite === "string" && body.sprite !== assistant.sprite) {
     const parsed = parseSprite(body.sprite);
-    // custom 要有画法数据才收（画法在 prop 字段上，这里不改它）；否则渲染成空手火苗，不如拒绝
-    if (!parsed || (parsed.prop === "custom" && !assistant.prop)) return { status: 400, body: { error: "头像无效。" } };
+    // 认不出、或者指向一个已经不存在的头像：渲染出来是空手火苗，不如拒
+    if (!parsed || !faceById(parsed.face)) return { status: 400, body: { error: "头像无效。" } };
   }
   let models;
   let abilities;
@@ -674,13 +767,42 @@ export async function updateAssistant(runtime: HobRuntime, id: string, body: Ass
   } catch (error) {
     return { status: 400, body: { error: error instanceof Error ? error.message : String(error) } };
   }
+  // 标志物写在头像上：自定义头像原地改（共用它的助手一起变），预设头像新建一个头像再指过去
+  let faceWriteSprite: string | undefined;
+  let facesChanged = false;
+  if (emblemWrite) {
+    const parsed = parseSprite(assistant.sprite);
+    const face = faceById(parsed?.face);
+    if (!emblemWrite.emblem) {
+      // 清空：自定义头像上删掉；预设头像自带的是画图参考，不动它
+      if (face && !face.preset) {
+        const { emblem: _drop, emblemBy: _dropBy, ...rest } = face;
+        runtime.faces.save(rest);
+        facesChanged = true;
+      }
+    } else if (face && !face.preset) {
+      runtime.faces.save({ ...face, emblem: emblemWrite.emblem, emblemBy: emblemWrite.emblemBy ?? "user" });
+      facesChanged = true;
+    } else {
+      const created = runtime.faces.create({
+        name: emblemWrite.emblem,
+        emblem: emblemWrite.emblem,
+        emblemBy: emblemWrite.emblemBy ?? "user",
+        ...(face?.flame ? { flame: face.flame } : {}),
+        createdBy: id,
+      });
+      faceWriteSprite = spriteForFace(created.id, parsed?.color ?? "orange");
+      facesChanged = true;
+    }
+  }
   const next: Assistant = {
     ...assistant,
     ...(typeof body.name === "string" ? { name: body.name } : {}),
     ...(typeof body.duty === "string" ? { duty: clampDuty(body.duty) } : {}),
     ...(typeof body.dutyLong === "string" ? { dutyLong: body.dutyLong } : {}),
     ...(typeof body.instructions === "string" ? { instructions: body.instructions.trim() || undefined } : {}),
-    ...(typeof body.sprite === "string" ? { sprite: body.sprite } : {}),
+    ...(typeof body.sprite === "string" && !faceWriteSprite ? { sprite: body.sprite } : {}),
+    ...(faceWriteSprite ? { sprite: faceWriteSprite } : {}),
     ...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
     // 置顶区里的位置：拖动头像换位置后按 0、1、2… 存，取整且不为负
     ...(typeof body.pinOrder === "number" && Number.isFinite(body.pinOrder) ? { pinOrder: Math.max(0, Math.round(body.pinOrder)) } : {}),
@@ -691,8 +813,13 @@ export async function updateAssistant(runtime: HobRuntime, id: string, body: Ass
     ...(models ? { models } : {}),
     ...(abilities ? { abilities } : {}),
     ...(Array.isArray(body.knowledge) ? { knowledge: [...new Set(body.knowledge as string[])] } : {}),
+    ...(faceError ? { faceError: faceError.value } : emblemWrite ? { faceError: undefined } : {}),
   };
+  // topics 只允许通过 /topic-mode 单向开启，PATCH 忽略该字段以保留原值
   store.saveAssistant(next);
+  if (facesChanged) bus.emit({ type: "faces", faces: [...runtime.faces.list()] });
+  // 换到一个在这一套里还没有图的头像：开关开着、能生成就给它补画一张（不挡保存）
+  if (typeof body.sprite === "string" && body.sprite !== assistant.sprite) void ensureFacePicture(runtime, next);
   // 工具说明和注册取决于模型及助手能力，变化后重开会话
   if (models || abilities) router.releaseSessions();
   const summary = router.summary(next);
@@ -700,8 +827,33 @@ export async function updateAssistant(runtime: HobRuntime, id: string, body: Ass
   return { status: 200, body: { assistant: summary } };
 }
 
+/**
+ * 单会话转多话题（无损 + 幂等 + 单向）：
+ * 已有 topics 直接返回现状；主助手拒绝；首次开启写 profile.json、在主对话末尾追加分隔 note、释放会话句柄并推送事件。
+ */
+export async function enableAssistantTopics(runtime: HobRuntime, id: string): Promise<ActionResult> {
+  const { store, bus, router } = runtime;
+  const assistant = store.assistant(id);
+  if (!assistant) return { status: 404, body: { error: "助手不存在" } };
+  if (assistant.primary || assistant.id === "hob") {
+    return { status: 400, body: { error: "主助手暂不支持多话题" } };
+  }
+  if (assistant.topics) {
+    return { status: 200, body: router.summary(assistant) };
+  }
+  const next: Assistant = {
+    ...assistant,
+    topics: { enabledAt: new Date().toISOString() },
+  };
+  store.saveAssistant(next);
+  await router.appendNoteAndRelease(id, t("已开启多话题，这里是主对话"));
+  const summary = router.summary(next);
+  bus.emit({ type: "assistant", assistant: summary });
+  return { status: 200, body: summary };
+}
+
 /** 草稿 → 真正创建助手：带规则、定时任务，两边对话各写一行说明。 */
-export async function createFromDraft(runtime: HobRuntime, draftId: string): Promise<ActionResult> {
+export async function createFromDraft(runtime: HobRuntime, draftId: string, options?: { topics?: boolean }): Promise<ActionResult> {
   const { store, bus, router, routines } = runtime;
   const draft = store.draft(draftId);
   if (!draft) return { status: 404, body: { error: "草稿不存在" } };
@@ -726,6 +878,7 @@ export async function createFromDraft(runtime: HobRuntime, draftId: string): Pro
   }
 
   const now = new Date().toISOString();
+  const topicsEnabled = options?.topics ?? draft.topics === true;
   const assistant: Assistant = {
     id,
     name: draft.name,
@@ -733,9 +886,9 @@ export async function createFromDraft(runtime: HobRuntime, draftId: string): Pro
     dutyLong: draft.dutyLong,
     ...(typeof draft.instructions === "string" && draft.instructions.trim() ? { instructions: draft.instructions.trim() } : {}),
     ...(cwd ? { cwd } : {}),
+    ...(topicsEnabled ? { topics: { enabledAt: now } } : {}),
     // 和已有助手撞了头像就换个颜色（自画的图案各不相同，不算撞）
-    sprite: distinctSprite(draft.sprite, store.assistants().map((a) => a.sprite)),
-    ...(draft.prop ? { prop: draft.prop } : {}),
+    sprite: draft.sprite,
     primary: false,
     pinned: false,
     hidden: false,
@@ -750,7 +903,11 @@ export async function createFromDraft(runtime: HobRuntime, draftId: string): Pro
 
   store.saveRules(
     assistant.id,
-    draft.askFirst.map((text) => ({ id: newId("r-"), text, mode: "ask" as const, changedAt: now })),
+    draft.askFirst.map((text) => ({
+      id: newId("r-"),
+      text: askFirstRuleText(text),
+      changedAt: now,
+    })),
   );
   const createdRoutines: string[] = [];
   const savedRoutines: Draft["routines"] = [];
@@ -770,7 +927,6 @@ export async function createFromDraft(runtime: HobRuntime, draftId: string): Pro
   ];
 
   const splitNote = `${monthDayText(runtime.settings.settings.general.timezone)} ${t("由 Hob 创建")}`;
-  await router.ensure(assistant.id);
   await router.addItem(assistant.id, { kind: "note", icon: "split", text: splitNote });
   // 新助手自己的开场：固定模板，不过模型
   await router.addItem(assistant.id, {
@@ -781,11 +937,22 @@ export async function createFromDraft(runtime: HobRuntime, draftId: string): Pro
   });
   await router.addItem(draft.assistantId, { kind: "note", icon: "split", text: t("已创建「{name}」", { name: assistant.name }) });
 
-  const created: Draft = { ...draft, routines: savedRoutines, routinesText: createdRoutines.join("、"), status: "created", createdAssistantId: assistant.id };
+  const created: Draft = {
+    ...draft,
+    ...(options?.topics !== undefined ? { topics: options.topics } : {}),
+    routines: savedRoutines,
+    routinesText: createdRoutines.join("、"),
+    status: "created",
+    createdAssistantId: assistant.id,
+  };
   store.saveDraft(created);
   bus.emit({ type: "draft", draft: created });
   bus.emit({ type: "assistant", assistant: router.summary(assistant) });
-  return { status: 200, body: { assistant: router.summary(assistant), routineReport } };
+  // 头像：当前这一套里这个头像有没有图，没有就看开关和配置要不要补画（所有新建入口都从这里走）
+  const avatar = ensureFacePicture(runtime, assistant);
+  // 头像特征：建好以后在后台让模型写一次，不挡建助手；写失败不影响助手，原因记在设置页上看得到
+  void runtime.assistantLook.writeInBackground(assistant.id);
+  return { status: 200, body: { assistant: router.summary(assistant), routineReport, avatar } };
 }
 
 export function dismissDraft(runtime: HobRuntime, draftId: string): ActionResult {
@@ -827,6 +994,7 @@ export async function archiveAssistant(runtime: HobRuntime, id: string): Promise
   }
 
   router.forget(id);
+  // 它自己做的头像：没人再用的可以删；它生成的图跟着头像走，不随助手删（别的助手可能已经指向同一个头像）
   // 助手走了：从它所在的群里移出，群主换人；群里没人了就一起归档
   await runtime.groups.assistantArchived(id);
   const routines = store.routines().filter((routine) => routine.assistantId === id);

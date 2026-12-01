@@ -30,8 +30,10 @@ import {
   photoUrl,
   retryPending,
   focusComposer,
+  jumpToCurrentItem,
   jumpToDelegation,
   jumpToHandback,
+  openAssistantTopic,
   openFilePreview,
   openLoginDesktop,
   openLivePreview,
@@ -73,18 +75,23 @@ const NOTE_ICON: Record<NoteIcon, IconName> = {
   info: "info",
 };
 
-function NoteWithDetail({ icon, text, detail, fresh }: { icon: NoteIcon; text: string; detail: string; fresh: boolean }) {
+function NoteWithDetail({ icon, text, detail, fresh, itemId, onOpenTarget }: { icon: NoteIcon; text: string; detail: string; fresh: boolean; itemId?: string; onOpenTarget?: () => void }) {
   const long = detail.split("\n").length > 2 || detail.length > 180;
   const [open, setOpen] = useState(false);
   return (
-    <div className={`sys sys-why${fresh ? " enter-fade" : ""}`}>
+    <div className={`sys sys-why${fresh ? " enter-fade" : ""}`} data-item-id={itemId}>
       {icon !== "split" ? <Icon name={NOTE_ICON[icon]} size={14} /> : null}
       {long ? (
         <Disclosure className="sys-why-disclosure" label={text} open={open} onToggle={() => setOpen(value => !value)}>
           <div className="why">{detail}</div>
+          {onOpenTarget ? <button className="sys-group" onClick={onOpenTarget}>{t("前往话题")}</button> : null}
         </Disclosure>
       ) : (
-        <div className="sys-why-body"><div>{text}</div><div className="why">{detail}</div></div>
+        <div className="sys-why-body">
+          <div>{text}</div>
+          <div className="why">{detail}</div>
+          {onOpenTarget ? <button className="sys-group" onClick={onOpenTarget}>{t("前往话题")}</button> : null}
+        </div>
       )}
     </div>
   );
@@ -103,6 +110,12 @@ function useNoHover(): boolean {
   return no;
 }
 
+export function starConversation(s: { gsel: string | null; sel: string | null; tsel: string | null }): { kind: "group" | "topic" | "assistant"; id: string } {
+  if (s.gsel) return { kind: "group", id: s.gsel };
+  if (s.tsel) return { kind: "topic", id: s.tsel };
+  return { kind: "assistant", id: s.sel ?? "" };
+}
+
 /** 气泡下方的一行工具：回复（引用摘要）/ 复制（原文）。 */
 function Tools({
   text,
@@ -116,7 +129,7 @@ function Tools({
   close?: () => void;
 }) {
   const s = useApp();
-  const conversation = s.gsel ? { kind: "group" as const, id: s.gsel } : { kind: "assistant" as const, id: s.sel ?? "" };
+  const conversation = starConversation(s);
   const starred = s.stars.some((star) => star.conversation.kind === conversation.kind && star.conversation.id === conversation.id && star.itemId === itemId);
   const [copied, setCopied] = useState(false);
   const timer = useRef(0);
@@ -166,7 +179,7 @@ type Popup = { anchor: HTMLElement; item: Item; text: string; right: boolean };
 
 function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; close: () => void; selectText: () => void; closing: boolean }) {
   const s = useApp();
-  const conversation = s.gsel ? { kind: "group" as const, id: s.gsel } : { kind: "assistant" as const, id: s.sel ?? "" };
+  const conversation = starConversation(s);
   const starred = s.stars.some((star) => star.conversation.kind === conversation.kind && star.conversation.id === conversation.id && star.itemId === popup.item.id);
   const menu = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ top: number; left: number; above: boolean } | null>(null);
@@ -229,6 +242,10 @@ function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; clo
 }
 
 function jumpToQuote(event: React.MouseEvent<HTMLElement>, itemId: string) {
+  if (typeof jumpToCurrentItem === "function") {
+    void jumpToCurrentItem(itemId);
+    return;
+  }
   const list = event.currentTarget.closest(".col");
   const target = [...(list?.querySelectorAll<HTMLElement>(".message-row[data-item-id]") ?? [])].find((row) => row.dataset.itemId === itemId);
   if (target) flashItem(target.classList.contains("message-card-gesture") ? target.querySelector<HTMLElement>(".jobcard, .q, .igen, .filecard, .imgcard, .media-audio, .media-video") ?? target : target);
@@ -294,7 +311,7 @@ function JobCard({ job: current, round, fresh, itemId }: { job: Job; round?: num
         }}
       >
         <div className="tt">
-          {owner ? <span className="jav"><Avatar sprite={owner.sprite} prop={owner.prop} size={40} /></span> : null}
+          {owner ? <span className="jav"><Avatar assistantId={owner.id} sprite={owner.sprite} size={40} /></span> : null}
           <span className="jt">{job.routineId ? <Icon name="clock" size={14} /> : null}{job.title}</span>
           <span className="stline">
             <StatusTag meta={jobStatusMeta(job, s.jobs)} card animated swapped={swapped}>
@@ -355,16 +372,19 @@ function JobCard({ job: current, round, fresh, itemId }: { job: Job; round?: num
 function DraftCard({ draft }: { draft: Draft }) {
   const s = useApp();
   const [showInstructions, setShowInstructions] = useState(false);
+  const [topics, setTopics] = useState(Boolean(draft.topics));
+  useEffect(() => setTopics(Boolean(draft.topics)), [draft.topics]);
   const created = draft.status === "created" && draft.createdAssistantId;
-  // 建好以后：头像跟着新助手走（可能是自画的道具），细节收起来，留职责和「查看」
+  // 建好以后：头像跟着新助手走，细节收起来，留职责和「查看」
   const made = created ? s.assistants.find((a) => a.id === draft.createdAssistantId) : undefined;
-  const prop = made?.prop ?? draft.prop;
+  // 卡片上的头像按 draft.sprite 指向的头像在当前这一套里取图：和建成后的样子一致
   // 建出来的助手归档了：点过去也没这人了，就说明一下
   const archived = Boolean(created) && !made;
+  const modeValue = created ? Boolean(made?.topics ?? draft.topics) : topics;
   return (
     <div className="draft">
         <div className="top">
-          <Avatar sprite={made?.sprite ?? draft.sprite} prop={prop} size={46} />
+          <Avatar assistantId={made?.id} sprite={made?.sprite ?? draft.sprite} size={46} />
           <div>
             <div className="dn">{draft.name}</div>
             <div className="ds">{draft.status === "created" ? t("新助手 · 已创建") : t("新助手 · 草稿")}</div>
@@ -380,6 +400,17 @@ function DraftCard({ draft }: { draft: Draft }) {
             <span>{draft.cwd}</span>
           </div>
         ) : null}
+        <div className="kv">
+          <span className="k">{t("对话方式")}</span>
+          {created ? (
+            <span>{modeValue ? t("多话题") : t("单会话")}</span>
+          ) : (
+            <div className="seg draft-mode-seg" role="group" aria-label={t("对话方式")} style={{ "--seg-count": 2, "--seg-index": topics ? 1 : 0 } as React.CSSProperties}>
+              <button type="button" className={!topics ? "on" : undefined} aria-pressed={!topics} onClick={() => setTopics(false)}>{t("单会话")}</button>
+              <button type="button" className={topics ? "on" : undefined} aria-pressed={topics} onClick={() => setTopics(true)}>{t("多话题")}</button>
+            </div>
+          )}
+        </div>
         {draft.instructions ? <Disclosure className="draft-instructions-disclosure" label={t("补充提示词")} count={draft.instructions.split("\n").length} open={showInstructions} onToggle={() => setShowInstructions(value => !value)}><div className="draft-instructions">{draft.instructions}</div></Disclosure> : null}
         <div className={`expand${created ? "" : " open"}`} inert={Boolean(created)}>
           <div>
@@ -395,7 +426,7 @@ function DraftCard({ draft }: { draft: Draft }) {
         </div>
         <div className="acts swap" style={{ marginTop: 12 }}>
           <div className={created ? "off" : undefined}>
-            <button className="hob-btn hob-btn-primary" onClick={() => void createDraft(draft.id)}>
+            <button className="hob-btn hob-btn-primary" onClick={() => void createDraft(draft.id, { topics })}>
               {t("创建")}
             </button>
             <button
@@ -418,7 +449,7 @@ function DraftCard({ draft }: { draft: Draft }) {
   );
 }
 
-function DelegationCard({ delegation, fresh }: { delegation: Delegation; fresh: boolean }) {
+function DelegationCard({ delegation, fresh, itemId }: { delegation: Delegation; fresh: boolean; itemId?: string }) {
   const s = useApp();
   const previousStatus = useRef(delegation.status);
   const changed = previousStatus.current !== delegation.status;
@@ -427,7 +458,7 @@ function DelegationCard({ delegation, fresh }: { delegation: Delegation; fresh: 
   const name = target?.name ?? delegation.to;
   const approvals = Object.values(s.approvals).filter((approval) => approval.status === "pending" && (delegation.approvalIds ?? []).includes(approval.id) && approval.source !== "job");
   return (
-    <div className={`hov${fresh ? " enter" : ""}`} id={`delegation-${delegation.id}`}>
+    <div className={`hov${fresh ? " enter" : ""}`} id={`delegation-${delegation.id}`} data-item-id={itemId}>
       {/* 整张卡点进接手的助手（和任务卡一样整张可点、悬停整张变底色）；里面的任务行、提问、按钮各管各的 */}
       <div
         className="b jobcard delegation-card"
@@ -438,7 +469,7 @@ function DelegationCard({ delegation, fresh }: { delegation: Delegation; fresh: 
         onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); void jumpToDelegation(delegation.to, delegation.id, true); } }}
       >
         <div className="tt">
-          {target ? <span className="jav"><Avatar sprite={target.sprite} prop={target.prop} size={40} /></span> : null}
+          {target ? <span className="jav"><Avatar assistantId={target.id} sprite={target.sprite} size={40} /></span> : null}
           <span className="jt">{t("交给「{name}」", { name })}</span>
           <span key={delegation.status} className={changed ? "status-fade" : undefined}><StatusTag meta={DELEGATION_STATUS[delegation.status]} card /></span>
         </div>
@@ -537,7 +568,10 @@ function FillLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean
   const pending = approval.status === "pending" && fill.state !== "mismatch";
   const status = fill.state === "failed" ? fill.result : fill.state === "rejected" ? t("已拒绝") : fill.state === "self" ? t("已选择自己登录") : fill.state === "filled" ? fill.result : undefined;
   const providerNames = [...new Set(fill.candidates.map((candidate) => candidate.providerName))].join(t("、"));
-  const savedHosts = [...new Set(fill.candidates.flatMap((candidate) => candidate.uris.map((uri) => { try { return new URL(uri).hostname; } catch { return uri; } })))];
+  const savedHosts = [...new Set(fill.candidates.flatMap((candidate) => candidate.uris.map((entry) => {
+    const uri = typeof entry === "string" ? entry : entry.uri;
+    try { return new URL(uri).host || uri; } catch { return uri; }
+  })))];
   return (
     <div className={`b q qfill${fresh ? " enter" : ""}`}>
       <div className="qfill-source"><Icon name="key" size={16} />{t("Hob · 填写登录")}</div>
@@ -722,7 +756,7 @@ export function TopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: 
     <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
       <div className="b topiccard" role="button" tabIndex={0} onClick={open} onKeyDown={(event) => { if (event.key === "Enter") open(); }}>
         <div className="tt">
-          {face ? <span className="jav"><Avatar sprite={face.sprite} prop={face.prop} size={40} /></span> : null}
+          {face ? <span className="jav"><Avatar assistantId={face.id} sprite={face.sprite} size={40} /></span> : null}
           <span className="jt">{g.name}</span>
           {g.closedAt ? <StatusTag meta={{ text: t("已关闭"), icon: "archive", color: "", spin: false }} card /> : <button className="topic-enter" onClick={(event) => { event.stopPropagation(); open(); }}>{t("进入话题")} <Icon name="chev" size={13} /></button>}
         </div>
@@ -730,6 +764,35 @@ export function TopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: 
         {g.closedAt
           ? g.closeNote ? <div className="topic-line"><span>{g.closeNote}</span></div> : null
           : <div className="topic-line"><span>{spokenPreview(g, s.assistants)}</span></div>}
+      </div>
+    </div>
+  );
+}
+
+/** 主对话里的话题卡：内容从 assistantTopics 实时取，话题有变化卡片原地更新。 */
+export function AssistantTopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: boolean; itemId: string }) {
+  const s = useApp();
+  const topic = (s.assistantTopics ?? []).find((item) => item.id === topicId);
+  if (!topic) {
+    return (
+      <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
+        <div className="b topiccard gone">{t("话题已不存在")}</div>
+      </div>
+    );
+  }
+  const face = s.assistants.find((a) => a.id === topic.assistantId);
+  const open = () => void openAssistantTopic(topic.assistantId, topic.id);
+  return (
+    <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
+      <div className="b topiccard" role="button" tabIndex={0} onClick={open} onKeyDown={(event) => { if (event.key === "Enter") open(); }}>
+        <div className="tt">
+          {face ? <span className="jav"><Avatar assistantId={face.id} sprite={face.sprite} size={40} /></span> : null}
+          <span className="jt">{topic.name}</span>
+          {topic.closedAt ? <StatusTag meta={{ text: t("已关闭"), icon: "archive", color: "", spin: false }} card /> : <button className="topic-enter" onClick={(event) => { event.stopPropagation(); open(); }}>{t("进入话题")} <Icon name="chev" size={13} /></button>}
+        </div>
+        {topic.closedAt
+          ? topic.closeNote ? <div className="topic-line"><span>{topic.closeNote}</span></div> : null
+          : topic.last ? <div className="topic-line"><span>{plain(topic.last.text)}</span></div> : null}
       </div>
     </div>
   );
@@ -796,7 +859,18 @@ function ItemView({
           <span className="send-progress" aria-label={t("正在发送")}><Icon name="spin" size={16} w={2.2} className="spin" /></span>
         ) : null}
         <div className={`hov right msg${fresh ? " enter-right" : ""}${pend ? " pending" : ""}`}>
-        {forwarded ? <div className="forwarded-line">{forwarded && "assistantId" in forwarded ? (() => { const sender = s.assistants.find((a) => a.id === forwarded.assistantId); return t("从和「{name}」的对话转来", { name: sender?.name ?? forwarded.assistantId }); })() : t("从综合转来")}</div> : null}
+        {forwarded ? (
+          <div className="forwarded-line">
+            {"assistantId" in forwarded
+              ? (!s.gsel && s.sel === forwarded.assistantId
+                  ? t("从主对话转来")
+                  : (() => {
+                      const sender = s.assistants.find((a) => a.id === forwarded.assistantId);
+                      return t("从和「{name}」的对话转来", { name: sender?.name ?? forwarded.assistantId });
+                    })())
+              : t("从综合转来")}
+          </div>
+        ) : null}
         {album ? (
           <div className={`u-album${albumOpen ? " open" : ""}`} ref={hasBubble ? undefined : bubble} style={hasBubble ? undefined : swipeStyle}>
             {!albumOpen ? <PhotoStack photos={photos} onOpen={open} /> : null}
@@ -812,7 +886,7 @@ function ItemView({
         ) : null}
         {hasBubble ? (
         <div className="u" ref={bubble} style={swipeStyle}>
-          {item.from ? <button className="forward-label" onClick={() => void (item.from!.delegationId.startsWith("dg-") ? jumpToDelegation(item.from!.assistantId, item.from!.delegationId, false) : jumpToHandback(item.from!.assistantId, item.from!.delegationId, false))}>{(() => { const sender = s.assistants.find((a) => a.id === item.from!.assistantId); return sender ? <Avatar sprite={sender.sprite} prop={sender.prop} size={16} /> : null; })()}{t("转自 {name}", { name: item.from.name })}</button> : null}
+          {item.from ? <button className="forward-label" onClick={() => void (item.from!.delegationId.startsWith("dg-") ? jumpToDelegation(item.from!.assistantId, item.from!.delegationId, false) : jumpToHandback(item.from!.assistantId, item.from!.delegationId, false))}>{(() => { const sender = s.assistants.find((a) => a.id === item.from!.assistantId); return sender ? <Avatar assistantId={sender.id} sprite={sender.sprite} size={16} /> : null; })()}{t("转自 {name}", { name: item.from.name })}</button> : null}
           {item.quote ? <button className={`quote${quoteWho?.(item.quote.itemId) ? " named" : ""}`} onClick={(event) => jumpToQuote(event, item.quote!.itemId)}>{quoteWho?.(item.quote.itemId) ? t("{name}：", { name: quoteWho(item.quote.itemId)! }) : ""}{item.quote.text}</button> : null}
           {/* 其他附件是气泡里的一行文件卡 */}
           {item.text ? <span className={`u-text${item.from ? " u-brief" : ""}`}>{item.from ? <Brief text={item.text} /> : item.text}</span> : null}
@@ -870,13 +944,20 @@ function ItemView({
   if (item.kind === "note") {
     // 定时任务到执行时间：只写一行。老记录里带着检查到的原始内容，那是给群主的材料，不显示
     if (item.icon === "routine" && isRoutineDueNote(item.text, item.routineId)) {
-      return <div className={`sys routine-note${fresh ? " enter-fade" : ""}`}><Icon name="clock" size={14} /><span>{item.text.replace(/，检查到：[\s\S]*$/u, "")}</span></div>;
+      return <div className={`sys routine-note${fresh ? " enter-fade" : ""}`} data-item-id={item.id}><Icon name="clock" size={14} /><span>{item.text.replace(/，检查到：[\s\S]*$/u, "")}</span></div>;
     }
-    // 长原因用统一展开行；一两行能看完的原文直接显示
-    if (item.detail) return <NoteWithDetail icon={item.icon} text={item.text} detail={item.detail} fresh={fresh} />;
+    const openTarget = !item.handbackId && !(item.icon === "skill" && item.path)
+      ? item.targetGroupId
+        ? () => void openNoteGroup(item.targetGroupId!)
+        : item.targetTopicId && s.sel
+          ? () => void openAssistantTopic(s.sel!, item.targetTopicId!)
+          : undefined
+      : undefined;
+    // 长原因或长汇报用统一展开行；一两行能看完的原文直接显示
+    if (item.detail) return <NoteWithDetail icon={item.icon} text={item.text} detail={item.detail} fresh={fresh} itemId={item.id} onOpenTarget={openTarget} />;
     return (
-      <div className={`sys${fresh ? " enter-fade" : ""}`} id={item.handbackId ? `handback-${item.handbackId}` : undefined}>
-        {item.targetGroupId && !item.handbackId && !(item.icon === "skill" && item.path) ? <button className="sys-group" onClick={() => void openNoteGroup(item.targetGroupId!)}>{item.icon !== "split" ? <Icon name={NOTE_ICON[item.icon]} size={14} /> : null}{item.text}</button> : <>
+      <div className={`sys${fresh ? " enter-fade" : ""}`} id={item.handbackId ? `handback-${item.handbackId}` : undefined} data-item-id={item.id}>
+        {openTarget ? <button className="sys-group" onClick={openTarget}>{item.icon !== "split" ? <Icon name={NOTE_ICON[item.icon]} size={14} /> : null}{item.text}</button> : <>
           {item.icon !== "split" ? <Icon name={NOTE_ICON[item.icon]} size={14} /> : null}
           {item.handbackId ? <button onClick={() => void jumpToHandback("hob", item.handbackId!, true)}>{item.text}</button> : item.icon === "skill" && item.path ? <button onClick={() => openFilePreview(item.path!)}>{item.text}</button> : item.icon === "memory" ? <span className="sys-memory" title={item.text}>{item.text.replace(/[:：,，;；、]+\s*$/u, "")}</span> : item.text}
         </>}
@@ -900,7 +981,7 @@ function ItemView({
   if (item.kind === "draft") {
     const draft = s.drafts[item.draftId];
     return draft ? (
-      <div className={`b wide${enter}`}>
+      <div className={`b wide${enter}`} data-item-id={item.id}>
         <DraftCard draft={draft} />
       </div>
     ) : null;
@@ -908,7 +989,7 @@ function ItemView({
 
   if (item.kind === "delegation") {
     const delegation = s.delegations[item.delegationId];
-    return delegation ? <DelegationCard delegation={delegation} fresh={fresh} /> : null;
+    return delegation ? <DelegationCard delegation={delegation} fresh={fresh} itemId={item.id} /> : null;
   }
 
   if (item.kind === "card") {
@@ -916,7 +997,7 @@ function ItemView({
     return card ? <CardView record={card} fresh={fresh} itemId={item.id} /> : null;
   }
 
-  if (item.kind === "topic") return <TopicCard topicId={item.topicId} fresh={fresh} itemId={item.id} />;
+  if (item.kind === "topic") return item.topicId.startsWith("tp-") ? <AssistantTopicCard topicId={item.topicId} fresh={fresh} itemId={item.id} /> : <TopicCard topicId={item.topicId} fresh={fresh} itemId={item.id} />;
 
   if (item.kind === "image") return <ImageGenCard {...item} fresh={fresh} itemId={item.id} />;
 
@@ -1113,7 +1194,7 @@ function Reactions({ itemId, reactions, group }: { itemId: string; reactions: { 
     const a = s.assistants.find((x) => x.id === r.by);
     return <span className="reaction" key={r.by} title={a?.name}>
       <span className={`reaction-emoji${pop.has(keys[i]) ? " pop" : ""}`} key={r.emoji}>{r.emoji}</span>
-      {group && a ? <Avatar sprite={a.sprite} prop={a.prop} size={16} /> : null}
+      {group && a ? <Avatar assistantId={a.id} sprite={a.sprite} size={16} /> : null}
     </span>;
   })}</div>;
 }
@@ -1144,11 +1225,11 @@ export function ItemList({ items: all }: { items: Item[] }) {
         ) : opensGroup(prev, item) ? (
           <div className="g" />
         ) : null}
-        <GestureCard item={item} tools={toolsFor(item)}><ItemView item={item} inlineDraft={inline} fresh={fresh} tools={toolsFor(item)} /></GestureCard>
+        <GestureCard item={item} tools={toolsFor(item)}><ItemView item={item} inlineDraft={inline} fresh={fresh} tools={toolsFor(item)} forwarded={item.kind === "user" ? item.forwardedFrom : undefined} /></GestureCard>
       </Fragment>,
     );
   }
-  for (const page of visibleLiveCards(Object.values(s.livePages), s.sel)) {
+  for (const page of visibleLiveCards(Object.values(s.livePages), s.sel, s.tsel)) {
     rows.push(<button key={page.callId} className={`att filecard${page.state === "failed" ? " bad" : ""}`} onClick={() => openLivePreview(page.callId)}>
       <span className="ico"><Icon name={page.state === "writing" ? "spin" : "close"} className={page.state === "writing" ? "spin" : ""} size={18} /></span>
       <span><span className="n" style={{ display: "block" }}>{page.title || t("正在生成页面…")}</span><span className="m">{page.state === "failed" ? t("生成失败：{error}", { error: page.error ?? "" }) : t("生成中")}</span></span>
@@ -1200,7 +1281,7 @@ export function GroupItemList({ g, items: all }: { g: GroupSummary; items: Group
       <Fragment key={item.id}>
         {divider}
         <div className="gblock">
-          <div className="gblock-av">{speaker ? <Avatar sprite={speaker.sprite} prop={speaker.prop} size={30} /> : null}</div>
+          <div className="gblock-av">{speaker ? <Avatar assistantId={speaker.id} sprite={speaker.sprite} size={30} /> : null}</div>
           <div className="gblock-main">
             <div className="gblock-name">
               {speaker?.name ?? item.speaker}

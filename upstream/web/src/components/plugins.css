@@ -1,5 +1,13 @@
 .plugins .setnav .navrow { width: 100%; }
 .plugin-head-actions { display: flex; gap: 4px; }
+/* 本地安装（上传插件 zip） */
+.plugin-local-install { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.plugin-local-install .plugin-note { margin-top: 0; }
+/* 插件带的头像系列：合格的可点进画廊详情，不合格的写清哪里不对 */
+.plugin-tool .plugin-tool-link { display: inline-flex; align-items: center; gap: 4px; font: inherit; color: var(--text); cursor: pointer; }
+.plugin-tool .plugin-tool-link:hover { color: var(--accent); }
+.plugin-tool .plugin-tool-name { font-size: 13px; }
+.plugin-series-errors { display: block; margin-top: 3px; color: var(--danger, #d93f2f); font-size: 12px; }
 .plugin-market-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .plugin-source-filter { margin-top: 18px; flex-wrap: wrap; }
 .plugin-source-list { padding: 6px; background: var(--field); border-radius: 14px; }
@@ -12,9 +20,12 @@
 .plugin-navrow { gap: 10px; min-height: 52px; }
 .plugin-navrow .plugin-icon { width: 36px; height: 36px; border-radius: 10px; }
 .plugin-navrow .plugin-icon img { width: 22px; height: 22px; }
-.plugin-nav-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; text-align: left; }
+.plugin-nav-text { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; text-align: left; }
 .plugin-nav-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
 .plugin-nav-text .plugin-state { font-size: 12px; }
+.plugin-update-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; padding: 11px 16px; border-radius: 14px; background: var(--field); }
+.plugin-update-label { color: var(--accent); font-size: 14px; font-weight: 500; }
+.plugin-update-row + .plugin-connection { margin-top: 10px; }
 .plugin-market-nav { gap: 10px; }
 .plugin-categories { display: none; }
 .plugin-main { min-width: 0; }
@@ -86,6 +97,7 @@
 .plugin-config-form .lbl, .plugin-section .lbl { display: block; margin-top: 18px; }
 .plugin-config-form > .lbl:first-child { margin-top: 12px; }
 .plugin-config-form .field { background: var(--bg); margin-top: 6px; }
+.plugin-config-form .select-trigger.field, .plugin-profile-form .select-trigger.field { display: flex; width: 100%; height: auto; padding: 9px 12px; border-radius: 10px; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.6; margin-top: 6px; }
 .lbl .plugin-sub { font-size: 12.5px; color: var(--text3); line-height: 1.55; margin-top: 6px; }
 .plugin-bool-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .plugin-bool .tog { border: 0; cursor: pointer; flex: none; }

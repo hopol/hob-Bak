@@ -8,20 +8,25 @@ import type {
   GroupReplyMode,
   GroupSummary,
   JobStatus,
+  ModelPick,
   NoteIcon,
   SendMessageBody,
 } from "../../shared/types.ts";
 import { newId } from "./ids.ts";
+import { filterSafeFiles } from "./files.ts";
 import { reactionsList } from "./store.ts";
-import { saysNoReply, stripNoReply } from "../../shared/no-reply.ts";
-import { clearTodos, readTodos } from "./todos.ts";
+import { patchOverrides } from "./topic-config.ts";
+import { mayBeNoReply, saysNoReply, stripNoReply } from "../../shared/no-reply.ts";
+import { extractMentions } from "../../shared/mention.ts";
+import { clearTodos, readTodos, todosBusy } from "./todos.ts";
 import { groupTodosPath } from "./config.ts";
 import { nowBlock } from "./now.ts";
 import { cardHistoryLine } from "./cards.ts";
 import { checkAssistantModels } from "./models.ts";
-import type { EventText, NewItem } from "./router.ts";
+import type { EventText, NewItem, TurnOutcome } from "./router.ts";
+import { pushAssistantTurnEnd } from "./push.ts";
 import type { HobRuntime } from "./runtime.ts";
-import { CWD_IMMUTABLE, normalizeWorkspaceCwdInput, topicCwdLockedByGroup, validateWorkspaceCwd } from "./workspace.ts";
+import { CWD_IMMUTABLE, isWorkspaceCwdChanged, normalizeWorkspaceCwdInput, topicCwdLockedByGroup, validateWorkspaceCwd } from "./workspace.ts";
 
 /** 一条用户消息引出的助手回合上限：挡来回 @ 的死循环，不是限制正常协作。 */
 export const MAX_WAVE_TURNS = 20;
@@ -31,23 +36,56 @@ export const RESTART_NOTE = "服务已重启，本轮已中断。";
 export const TOPIC_CLOSED = "这个话题已关闭，重新打开后才能发消息";
 /** 用户关闭话题时没写说明就记这句；助手关闭时由调用方给出说明。 */
 export const CLOSED_TOPIC_REASON = "你关闭了这个话题";
-/** 主助手交来的话题关的时候要写结论：结论会转给主助手。 */
-export const HANDOVER_NOTE_REQUIRED = "note 不能为空：这个话题是 Hob 交给这个群的，结论会转给 Hob，由它告诉用户；不做了的写明原因。";
-/** 群主在话题里收到的那条：这件事是主助手交来的。 */
-export const HANDOVER_EVENT = "这个话题是 Hob 交给这个群的，上面是 Hob 写的交接说明。完成后用 close_topic 写结论，结论会转给 Hob，由它告诉用户。";
+/** 群主在话题里收到的交接说明。 */
+export function handoverEvent(from: string): string {
+  return `这个话题是 ${from} 交给这个群的，上面是 ${from} 写的交接说明。有成品文件要交回时，先用 send_file 发到本话题。完成后用 close_topic 写结论，结论和已交付的文件会转给 ${from}，由它告诉用户。`;
+}
 
 /** 系统写的条目（停下、重启）的发言人。 */
 const SYSTEM = "system";
 
+/** 成员在交给群的话题里结束这一轮发言后，发给群主的事实事件（不代替群主做决定）。 */
+const reviewHandover = () => "群成员已结束这一轮发言。";
+
 /** 结论后面附的任务记录里，任务状态怎么写。 */
 const JOB_STATE: Record<JobStatus, string> = { queued: "排队中", running: "进行中", waiting: "等你回复", done: "已完成", stuck: "受阻", failed: "失败", stopped: "已停止" };
 
+/** 波次内最近一条有实质内容、未分派异步任务的候选推送。 */
+interface WavePushCandidate {
+  assistantId: string;
+  text: string;
+  userInitiated: boolean;
+  bypassBusy: boolean;
+  handoverPending: boolean;
+}
+
+/** 群事件投递的推送控制参数。 */
+export interface DeliverEventOptions {
+  workDone?: boolean;
+  userInitiated?: boolean;
+  bypassBusy?: boolean;
+  files?: string[];
+}
+
 /** 一条用户消息引出的一串助手回合，turns 是已经开了几个（按 @ 接力计，不含全员依次轮到的回合）。 */
 interface Wave {
+  /** 委派话题的成员结束这一轮后要通知群主。停止代数避免恢复被用户停下的接力。 */
+  handoverReviewEpoch?: number;
+  /** 用户明确点名非群主成员或全员回应波次：成员说完不自动再叫醒群主。 */
+  skipHandoverOwnerNotify?: boolean;
   turns: number;
   stopped: boolean;
   pending: number;
+  epoch: number;
   finalSpeaker?: string;
+  userInitiated: boolean;
+  bypassBusy: boolean;
+  /** 触及 MAX_WAVE_TURNS 后另起了群主收尾波次：原波次不再另行推送 */
+  handedToWrapUp?: boolean;
+  /** 本波最近一条可推送的实质回复（用于整波收口推送及下游全 NO_REPLY 时的兜底） */
+  lastPushable?: WavePushCandidate;
+  /** 本波最新动作是否已分派新任务/专卡或报错（若是，收口时不回退推送上游旧回复） */
+  suppressedByAction?: boolean;
   /** 全员回应：用户没点名时，群主这一串跑完后，把还没轮到过的成员按成员顺序依次排上。 */
   allReply?: {
     triggerId: string;
@@ -62,9 +100,10 @@ interface RunningTurn {
   lastId?: string;
   text: string;
   triggerId?: string;
-  /** 事件那一轮：文字先攒着，这一轮结束再写进时间线（以 NO_REPLY 收尾就不写） */
+  /** 事件那一轮（到用户插话为止）：文字照常边写边出，回了 NO_REPLY 的那一段整段不写 */
   event?: true;
-  held?: string[];
+  /** 这一条还没出条目时攒着的开头：可能是 NO_REPLY，确定不是再推 */
+  pending?: string;
   /** 这一轮以 NO_REPLY 收尾：收到了用户消息的话，替它挂 👀 */
   silent?: boolean;
 }
@@ -83,6 +122,11 @@ export type RequestItem = Extract<GroupItem, { kind: "user" | "note" }>;
 
 function isRequestItem(item: GroupItem | undefined): item is RequestItem {
   return item?.kind === "user" || (item?.kind === "note" && item.icon === "routine");
+}
+
+function sentFiles(item: GroupItem): string[] {
+  if (item.kind === "file" && item.path) return [item.path];
+  return item.kind === "image" && item.status === "done" && item.path ? [item.path] : [];
 }
 
 /** 来由的文字：用户消息取原文；定时记录取到点时交给群主的全文，老数据没有 request 就取记录那一行。 */
@@ -108,6 +152,7 @@ export interface UpdateGroupInput {
   listOrder?: unknown;
   cwd?: unknown;
   replyMode?: unknown;
+  pinned?: unknown;
 }
 
 export class GroupManager {
@@ -121,6 +166,8 @@ export class GroupManager {
   private epochs = new Map<string, number>();
   /** 正在往主助手的对话送结论的话题 */
   private delivering = new Set<string>();
+  /** 启动修补流式条目时写入的重启提示 id（供 router.recover 替换为带续跑语义的提示，避免重复两行）。 */
+  private repairedNotes = new Map<string, string>();
 
   constructor(private readonly runtime: HobRuntime) {
     this.repairInterrupted();
@@ -158,7 +205,7 @@ export class GroupManager {
       unread: this.unread(group.id, items),
       busy: this.busyOf(group.id),
       todos: readTodos(groupTodosPath(this.runtime.home, group.id)),
-      ...(this.runtime.router.suggestionsFor(group.ownerId, group.id)?.length ? { suggestions: this.runtime.router.suggestionsFor(group.ownerId, group.id) } : {}),
+      ...(this.runtime.router.suggestionsFor(group.ownerId, { groupId: group.id })?.length ? { suggestions: this.runtime.router.suggestionsFor(group.ownerId, { groupId: group.id }) } : {}),
       ...(Object.keys(activity).length ? { activity } : {}),
     };
   }
@@ -254,7 +301,7 @@ export class GroupManager {
       purpose: group.purpose,
       ownerId: group.ownerId,
       members: group.members,
-      ...(group.replyMode ? { replyMode: group.replyMode } : {}),
+      overrides: {},
       ...(cwd ? { cwd } : {}),
       createdAt: new Date().toISOString(),
       parentId: gid,
@@ -290,7 +337,7 @@ export class GroupManager {
    * 任意助手把一件事交给这个群：开一个话题，把交接说明作为第一条用户条目转进去，
    * 记下是谁交来的，综合里落一行。叫醒群主由调用方发（它还要结束这一轮）。
    */
-  handOver(gid: string, title: unknown, by: string, original: { text: string; files: string[]; itemId?: string; cwd?: unknown }): { topic: Group; item: GroupItem } {
+  handOver(gid: string, title: unknown, by: string, original: { text: string; files: string[]; itemId?: string; cwd?: unknown; fromTopicId?: string }): { topic: Group; item: GroupItem } {
     const topic = this.createTopic(gid, title, by, original.cwd !== undefined ? { cwd: original.cwd } : undefined);
     const item = this.appendItem(topic.id, "user", {
       kind: "user",
@@ -298,10 +345,53 @@ export class GroupManager {
       ...(original.files.length ? { files: original.files } : {}),
       forwardedFrom: { assistantId: by, ...(original.itemId ? { itemId: original.itemId } : {}) },
     });
-    this.store.saveGroup({ ...this.group(topic.id), handover: { by, at: new Date().toISOString() } });
+    this.store.saveGroup({
+      ...this.group(topic.id),
+      handover: {
+        by,
+        at: new Date().toISOString(),
+        ...(original.fromTopicId ? { fromTopicId: original.fromTopicId } : {}),
+      },
+    });
     const byName = this.nameOf(by);
     this.note(gid, by, t("{name} 已将「{topic}」交由这个群处理", { name: byName, topic: topic.name }));
     return { topic: this.group(topic.id), item };
+  }
+
+  /**
+   * 往自己交给这个群的已有话题里继续转交：追加交接说明、已关闭的重新打开（不恢复定时任务），
+   * 清掉上次的 result / deliveredAt 并刷新 handover.at，下次关闭话题时再次把结论送回。
+   */
+  handOverExisting(
+    tid: string,
+    by: string,
+    original: { text: string; files: string[]; fromTopicId?: string },
+  ): { topic: Group; item: GroupItem } {
+    const existing = this.topic(tid);
+    const item = this.appendItem(tid, "user", {
+      kind: "user",
+      text: original.text,
+      ...(original.files.length ? { files: original.files } : {}),
+      forwardedFrom: { assistantId: by },
+    });
+    if (existing.closedAt) this.reopen(tid, { resumeRoutines: false });
+    const live = this.group(tid);
+    const prev = live.handover ?? { by, at: new Date().toISOString() };
+    const { result: _result, resultFiles: _resultFiles, deliveredAt: _deliveredAt, fromTopicId: _fromTopicId, ...restHandover } = prev;
+    const nowIso = new Date().toISOString();
+    const at = nowIso === prev.at ? new Date(Date.now() + 1).toISOString() : nowIso;
+    this.store.saveGroup({
+      ...live,
+      handover: {
+        ...restHandover,
+        by,
+        at,
+        ...(original.fromTopicId ? { fromTopicId: original.fromTopicId } : {}),
+      },
+    });
+    this.publish(tid);
+    if (live.parentId) this.publish(live.parentId);
+    return { topic: this.group(tid), item };
   }
 
   /** 用户或助手关闭话题：写上时间和说明；用户本人没填时用固定的关闭说明。正在跑的回合和任务不停。 */
@@ -315,66 +405,86 @@ export class GroupManager {
   closeByOwner(tid: string, note: unknown): Group {
     const topic = this.topic(tid);
     const text = typeof note === "string" ? note.trim() : "";
-    if (topic.handover && !text) throw new Error(HANDOVER_NOTE_REQUIRED);
+    if (topic.handover && !text) {
+      const from = this.nameOf(topic.handover.by);
+      throw new Error(`note 不能为空：这个话题是 ${from} 交给这个群的，结论会转给 ${from}，由它告诉用户；不做了的写明原因。`);
+    }
     return this.closeTopic(topic, text, text);
   }
 
-  /** 重新打开话题：清掉关闭说明。 */
-  reopen(tid: string): Group {
+  /** 重新打开话题：清掉关闭说明与置顶，默认恢复因关闭而暂停的定时任务（自动重开传 resumeRoutines: false 不恢复）。 */
+  reopen(tid: string, options?: { resumeRoutines?: boolean }): Group {
     const topic = this.topic(tid);
-    const { closedAt: _closedAt, closeNote: _closeNote, ...rest } = topic;
+    const { closedAt: _closedAt, closeNote: _closeNote, pinnedAt: _pinnedAt, ...rest } = topic;
     this.store.saveGroup(rest);
+    if (options?.resumeRoutines !== false) this.runtime.routines.resumeForTopic(tid);
     this.publish(tid);
     if (topic.parentId) this.publish(topic.parentId);
     return this.group(tid);
   }
 
+  /** 已关闭的群话题收到外部结果时自动重开（不恢复定时任务），并在时间线落一行说明。 */
+  reopenForResult(tid: string, noteText: string): boolean {
+    const topic = this.store.group(tid);
+    if (!topic || !topic.parentId || !topic.closedAt) return false;
+    this.reopen(tid, { resumeRoutines: false });
+    this.note(tid, SYSTEM, noteText, "info");
+    this.publish(tid);
+    this.publish(topic.parentId);
+    return true;
+  }
+
   private closeTopic(topic: Group, note: unknown, conclusion: string, by: "user" | "assistant" = "user"): Group {
     const text = typeof note === "string" ? note.trim() : "";
-    const next: Group = { ...topic, closedAt: new Date().toISOString(), ...(text ? { closeNote: text } : {}) };
+    const { pinnedAt: _pinnedAt, ...base } = topic;
+    const next: Group = { ...base, closedAt: new Date().toISOString(), ...(text ? { closeNote: text } : {}) };
     // 上一句结论还在时，这次没给说明就把它清掉，免得卡片上留着旧话
     if (!text && next.closeNote) delete next.closeNote;
-    this.store.saveGroup(next);
-    // 关了这个话题就没人再管它的待办了：没做完的直接清掉，不再写进时间线
-    const left = readTodos(groupTodosPath(this.runtime.home, topic.id));
-    if (left.length) clearTodos(groupTodosPath(this.runtime.home, topic.id));
-    // 主助手交来的话题：先记下要送回去的那句，再送；重新打开再关不再送
+    // 把结论和当时已经交付的文件一起存下来，补送时仍用这一次关闭的内容。
     if (topic.handover && !topic.handover.result) {
       const host = topic.parentId ? this.store.group(topic.parentId) : undefined;
       const groupName = host?.name ?? topic.parentId ?? "";
+      const jobs = this.store.jobs().filter((job) => job.groupId === topic.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const rows = jobs.map((job) => `${job.assistantName ?? job.assistantId}「${job.title}」${JOB_STATE[job.status]}`);
       const result = conclusion
-        ? `交给群「${groupName}」的话题「${topic.name}」关了。结论：${conclusion}${this.topicJobsLine(topic.id)}`
-        : `交给群「${groupName}」的话题「${topic.name}」被${by === "user" ? "用户" : "助手"}关了，没有写结论。${this.topicJobsLine(topic.id)}`;
-      this.store.saveGroup({ ...this.group(topic.id), handover: { ...topic.handover, result } });
-      this.deliverHandover(topic.id);
+        ? `交给群「${groupName}」的话题「${topic.name}」关了。结论：${conclusion}`
+        : `交给群「${groupName}」的话题「${topic.name}」被${by === "user" ? "用户" : "助手"}关了，没有写结论。`;
+      const files = filterSafeFiles(
+        [...this.store.groupItems(topic.id).flatMap(sentFiles), ...jobs.filter((job) => job.status === "done").flatMap((job) => job.files ?? [])],
+        this.runtime.home,
+      );
+      next.handover = {
+        ...topic.handover,
+        result: rows.length ? `${result}\n话题里的任务：${rows.join("；")}` : result,
+        ...(files.length ? { resultFiles: files } : {}),
+      };
     }
+    this.store.saveGroup(next);
+    this.runtime.routines.pauseForTopic(topic.id);
+    // 关了这个话题就没人再管它的待办了：没做完的直接清掉，不再写进时间线
+    const left = readTodos(groupTodosPath(this.runtime.home, topic.id));
+    if (left.length) clearTodos(groupTodosPath(this.runtime.home, topic.id));
+    if (next.handover?.result && !next.handover.deliveredAt) this.deliverHandover(topic.id);
     this.publish(topic.id);
     if (topic.parentId) this.publish(topic.parentId);
     return this.group(topic.id);
-  }
-
-  /**
-   * 这个话题里开过的任务，一行一条，附在交回的结论后面：主助手说得清谁做了什么，不看也能对上。
-   * 同一张任务卡续做几轮只算一条。
-   */
-  private topicJobsLine(tid: string): string {
-    const jobs = this.store.jobs().filter((job) => job.groupId === tid).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    if (!jobs.length) return "";
-    const rows = jobs.map((job) => `${job.assistantName ?? job.assistantId}「${job.title}」${JOB_STATE[job.status]}`);
-    return `\n话题里的任务：${rows.join("；")}`;
   }
 
   /** 把话题的结论送进主助手的对话；送到了记下 deliveredAt。会话条目是去重依据。 */
   private deliverHandover(tid: string): void {
     const topic = this.store.group(tid);
     const handover = topic?.handover;
-    if (!topic || !handover?.result || handover.deliveredAt || this.delivering.has(tid)) return;
+    const result = handover?.result;
+    if (!handover || !result || handover.deliveredAt || this.delivering.has(tid)) return;
     this.delivering.add(tid);
-    void this.runtime.router.handoverResult(handover.by, tid, handover.result).then((received) => {
+    const targetPlace = handover.fromTopicId ? { topicId: handover.fromTopicId } : undefined;
+    const resultFiles = filterSafeFiles(handover.resultFiles, this.runtime.home);
+    void this.runtime.router.handoverResult(handover.by, tid, result, targetPlace, handover.at, resultFiles.length ? resultFiles : undefined).then((received) => {
       if (!received) return;
       const current = this.store.group(tid);
-      if (!current?.handover || current.handover.deliveredAt || current.handover.result !== handover.result) return;
+      if (!current?.handover || current.handover.deliveredAt || current.handover.result !== result) return;
       this.store.saveGroup({ ...current, handover: { ...current.handover, deliveredAt: new Date().toISOString() } });
+      this.runtime.delegations.topicEnded(tid, result, { files: resultFiles });
     }).catch((error) => console.error("话题的结论没送到：", error)).finally(() => this.delivering.delete(tid));
   }
 
@@ -388,10 +498,12 @@ export class GroupManager {
   /** 话题不再依赖工作方式字段。旧群文件里的 workflow 由存储层原样保留。 */
   update(gid: string, patch: UpdateGroupInput): Group {
     const group = this.group(gid);
-    if (patch.cwd !== undefined) throw new Error(CWD_IMMUTABLE);
+    const currentCwd = group.parentId ? (this.store.group(group.parentId)?.cwd ?? group.cwd) : group.cwd;
+    if (isWorkspaceCwdChanged(patch.cwd, currentCwd)) throw new Error(CWD_IMMUTABLE);
     if (group.parentId) {
       return this.updateTopic(group, patch);
     }
+    if (patch.pinned !== undefined) throw new Error("置顶仅适用于话题。");
     const members = patch.members === undefined ? group.members : this.membersOf(patch.members, "群里至少要留一个成员");
     const ownerId = patch.ownerId === undefined ? group.ownerId : this.ownerOf(patch.ownerId, members);
     if (!members.includes(ownerId)) throw new Error("群主必须是成员之一");
@@ -412,83 +524,147 @@ export class GroupManager {
       if (!destination || (destination.parentId ?? destination.id) !== gid || routine.assistantId === ownerId) continue;
       this.runtime.routines.transfer(routine, ownerId);
     }
-    const topicIds = this.topicsOf(gid).map((topic) => topic.id);
+    const removed = group.members.filter((id) => !members.includes(id));
+    const topics = this.topicsOf(gid);
+    const topicIds = topics.map((topic) => topic.id);
+    if (removed.length) {
+      for (const topic of topics) {
+        const memberModels = topic.overrides?.memberModels;
+        if (!memberModels) continue;
+        const clear: Record<string, null> = {};
+        for (const id of removed) {
+          if (id in memberModels) clear[id] = null;
+        }
+        if (Object.keys(clear).length) {
+          patchOverrides(this.store.groupTopicConfigHost(topic.id), { memberModels: clear });
+        }
+      }
+    }
     // 被移出的成员在各话题里的会话也跟着放掉
-    for (const id of group.members) if (!members.includes(id)) this.forgetMemberSessions([gid, ...topicIds], id);
+    for (const id of removed) this.forgetMemberSessions([gid, ...topicIds], id);
     // 换了群主：两边重开会话，群主工具和提示词才跟着换
     if (ownerId !== group.ownerId) for (const id of [group.ownerId, ownerId]) this.forgetMemberSessions([gid, ...topicIds], id);
     this.publish(gid);
-    for (const topic of this.topicsOf(gid)) this.publish(topic.id);
+    for (const topic of topics) this.publish(topic.id);
     return next;
   }
 
-  /** 保存本群的模型覆盖，话题共用所属群的设置。 */
+  /** 保存群或话题的模型覆盖：话题写进 overrides.models，群写进 group.models。 */
   async updateModels(gid: string, patch: unknown): Promise<Group> {
     if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error("模型设置无效");
     await this.runtime.models.get();
     const selected = this.group(gid);
-    const group = selected.parentId ? this.group(selected.parentId) : selected;
-    const models = this.modelPatch(group.models, patch as Record<string, unknown>);
-    const next = { ...group, models };
+    const parsed = this.parseModelInputs(patch as Record<string, unknown>, ["conversation", "work"]);
+    if (selected.parentId) {
+      patchOverrides(this.store.groupTopicConfigHost(selected.id), { models: parsed });
+      for (const id of selected.members) this.runtime.router.releaseGroupMemberSessions(id, [selected.id]);
+      this.publish(selected.id);
+      return this.group(selected.id);
+    }
+    const models = this.applyModelInputs(selected.models, parsed);
+    const next = { ...selected, models };
     this.store.saveGroup(next);
-    const ids = [group.id, ...this.topicsOf(group.id).map((topic) => topic.id)];
-    for (const id of group.members) this.runtime.router.releaseGroupMemberSessions(id, ids);
+    const ids = [selected.id, ...this.topicsOf(selected.id).map((topic) => topic.id)];
+    for (const id of selected.members) this.runtime.router.releaseGroupMemberSessions(id, ids);
     for (const id of ids) this.publish(id);
     return next;
   }
 
-  /** 保存一个成员在所属群的模型覆盖。 */
+  /** 保存一个成员在群或话题的任务模型覆盖（成员层不再单设对话模型）。 */
   async updateMemberModels(gid: string, assistantId: string, patch: Record<string, unknown>): Promise<Group> {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error("模型设置无效");
+    if ("conversation" in patch) throw new Error("成员只能单设任务模型，对话模型在群设置里改");
     await this.runtime.models.get();
     const selected = this.group(gid);
-    const group = selected.parentId ? this.group(selected.parentId) : selected;
-    if (!group.members.includes(assistantId)) throw new Error("助手不是这个群的成员");
-    const models = this.modelPatch(group.memberModels?.[assistantId], patch);
-    const memberModels = { ...group.memberModels };
-    if (models.conversation || models.work) memberModels[assistantId] = models;
+    if (!selected.members.includes(assistantId)) throw new Error("助手不是这个群的成员");
+    const parsed = this.parseModelInputs(patch, ["work"]);
+    if (selected.parentId) {
+      if ("work" in parsed) {
+        patchOverrides(this.store.groupTopicConfigHost(selected.id), {
+          memberModels: { [assistantId]: { work: parsed.work ?? null } },
+        });
+      }
+      this.runtime.router.releaseGroupMemberSessions(assistantId, [selected.id]);
+      this.publish(selected.id);
+      return this.group(selected.id);
+    }
+    const models = this.applyModelInputs(selected.memberModels?.[assistantId], parsed);
+    const memberModels = { ...selected.memberModels };
+    if (models.work) memberModels[assistantId] = { work: models.work };
     else delete memberModels[assistantId];
-    const next = { ...group, memberModels };
+    const next = { ...selected, memberModels };
     this.store.saveGroup(next);
-    this.runtime.router.releaseGroupMemberSessions(assistantId, [group.id, ...this.topicsOf(group.id).map((topic) => topic.id)]);
-    this.publish(group.id);
-    for (const topic of this.topicsOf(group.id)) this.publish(topic.id);
-    return next;
+    this.runtime.router.releaseGroupMemberSessions(assistantId, [selected.id, ...this.topicsOf(selected.id).map((topic) => topic.id)]);
+    this.publish(selected.id);
+    for (const topic of this.topicsOf(selected.id)) this.publish(topic.id);
+    return this.group(selected.id);
   }
 
-  private modelPatch(current: Group["models"], patch: Record<string, unknown>): NonNullable<Group["models"]> {
-    const models = { ...current };
-    for (const key of ["conversation", "work"] as const) {
+  private parseModelInputs(
+    patch: Record<string, unknown>,
+    keys: readonly ("conversation" | "work")[],
+  ): { conversation?: ModelPick | null; work?: ModelPick | null } {
+    const out: { conversation?: ModelPick | null; work?: ModelPick | null } = {};
+    for (const key of keys) {
       if (!(key in patch)) continue;
-      if (patch[key] === null) delete models[key];
+      if (patch[key] === null) out[key] = null;
       else {
         const checked = checkAssistantModels({ models: { [key]: patch[key] } as never }, this.runtime.settings.settings.models.roster, this.runtime.models).models?.[key];
         if (!checked) throw new Error("模型设置无效");
-        models[key] = checked;
+        out[key] = checked;
       }
+    }
+    return out;
+  }
+
+  private applyModelInputs(
+    current: Group["models"],
+    parsed: { conversation?: ModelPick | null; work?: ModelPick | null },
+  ): NonNullable<Group["models"]> {
+    const models = { ...current };
+    for (const key of ["conversation", "work"] as const) {
+      if (!(key in parsed)) continue;
+      if (parsed[key] === null) delete models[key];
+      else if (parsed[key]) models[key] = parsed[key]!;
     }
     return models;
   }
 
-  /** 话题只能改名和回应方式：成员、群主、负责什么跟着所属的群。 */
+  /** 话题只能改名、回应方式、覆盖层模型和置顶：成员、群主、负责什么跟着所属的群。 */
   private updateTopic(topic: Group, patch: UpdateGroupInput): Group {
-    if (patch.cwd !== undefined) throw new Error(CWD_IMMUTABLE);
+    const currentCwd = (topic.parentId ? this.store.group(topic.parentId)?.cwd : undefined) ?? topic.cwd;
+    if (isWorkspaceCwdChanged(patch.cwd, currentCwd)) throw new Error(CWD_IMMUTABLE);
     if (patch.members !== undefined || patch.ownerId !== undefined || patch.purpose !== undefined) {
       throw new Error("话题的成员、群主与职责随所属的群，请在群设置中修改。");
     }
-    const replyMode = this.replyModeOf(patch.replyMode);
-    const next: Group = {
-      ...topic,
-      ...(patch.name !== undefined ? { name: this.text(patch.name, "话题名", 40) } : {}),
-      ...(replyMode !== undefined ? { replyMode } : {}),
-    };
-    this.store.saveGroup(next);
+    if (patch.pinned !== undefined && typeof patch.pinned !== "boolean") {
+      throw new Error("置顶状态无效");
+    }
+    if (patch.pinned === true && topic.closedAt) {
+      throw new Error("已关闭的话题不能置顶，请先重新打开。");
+    }
+    const name = patch.name !== undefined ? this.text(patch.name, "话题名", 40) : undefined;
+    const replyMode = patch.replyMode === null ? null : this.replyModeOf(patch.replyMode);
+    if (replyMode !== undefined) {
+      patchOverrides(this.store.groupTopicConfigHost(topic.id), { replyMode });
+    }
+    if (name !== undefined || patch.pinned !== undefined) {
+      const cur = this.group(topic.id);
+      const { pinnedAt: curPinnedAt, ...withoutPinned } = cur;
+      const next: Group = {
+        ...(patch.pinned === false ? withoutPinned : cur),
+        ...(name !== undefined ? { name } : {}),
+        ...(patch.pinned === true ? { pinnedAt: curPinnedAt ?? new Date().toISOString() } : {}),
+      };
+      this.store.saveGroup(next);
+    }
     this.publish(topic.id);
     if (topic.parentId) this.publish(topic.parentId);
-    return next;
+    return this.group(topic.id);
   }
 
   private forgetMemberSessions(groupIds: string[], assistantId: string): void {
-    for (const gid of groupIds) this.runtime.router.forgetSession(assistantId, gid);
+    for (const gid of groupIds) this.runtime.router.forgetSession(assistantId, { groupId: gid });
   }
 
   /** 结束这个群：先停下正在说话的成员，整个群目录连同各话题一起搬进 archive/groups/。 */
@@ -577,14 +753,19 @@ export class GroupManager {
   async send(gid: string, body: SendMessageBody): Promise<GroupItem> {
     const group = this.group(gid);
     if (group.closedAt) throw new Error(TOPIC_CLOSED);
-    // 和单聊一样：用户在这里又发了话，成员在这里出的、还没答的问题卡就过期了（显示「已结束」），这句话算什么由成员自己判断
+    const explicit = this.explicitTargetsOf(group, body.text, body.quote);
+    const targets = explicit.length ? explicit : [group.ownerId];
+    const allReply = !explicit.length && group.replyMode === "all";
+    const recipients = allReply ? group.members : targets;
+    for (const id of recipients) this.runtime.router.cancelPendingResume(id, { groupId: gid });
+    // 被用户重新叫到的成员可以按新消息继续处理；其他成员仍在等自己问题卡的答复。
     for (const approval of this.store.approvals()) {
-      if (approval.groupId !== gid || approval.source !== "router" || approval.status !== "pending") continue;
+      if (approval.groupId !== gid || approval.source !== "router" || approval.status !== "pending" || !recipients.includes(approval.assistantId)) continue;
       const expired = { ...approval, status: "expired" as const };
       this.store.saveApproval(expired);
       this.bus.emit({ type: "approval", approval: expired });
     }
-    this.runtime.router.clearSuggestions(group.ownerId, gid);
+    this.runtime.router.clearSuggestions(group.ownerId, { groupId: gid });
     const item = this.append(gid, {
       kind: "user",
       speaker: "user",
@@ -594,14 +775,18 @@ export class GroupManager {
     });
     this.bus.emit({ type: "group-item", groupId: gid, item });
     this.publish(gid);
-    const explicit = this.explicitTargetsOf(group, body.text, body.quote);
-    const targets = explicit.length ? explicit : [group.ownerId];
+    const epoch = this.epochs.get(gid) ?? 0;
+    const skipHandoverOwnerNotify = allReply || (explicit.length > 0 && !explicit.includes(group.ownerId));
     const wave: Wave = {
       turns: 0,
       stopped: false,
       pending: 0,
-      ...(!explicit.length && group.replyMode === "all"
-        ? { allReply: { triggerId: item.id, epoch: this.epochs.get(gid) ?? 0, participated: new Set<string>() } }
+      epoch,
+      userInitiated: true,
+      bypassBusy: true,
+      ...(skipHandoverOwnerNotify ? { skipHandoverOwnerNotify: true } : {}),
+      ...(allReply
+        ? { allReply: { triggerId: item.id, epoch, participated: new Set<string>() } }
         : {}),
     };
     for (const id of targets) void this.callTurn(gid, group, id, wave, item.id);
@@ -611,9 +796,9 @@ export class GroupManager {
   /** 停掉这个群里所有成员正在进行的回合（不停任务）；排队里的回合也不再生效。 */
   async stop(gid: string, group?: Group): Promise<void> {
     const target = group ?? this.group(gid);
-    this.runtime.router.clearSuggestions(target.ownerId, gid);
+    this.runtime.router.clearSuggestions(target.ownerId, { groupId: gid });
     this.epochs.set(gid, (this.epochs.get(gid) ?? 0) + 1);
-    await Promise.all(target.members.map((id) => this.runtime.router.stop(id, gid)));
+    await Promise.all(target.members.map((id) => this.runtime.router.stop(id, { groupId: gid })));
   }
 
   /** 用户的消息明确点名了谁：@ 了谁、引用谁的消息就是谁。 */
@@ -633,30 +818,23 @@ export class GroupManager {
     return out.length ? out : [group.ownerId];
   }
 
-  /** @ 名字：按成员名字精确匹配，长名字优先（「家里 NAS」这种带空格的也认）。 */
+  /** @ 名字：按成员名字精确匹配，长名字优先，忽略代码块、链接地址与邮箱里的 @。 */
   private mentions(text: string, group: Group, exclude?: string): string[] {
     const members = group.members
       .filter((id) => id !== exclude)
       .map((id) => ({ id, name: this.nameOf(id) }))
-      .filter((member) => member.name)
-      .sort((a, b) => b.name.length - a.name.length);
-    const out: string[] = [];
-    for (let at = text.indexOf("@"); at !== -1; at = text.indexOf("@", at + 1)) {
-      const rest = text.slice(at + 1);
-      const hit = members.find((member) => rest.startsWith(member.name));
-      if (hit && !out.includes(hit.id)) out.push(hit.id);
-    }
-    return out;
+      .filter((member) => member.name);
+    return extractMentions(text, members);
   }
 
   /** 给一个成员排一轮：同一成员同时被叫两次时排队，第二次的输入包含第一次之后的新条目。 */
-  private schedule(gid: string, assistantId: string, wave: Wave, triggerId: string, event?: EventText, workDone = false, allReplyTurn = false): Promise<void> {
+  private schedule(gid: string, assistantId: string, wave: Wave, triggerId: string, event?: EventText, workDone = true, allReplyTurn = false, eventFiles?: string[]): Promise<void> {
     const key = `${gid}@${assistantId}`;
     const epoch = this.epochs.get(gid) ?? 0;
     wave.pending += 1;
     const previous = this.queues.get(key) ?? Promise.resolve();
     const next = previous
-      .then(() => this.runTurn(gid, assistantId, wave, epoch, triggerId, event, workDone, allReplyTurn))
+      .then(() => this.runTurn(gid, assistantId, wave, epoch, triggerId, event, workDone, allReplyTurn, eventFiles))
       .catch(() => undefined)
       .finally(() => {
         wave.pending = Math.max(0, wave.pending - 1);
@@ -669,14 +847,34 @@ export class GroupManager {
     return next;
   }
 
+  /** 该话题是否仍处于主助手委托办理、尚未关闭交付结论的状态。 */
+  private isHandoverPending(group: Group | undefined): boolean {
+    return Boolean(group?.parentId && group.handover && (!group.handover.result || !group.handover.deliveredAt));
+  }
+
+  /** 整波接力真正停下来后，统一判定并发送本波最终推送（含下游全 NO_REPLY 时的兜底）。 */
+  private flushWavePush(gid: string, wave: Wave): void {
+    if (wave.suppressedByAction || !wave.lastPushable) return;
+    const candidate = wave.lastPushable;
+    wave.lastPushable = undefined;
+    // 主助手委托群办的话题未关闭/未交付前，不推群内纯文字沟通（用户亲自发言/插话/答卡片例外）
+    if ((candidate.handoverPending || this.isHandoverPending(this.store.group(gid))) && !candidate.userInitiated) return;
+    // 后台回流轮次在当前话题仍有其他在跑/排队/等待中的任务时，不推中间进度播报
+    if (!candidate.bypassBusy && this.runtime.router.hasPendingWork(candidate.assistantId, { groupId: gid })) return;
+    pushAssistantTurnEnd(
+      { push: this.runtime.push, store: this.store },
+      { assistantId: candidate.assistantId, place: { groupId: gid }, text: candidate.text },
+    );
+  }
+
   /**
    * 这一串里正在跑的回合都结束时收尾：
    * 全员回应的波次还有没轮到的成员，就按成员列表顺序排上下一个（前一个跑完才轮到下一个）；
-   * 全部跑完后再生成推荐提问。
+   * 全部跑完后再统一决定本波推送，并生成推荐提问。
    */
   private advanceWave(gid: string, wave: Wave): void {
-    if (wave.pending > 0 || wave.stopped) return;
-    if (wave.allReply && (this.epochs.get(gid) ?? 0) === wave.allReply.epoch) {
+    if (wave.pending > 0) return;
+    if (!wave.stopped && wave.allReply && (this.epochs.get(gid) ?? 0) === wave.allReply.epoch) {
       const group = this.store.group(gid);
       if (group && group.replyMode === "all") {
         const nextMember = group.members.find((id) => !wave.allReply!.participated.has(id));
@@ -686,7 +884,18 @@ export class GroupManager {
         }
       }
     }
-    if (wave.finalSpeaker && !wave.stopped) void this.runtime.router.generateSuggestionsFor(wave.finalSpeaker, gid);
+    if (!wave.stopped && wave.handoverReviewEpoch === (this.epochs.get(gid) ?? 0)) {
+      delete wave.handoverReviewEpoch;
+      const group = this.store.group(gid);
+      if (group) {
+        void this.schedule(gid, group.ownerId, wave, "", reviewHandover);
+        return;
+      }
+    }
+    if (!wave.handedToWrapUp && (this.epochs.get(gid) ?? 0) === wave.epoch) {
+      this.flushWavePush(gid, wave);
+    }
+    if (wave.finalSpeaker && !wave.stopped) void this.runtime.router.generateSuggestionsFor(wave.finalSpeaker, { groupId: gid });
   }
 
   /**
@@ -700,12 +909,9 @@ export class GroupManager {
       // 会话刚好收掉（不在流式、或者 abort 了）：照原来的路子排队，话不会丢
       const received = () => {
         this.markSeen(gid, assistantId, input.seenTo);
-        // 插进的是事件那一轮：从用户这条起是回用户的话，前面攒着的先收尾，之后照常边写边推（和单聊一致）
+        // 插进的是事件那一轮：从用户这条起是回用户的话（和单聊一致）
         const turn = this.turns.get(`${gid}@${assistantId}`);
-        if (turn?.event) {
-          this.settleEventTurn(gid, assistantId, turn);
-          delete turn.event;
-        }
+        if (turn?.event) delete turn.event;
       };
       if (await this.runtime.router.steerMember(gid, assistantId, text, this.inputFiles(input), received).catch(() => false)) {
         if (wave.allReply) {
@@ -728,10 +934,28 @@ export class GroupManager {
    * 开一轮（不然流式的文字没有归属，会被丢掉），它说的话照常进时间线。
    * 一个事件算新的一串回合（新的 Wave）。
    */
-  async deliverEvent(gid: string, assistantId: string, text: EventText, triggerId = "", workDone = false): Promise<void> {
+  async deliverEvent(
+    gid: string,
+    assistantId: string,
+    text: EventText,
+    triggerId = "",
+    workDoneOrOptions: boolean | DeliverEventOptions = true,
+  ): Promise<void> {
     const group = this.group(gid);
     if (!group.members.includes(assistantId)) return;
-    await this.schedule(gid, assistantId, { turns: 0, stopped: false, pending: 0 }, triggerId, text, workDone);
+    const options = typeof workDoneOrOptions === "boolean" ? { workDone: workDoneOrOptions } : workDoneOrOptions;
+    const workDone = options.workDone ?? true;
+    const userInitiated = Boolean(options.userInitiated);
+    const bypassBusy = Boolean(options.bypassBusy || userInitiated);
+    const wave: Wave = {
+      turns: 0,
+      stopped: false,
+      pending: 0,
+      epoch: this.epochs.get(gid) ?? 0,
+      userInitiated,
+      bypassBusy,
+    };
+    await this.schedule(gid, assistantId, wave, triggerId, text, workDone, false, options.files);
   }
 
   /**
@@ -753,9 +977,10 @@ export class GroupManager {
     return this.timeline(gid).findLast(isRequestItem);
   }
 
-  private async runTurn(gid: string, assistantId: string, wave: Wave, epoch: number, triggerId: string, event?: EventText, workDone = false, allReplyTurn = false): Promise<void> {
+  private async runTurn(gid: string, assistantId: string, wave: Wave, epoch: number, triggerId: string, event?: EventText, workDone = true, allReplyTurn = false, eventFiles?: string[]): Promise<void> {
     const group = this.store.group(gid);
     if (!group || !group.members.includes(assistantId)) return;
+    if (event === reviewHandover && (group.ownerId !== assistantId || group.closedAt || !group.handover || group.handover.result || todosBusy(this.runtime, assistantId, { groupId: gid }))) return;
     // 用户按了停止：这一轮不再开始
     if ((this.epochs.get(gid) ?? 0) !== epoch) return;
     wave.allReply?.participated.add(assistantId);
@@ -763,42 +988,106 @@ export class GroupManager {
     if (!allReplyTurn && wave.turns >= MAX_WAVE_TURNS) {
       if (!wave.stopped) {
         wave.stopped = true;
+        wave.handedToWrapUp = true;
         this.note(gid, SYSTEM, RELAY_NOTE, "info");
         // 群主在群里收尾：只给它这一轮，它再 @ 人也不接着转，免得停了又起
-        void this.schedule(gid, group.ownerId, { turns: MAX_WAVE_TURNS - 1, stopped: true, pending: 0 }, "", `${RELAY_NOTE}：一条消息引出的助手回复已经超过 ${MAX_WAVE_TURNS} 轮，后面的 @ 不再转给下一个成员。需要的话，把结论整理一下再发一条。`)
+        const wrapWave: Wave = {
+          turns: MAX_WAVE_TURNS - 1,
+          stopped: true,
+          pending: 0,
+          epoch: this.epochs.get(gid) ?? 0,
+          userInitiated: wave.userInitiated,
+          bypassBusy: wave.bypassBusy,
+        };
+        void this.schedule(gid, group.ownerId, wrapWave, "", `${RELAY_NOTE}：一条消息引出的助手回复已经超过 ${MAX_WAVE_TURNS} 轮，后面的 @ 不再转给下一个成员。需要的话，把结论整理一下再发一条。`)
           .catch(() => undefined);
       }
       return;
     }
     // 排到的这一轮已经没有新东西给它（前面那一轮已经带上了）：不跑，不调模型
     const input = this.windowFor(group, assistantId, event === undefined ? triggerId : "");
-    if (event === undefined && !input) return;
+    if ((event === undefined || event === reviewHandover) && !input) return;
+    const reviewing = group.handover && !group.closedAt && !group.handover.result;
+    if (reviewing && assistantId === group.ownerId) delete wave.handoverReviewEpoch;
     if (!allReplyTurn) wave.turns += 1;
+    const handoverPendingAtStart = this.isHandoverPending(group);
+    // 排队期间用户若亲自发了消息（非助手转发的交接说明），本轮即带上了用户发言，视为用户主动触发
+    const hasDirectUserMessage = Boolean(input?.items.some((item) => item.kind === "user" && !item.forwardedFrom));
+    if (hasDirectUserMessage) {
+      wave.userInitiated = true;
+      wave.bypassBusy = true;
+    }
     const key = `${gid}@${assistantId}`;
-    const turn: RunningTurn = { text: "", ...(event !== undefined ? { event: true as const, held: [] } : {}), ...(triggerId ? { triggerId } : {}) };
+    const turn: RunningTurn = { text: "", ...(event !== undefined ? { event: true as const } : {}), ...(triggerId ? { triggerId } : {}) };
     this.turns.set(key, turn);
     let text = "";
+    let outcome: TurnOutcome | undefined;
     try {
-      const prompt = this.inputText(assistantId, group, input ?? { items: [] }, event);
-      await this.runtime.router.deliverMember(gid, assistantId, prompt, () => this.markSeen(gid, assistantId, input?.seenTo), input ? this.inputFiles(input) : [], event === undefined || workDone);
-      if (turn.event) this.settleEventTurn(gid, assistantId, turn);
+      const prompt = this.inputText(assistantId, group, input ?? { items: [] }, event, eventFiles);
+      const files = [...new Set([...(input ? this.inputFiles(input) : []), ...(eventFiles ?? [])])];
+      outcome = await this.runtime.router.deliverMember(
+        gid,
+        assistantId,
+        prompt,
+        () => this.markSeen(gid, assistantId, input?.seenTo),
+        files,
+        event === undefined || workDone || hasDirectUserMessage,
+        { userInitiated: wave.userInitiated, bypassBusy: wave.bypassBusy },
+      );
       text = turn.text;
+      if (reviewing && !wave.skipHandoverOwnerNotify && assistantId !== group.ownerId && !outcome?.error && (!turn.silent || turn.lastId)) wave.handoverReviewEpoch = epoch;
     } catch (error) {
-      // 中途出错：没说到 NO_REPLY，已经写好的那几段照常出（和单聊一致），再写失败原因
-      if (turn.event) this.settleEventTurn(gid, assistantId, turn);
+      // 中途出错：已经写好的那几段照常留着（和单聊一致），再写失败原因
       const message = error instanceof Error ? error.message : String(error);
       this.note(gid, assistantId, t("回复失败：{error}。@{name} 发送一条消息即可重试。", { error: message, name: this.nameOf(assistantId) }), "info");
+      pushAssistantTurnEnd(
+        { push: this.runtime.push, store: this.store },
+        { assistantId, place: { groupId: gid }, error: message },
+      );
+      wave.suppressedByAction = true;
+      wave.lastPushable = undefined;
     } finally {
       this.turns.delete(key);
     }
-    // 这一轮收到了用户的消息、回了 NO_REPLY、自己也没点表情：替它挂 👀，用户看得出消息到了
+    // 这一轮收到了用户的消息、回了 NO_REPLY、自己也没点表情也没有发展示卡片：替它挂 👀，用户看得出消息到了
     const userItem = input?.items.findLast((item) => item.kind === "user");
-    if (userItem && turn.silent && !turn.lastId && !this.store.groupState(gid).reactions?.[userItem.id]?.[assistantId]) this.react(gid, assistantId, "👀", userItem.id);
+    if (userItem && turn.silent && !turn.lastId && !outcome?.text && !this.store.groupState(gid).reactions?.[userItem.id]?.[assistantId]) this.react(gid, assistantId, "👀", userItem.id);
     if ((this.epochs.get(gid) ?? 0) !== epoch) return;
+    if (outcome) {
+      if (outcome.userInitiated) {
+        wave.userInitiated = true;
+        wave.bypassBusy = true;
+      } else if (outcome.bypassBusy) {
+        wave.bypassBusy = true;
+      }
+      if (outcome.error) {
+        pushAssistantTurnEnd(
+          { push: this.runtime.push, store: this.store },
+          { assistantId, place: { groupId: gid }, error: outcome.error },
+        );
+        wave.suppressedByAction = true;
+        wave.lastPushable = undefined;
+      } else if (outcome.dispatched) {
+        wave.suppressedByAction = true;
+        wave.lastPushable = undefined;
+      } else if (outcome.workDone && !outcome.delegation && !outcome.silent && outcome.text) {
+        const handoverPending = handoverPendingAtStart || this.isHandoverPending(this.store.group(gid));
+        wave.lastPushable = {
+          assistantId,
+          text: outcome.text,
+          userInitiated: outcome.userInitiated,
+          bypassBusy: outcome.bypassBusy,
+          handoverPending,
+        };
+        wave.suppressedByAction = false;
+      }
+    }
     // 回复里 @ 了别的成员：接着轮到他们（用这一轮最后一条的 id 当触发条目）
     if (!turn.lastId) return;
     wave.finalSpeaker = assistantId;
-    for (const id of this.mentions(text, group, assistantId)) this.schedule(gid, id, wave, turn.lastId);
+    if (!wave.stopped) {
+      for (const id of this.mentions(text, group, assistantId)) this.schedule(gid, id, wave, turn.lastId);
+    }
   }
 
   /**
@@ -823,14 +1112,18 @@ export class GroupManager {
    * 这一轮的输入：这些条目按「名字：内容」一行一条，前面带现在的时间。
    * 事件那一轮还把事件接在后面，它先看到群里刚发生的事，不照着过时的事件做。
    */
-  private inputText(assistantId: string, group: Group, input: TurnInput, event?: EventText): string {
+  private inputText(assistantId: string, group: Group, input: TurnInput, event?: EventText, eventFiles?: string[]): string {
     const lines = input.items.map((item) => this.lineOf(item, group.id)).filter(Boolean);
-    const body = [lines.join("\n"), ...(event === undefined ? [] : [`[hob-event] ${typeof event === "function" ? event() : event}`])].filter(Boolean).join("\n\n");
-    return `${nowBlock(this.runtime, assistantId, group.id)}\n\n${body}`;
+    const eventText = event === undefined ? undefined : typeof event === "function" ? event() : event;
+    const eventLine = eventText === undefined
+      ? undefined
+      : `[hob-event] ${eventText}${eventFiles?.length ? `\n附件：${eventFiles.join("、")}` : ""}`;
+    const body = [lines.join("\n"), ...(eventLine === undefined ? [] : [eventLine])].filter(Boolean).join("\n\n");
+    return `${nowBlock(this.runtime, assistantId, { groupId: group.id })}\n\n${body}`;
   }
 
   private inputFiles(input: TurnInput): string[] {
-    return input.items.flatMap((item) => item.kind === "user" ? item.files ?? [] : []);
+    return [...new Set(input.items.flatMap((item) => item.kind === "user" ? item.files ?? [] : sentFiles(item)))];
   }
 
   /** 给到哪一条了：下一轮从这里往后算（只调了工具没说话的回合也记得住）。 */
@@ -862,9 +1155,11 @@ export class GroupManager {
         return `${who}：询问了用户${approval ? `「${approval.title}」` : "一个问题"}`;
       }
       case "file":
-        return `${who}：发送了文件「${item.name}」`;
+        return `${who}：发送了文件「${item.name}」（${item.path}）`;
       case "image":
-        return `${who}：生成了一张图片`;
+        if (item.status === "pending") return `${who}：正在生成图片`;
+        if (item.status === "failed") return `${who}：生成图片失败${item.error ? `（${item.error}）` : ""}`;
+        return `${who}：生成了一张图片${item.path ? `（${item.path}）` : ""}`;
       case "draft":
         return `${who}：提议创建一个助手`;
       case "delegation":
@@ -911,9 +1206,12 @@ export class GroupManager {
   delta(gid: string, assistantId: string, delta: string): void {
     const turn = this.turns.get(`${gid}@${assistantId}`);
     if (!turn) return;
-    // 事件那一轮的文字等这一轮结束再写（settle 里先攒着），这里不先出条目
-    if (turn.event) return;
     if (!turn.itemId) {
+      // 开头几个字还可能是 NO_REPLY：先攒着，确定不是再连同攒的一起推
+      turn.pending = (turn.pending ?? "") + delta;
+      if (mayBeNoReply(turn.pending)) return;
+      delta = turn.pending;
+      turn.pending = undefined;
       const item = this.append(gid, { kind: "assistant", speaker: assistantId, text: "", streaming: true });
       turn.itemId = item.id;
       this.bus.emit({ type: "group-item", groupId: gid, item });
@@ -925,15 +1223,11 @@ export class GroupManager {
   settle(gid: string, assistantId: string, text: string): void {
     const turn = this.turns.get(`${gid}@${assistantId}`);
     if (!turn) return;
-    // 事件那一轮：先攒在手里，runTurn 结束时才知道这一轮该不该说
-    if (turn.event) {
-      if (text.trim()) (turn.held ??= []).push(text);
-      return;
-    }
     const id = turn.itemId;
     turn.itemId = undefined;
-    // NO_REPLY 这个词永远不显示：去掉之后什么都不剩，就当作这一段没说
-    const visible = stripNoReply(text);
+    turn.pending = undefined;
+    // NO_REPLY 这个词永远不显示：去掉之后什么都不剩，就当作这一段没说；事件那一轮回了 NO_REPLY 的这一段整段不写
+    const visible = turn.event && saysNoReply(text) ? "" : stripNoReply(text);
     if (saysNoReply(text)) turn.silent = true;
     if (!visible) {
       // 只流出了空白（工具调用前的换行）：把那条流式条目收掉，重启时才不会当成中断
@@ -944,26 +1238,6 @@ export class GroupManager {
     const item = this.append(gid, { kind: "assistant", speaker: assistantId, text: visible }, id ?? this.nextId(gid));
     turn.lastId = item.id;
     this.bus.emit({ type: "group-item", groupId: gid, item });
-    this.publish(gid);
-  }
-
-  /**
-   * 事件那一轮收尾：以 NO_REPLY 收尾就一段都不写，也不按里面的 @ 叫人；
-   * 不然把攒着的各段照原来那样按顺序写进时间线。
-   */
-  private settleEventTurn(gid: string, assistantId: string, turn: RunningTurn): void {
-    const held = turn.held ?? [];
-    turn.held = [];
-    if (!held.length) return;
-    if (saysNoReply(held.at(-1)!)) { turn.silent = true; return; }
-    for (const one of held) {
-      const text = stripNoReply(one);
-      if (!text) continue;
-      turn.text += text;
-      const item = this.append(gid, { kind: "assistant", speaker: assistantId, text });
-      turn.lastId = item.id;
-      this.bus.emit({ type: "group-item", groupId: gid, item });
-    }
     this.publish(gid);
   }
 
@@ -985,9 +1259,9 @@ export class GroupManager {
   }
 
   /** 一行系统提示（停下、重启、无响应、记忆已更新）。 */
-  note(gid: string, speaker: string, text: string, icon: NoteIcon = "info", detail?: string, targetGroupId?: string): GroupItem {
+  note(gid: string, speaker: string, text: string, icon: NoteIcon = "info", detail?: string, targetGroupId?: string, files?: string[]): GroupItem {
     const visibleText = text === RELAY_NOTE ? t("群内转交次数过多，已在此暂停。") : text === RESTART_NOTE ? t("服务已重启，本轮已中断。") : text;
-    return this.appendItem(gid, speaker, { kind: "note", icon, text: visibleText, ...(detail ? { detail } : {}), ...(targetGroupId ? { targetGroupId } : {}) });
+    return this.appendItem(gid, speaker, { kind: "note", icon, text: visibleText, ...(detail ? { detail } : {}), ...(targetGroupId ? { targetGroupId } : {}), ...(files?.length ? { files } : {}) });
   }
 
   /** 给这个群（或话题）时间线上最新的一条用户消息（或指定的那条）点表情回应；再点会换掉。 */
@@ -1052,13 +1326,30 @@ export class GroupManager {
     return group;
   }
 
+  /** 重启时在群时间线写一条提示；若启动修补刚写过占位提示则原地替换，避免重复两行。 */
+  recordRestartNote(gid: string, assistantId: string, text: string): GroupItem {
+    const existingId = this.repairedNotes.get(gid);
+    if (existingId) {
+      this.repairedNotes.delete(gid);
+      const existing = this.store.groupItems(gid).find((entry) => entry.id === existingId);
+      if (existing && existing.kind === "note") {
+        const updated: GroupItem = { ...existing, speaker: assistantId, text };
+        this.store.appendGroupItem(gid, updated);
+        this.bus.emit({ type: "group-item", groupId: gid, item: updated });
+        return updated;
+      }
+    }
+    return this.note(gid, assistantId, text, "info");
+  }
+
   /** 重启：被中断的回合和单聊一样不续，但时间线里留一条说明，不留永远在流式的条目。 */
   private repairInterrupted(): void {
     for (const group of this.store.groups()) {
       for (const item of this.store.groupItems(group.id)) {
         if (item.kind !== "assistant" || !item.streaming) continue;
         this.store.appendGroupItem(group.id, { ...item, streaming: false });
-        this.note(group.id, SYSTEM, RESTART_NOTE, "info");
+        const note = this.note(group.id, SYSTEM, RESTART_NOTE, "info");
+        this.repairedNotes.set(group.id, note.id);
       }
     }
   }

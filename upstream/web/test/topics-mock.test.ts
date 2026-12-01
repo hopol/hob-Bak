@@ -79,6 +79,22 @@ describe("mock：话题和待办", () => {
     expect(sent?.item.text).toBe("在吗");
   });
 
+  it("话题置顶：支持置顶/取消置顶，关闭后置顶失效且重开不恢复", async () => {
+    const { api } = mock("topics");
+    expect(await error(() => api.patchGroup("g-topics", { pinned: true }))).toBe("置顶仅适用于话题。");
+    const pinned = await api.patchGroup("t-export", { pinned: true });
+    expect(pinned.pinnedAt).toBeTruthy();
+    const unpinned = await api.patchGroup("t-export", { pinned: false });
+    expect(unpinned.pinnedAt).toBeUndefined();
+
+    await api.patchGroup("t-export", { pinned: true });
+    const closed = await api.closeTopic("t-export", { note: "完成了" });
+    expect(closed.pinnedAt).toBeUndefined();
+    expect(await error(() => api.patchGroup("t-export", { pinned: true }))).toContain("已关闭的话题不能置顶");
+    const reopened = await api.reopenTopic("t-export");
+    expect(reopened.pinnedAt).toBeUndefined();
+  });
+
   it("话题只能改名字", async () => {
     const { api } = mock("topics");
     expect(await error(() => api.patchGroup("t-remember", { purpose: "改负责什么" }))).toBe("话题只能改名字。");
@@ -118,5 +134,37 @@ describe("mock：话题和待办", () => {
     const removed = events.flatMap((event) => (event.type === "group_removed" ? [event.id] : []));
     expect(removed).toContain("g-topics");
     expect(removed.filter((id) => id.startsWith("t-"))).toHaveLength(5);
+  });
+
+  it("关闭话题暂停启用中定时并记 pausedBy；重开只恢复 pausedBy 的", async () => {
+    const { api } = mock("topics");
+    const topicActive = (await api.createRoutine({ assistantId: "po", groupId: "t-remember", name: "话题巡检", instruction: "查进度", schedules: ["0 9 * * *"], active: true })).routine;
+    const topicExplicitPaused = (await api.createRoutine({ assistantId: "po", groupId: "t-remember", name: "关闭后显式停用", instruction: "查进度", schedules: ["0 11 * * *"], active: true })).routine;
+    const topicPaused = (await api.createRoutine({ assistantId: "po", groupId: "t-remember", name: "手动暂停", instruction: "不用跑", schedules: ["0 10 * * *"], active: false })).routine;
+    const generalActive = (await api.createRoutine({ assistantId: "po", groupId: "g-topics", name: "综合汇总", instruction: "汇总", schedules: ["0 8 * * *"], active: true })).routine;
+
+    await api.closeTopic("t-remember", { note: "先告一段落" });
+    const afterClose = (await api.bootstrap()).routines;
+    expect(afterClose.find((r) => r.id === topicActive.id)).toMatchObject({ active: false, pausedBy: "topicClosed" });
+    expect(afterClose.find((r) => r.id === topicExplicitPaused.id)).toMatchObject({ active: false, pausedBy: "topicClosed" });
+    expect(afterClose.find((r) => r.id === topicPaused.id)?.active).toBe(false);
+    expect(afterClose.find((r) => r.id === topicPaused.id)?.pausedBy).toBeUndefined();
+    expect(afterClose.find((r) => r.id === generalActive.id)).toMatchObject({ active: true });
+
+    expect(await error(() => api.patchRoutine(topicActive.id, { active: true }))).toBe("话题已关闭");
+    expect(await error(() => api.runRoutine(topicActive.id))).toBe("话题已关闭");
+
+    // 关闭期间显式传 active: false 会清掉 pausedBy，重开后不再恢复
+    await api.patchRoutine(topicExplicitPaused.id, { active: false });
+    expect((await api.bootstrap()).routines.find((r) => r.id === topicExplicitPaused.id)?.pausedBy).toBeUndefined();
+
+    await api.reopenTopic("t-remember");
+    const afterReopen = (await api.bootstrap()).routines;
+    expect(afterReopen.find((r) => r.id === topicActive.id)?.active).toBe(true);
+    expect(afterReopen.find((r) => r.id === topicActive.id)?.pausedBy).toBeUndefined();
+    expect(afterReopen.find((r) => r.id === topicExplicitPaused.id)?.active).toBe(false);
+    expect(afterReopen.find((r) => r.id === topicExplicitPaused.id)?.pausedBy).toBeUndefined();
+    expect(afterReopen.find((r) => r.id === topicPaused.id)?.active).toBe(false);
+    expect(afterReopen.find((r) => r.id === topicPaused.id)?.pausedBy).toBeUndefined();
   });
 });

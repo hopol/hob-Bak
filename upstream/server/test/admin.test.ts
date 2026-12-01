@@ -44,7 +44,7 @@ function setup(): { hob: TestHob; group: Group } {
 }
 
 async function run(hob: TestHob, assistantId: string, name: string, args: Record<string, unknown>, groupId?: string): Promise<Result> {
-  const tool = buildRouterTools(hob.runtime, assistantId, groupId).find((item) => item.name === name);
+  const tool = buildRouterTools(hob.runtime, assistantId, groupId ? { groupId } : undefined).find((item) => item.name === name);
   if (!tool) throw new Error(`没有工具：${name}`);
   return (await tool.execute("call", args)) as Result;
 }
@@ -94,13 +94,13 @@ describe("只有主助手有管理工具", () => {
   it("主助手在群里能管理助手和群，成员都能管理群规则", async () => {
     const { hob, group } = setup();
     try {
-      const primary = await hob.runtime.router.ensure("hob", group.id);
+      const primary = await hob.runtime.router.ensure("hob", { groupId: group.id });
       const names = primary.session!.getActiveToolNames();
       for (const name of ["show_assistant", "show_group", "create_assistant", "update_assistant", "create_group", "update_group", "manage_topic", "set_rule", "create_routine", "save_skill", "delete_skill"]) {
         expect(names, name).toContain(name);
       }
       expect(names).not.toContain("message_assistant");
-      const member = await hob.runtime.router.ensure("ops", group.id);
+      const member = await hob.runtime.router.ensure("ops", { groupId: group.id });
       const memberNames = member.session!.getActiveToolNames();
       expect(memberNames).toContain("set_rule");
       expect(memberNames).toContain("remove_rule");
@@ -196,7 +196,7 @@ describe("show_assistant", () => {
         abilities: { exec: false, write: true, image: true },
         knowledge: [collection.id],
       });
-      hob.runtime.store.saveRules("write", [{ id: "r-1", text: "发公众号", mode: "ask", changedAt: write.createdAt }, { id: "r-2", text: "查日志", mode: "allow", changedAt: write.createdAt }]);
+      hob.runtime.store.saveRules("write", [{ id: "r-1", text: "执行前确认：发公众号", changedAt: write.createdAt }, { id: "r-2", text: "直接执行：查日志", changedAt: write.createdAt }]);
       const routine = hob.runtime.routines.create({ assistantId: "write", name: "周报", instruction: "写本周周报", schedules: ["0 17 * * 5"] });
       hob.runtime.routines.update(routine.id, { active: false });
       saveAssistantSkill(hob.home, "write", { name: "weekly", title: "每周周报", description: "写周报", content: "步骤" });
@@ -210,8 +210,8 @@ describe("show_assistant", () => {
       expect(text).toContain("任务模型：跟随设置");
       expect(text).toContain("能力：修改文件、图像生成");
       expect(text).toContain(`知识库：产品文档（${collection.id}）`);
-      expect(text).toContain("- r-1 · 执行前确认 · 发公众号");
-      expect(text).toContain("- r-2 · 直接执行 · 查日志");
+      expect(text).toContain("- r-1 · 执行前确认：发公众号");
+      expect(text).toContain("- r-2 · 直接执行：查日志");
       expect(text).toContain(`- ${routine.id} · 周报 · 每周五 17:00 · 已暂停 · 写本周周报`);
       expect(text).toContain("- weekly「每周周报」· 已启用");
       expect(said(await run(hob, "hob", "show_assistant", { assistantId: "nope" }))).toBe("没有这个助手：nope");
@@ -224,6 +224,33 @@ describe("show_assistant", () => {
 });
 
 describe("show_group", () => {
+  it("非主助手群主在群和话题会话中获得 show_group，仅能查看本群与所属话题", async () => {
+    const { hob, group } = setup();
+    try {
+      const { groups } = hob.runtime;
+      groups.update(group.id, { ownerId: "ops" });
+      const current = groups.createTopic(group.id, "当前话题", "user");
+      const previous = groups.createTopic(group.id, "上次交付", "user");
+      say(hob, previous.id, "第一版已交付");
+
+      // 群主会话里包含 show_group，普通成员不包含
+      const ownerSession = await hob.runtime.router.ensure("ops", { groupId: current.id });
+      expect(ownerSession.session!.getActiveToolNames()).toContain("show_group");
+      const memberSession = await hob.runtime.router.ensure("write", { groupId: current.id });
+      expect(memberSession.session!.getActiveToolNames()).not.toContain("show_group");
+
+      const show = (args: Record<string, unknown>) => run(hob, "ops", "show_group", args, current.id);
+      const listed = said(await show({})).split("\n");
+      expect(listed).toEqual([expect.stringContaining(group.name), "共 1 个"]);
+      expect(said(await show({ groupId: previous.id }))).toContain("第一版已交付");
+      const other = groups.create({ name: "另一组", purpose: "独立工作", ownerId: "hob", members: ["hob"] });
+      expect((await show({ groupId: other.id })).isError).toBe(true);
+      expect((await show({ groupId: groups.createTopic(other.id, "另一话题", "user").id, query: "交付" })).isError).toBe(true);
+      // 非群主成员即使直接调用也被拒绝
+      expect((await run(hob, "write", "show_group", {}, current.id)).isError).toBe(true);
+    } finally { hob.close(); }
+  });
+
   it("列出全部群，带群主、成员和进行中的话题数；query 按群名、成员和话题名找", async () => {
     const { hob, group } = setup();
     try {
@@ -314,7 +341,7 @@ describe("助手说明", () => {
     const assistant = { id: "hob", name: "Hob", duty: "主助手", primary: true };
     const store = { assistant: () => assistant, rules: () => [], globalRules: () => [], routines: () => [], assistants: () => [assistant], groups: () => [] } as unknown as Store;
     const prompt = buildSystemPrompt(store, "hob", { timezone: "UTC", aboutYou: { name: "", language: "", notes: "" }, memory: "off" });
-    expect(createHash("sha256").update(prompt).digest("hex")).toBe("b8943901c838ae13207795a92907634535e13b33c427268b5d879806b8bb0f42");
+    expect(createHash("sha256").update(prompt).digest("hex")).toBe("9f65f3b80a2949ab40d76a093434c1fae72d22d72934ad58ed39e865f88f151e");
   });
   it("创建、查看、替换和清空说明，长文本在重启迁移后保留", async () => {
     const { hob } = setup();
@@ -578,10 +605,17 @@ describe("七个老工具带 assistantId", () => {
   it("规则、定时、技能改的是那个助手的", async () => {
     const { hob } = setup();
     try {
-      expect(said(await run(hob, "hob", "set_rule", { text: "发公众号", mode: "ask", assistantId: "write" }))).toBe("已记录规则。");
-      expect(hob.runtime.store.rules("write")).toMatchObject([{ text: "发公众号", mode: "ask" }]);
+      expect(said(await run(hob, "hob", "set_rule", { text: "发公众号前先问我", assistantId: "write" }))).toBe("已记录规则。");
+      expect(hob.runtime.store.rules("write")).toMatchObject([{ text: "发公众号前先问我" }]);
       expect(hob.runtime.store.rules("hob")).toEqual([]);
-      expect(hobNotes(hob)).toContain("已记入写作的规则 · 发公众号");
+      expect(hobNotes(hob)).toContain("已记入写作的规则 · 发公众号前先问我");
+
+      const setRuleTool = buildRouterTools(hob.runtime, "hob").find((tool) => tool.name === "set_rule")!;
+      expect(setRuleTool.parameters.properties).not.toHaveProperty("mode");
+      expect(setRuleTool.parameters.properties.text.description).toBe("规则原文，一行完整的话");
+      expect(setRuleTool.description).toBe(
+        "记下用户定的一条规则。text 写成一行完整的话，照用户的原意写：要怎么做、什么情况下先问他，单独读这一行也明白该怎么做，比如「发布公众号前先问我」「BUG 修好、验证通过后直接合并 PR」。",
+      );
 
       await run(hob, "hob", "create_routine", { name: "周报", instruction: "写周报", schedules: ["0 17 * * 5"], assistantId: "write" });
       const created = hob.runtime.store.routines().find((item) => item.name === "周报")!;
@@ -596,7 +630,7 @@ describe("七个老工具带 assistantId", () => {
       saveAssistantSkill(hob.home, "write", { name: "weekly", title: "每周周报", description: "写周报", content: "步骤一" });
       expect(said(await run(hob, "hob", "save_skill", { name: "weekly", edits: [{ old: "步骤一", new: "步骤二" }], assistantId: "write" }))).toBe("已存技能「每周周报」（weekly），第 2 版，是你的。");
       expect(said(await run(hob, "hob", "delete_skill", { name: "weekly", assistantId: "write" }))).toContain("已删除技能");
-      expect(await run(hob, "hob", "set_rule", { text: "别的", mode: "ask", assistantId: "nope" })).toMatchObject({ isError: true, content: [{ text: "没有这个助手：nope" }] });
+      expect(await run(hob, "hob", "set_rule", { text: "别的", assistantId: "nope" })).toMatchObject({ isError: true, content: [{ text: "没有这个助手：nope" }] });
       expect(said(await run(hob, "hob", "remove_rule", { ruleId: "r-x", assistantId: "write" }))).toBe("没有这条规则。");
     } finally { hob.close(); }
   });
@@ -604,10 +638,10 @@ describe("七个老工具带 assistantId", () => {
   it("不填 assistantId 还是自己的", async () => {
     const { hob } = setup();
     try {
-      await run(hob, "hob", "set_rule", { text: "重启服务", mode: "allow" });
-      expect(hob.runtime.store.rules("hob")).toMatchObject([{ text: "重启服务", mode: "allow" }]);
+      await run(hob, "hob", "set_rule", { text: "重启服务后直接验证状态" });
+      expect(hob.runtime.store.rules("hob")).toMatchObject([{ text: "重启服务后直接验证状态" }]);
       expect(hob.runtime.store.rules("write")).toEqual([]);
-      expect(hobNotes(hob)).toContain("已记入Hob的规则 · 重启服务");
+      expect(hobNotes(hob)).toContain("已记入Hob的规则 · 重启服务后直接验证状态");
     } finally { hob.close(); }
   });
 });

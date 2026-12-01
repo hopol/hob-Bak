@@ -1,8 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { Assistant, Group, GroupItem } from "../../shared/types.ts";
+import { answerApproval } from "../src/actions.ts";
 import { buildSystemPrompt } from "../src/prompt.ts";
 import { buildRouterTools } from "../src/router-tools.ts";
+import { createRuntime, type HobRuntime } from "../src/runtime.ts";
 import { call, makeHob, text, waitFor, type TestHob } from "./helpers.ts";
 
 const ISO = "2026-11-08T02:00:00.000Z";
@@ -36,7 +39,7 @@ function appendUser(hob: TestHob, gid: string, text: string, id: string): GroupI
 }
 
 function toolOf(hob: TestHob, name: string, gid?: string) {
-  const tool = buildRouterTools(hob.runtime, "hob", gid).find((item) => item.name === name);
+  const tool = buildRouterTools(hob.runtime, "hob", gid ? { groupId: gid } : undefined).find((item) => item.name === name);
   if (!tool) throw new Error(`没有这个工具：${name}`);
   return tool;
 }
@@ -100,6 +103,252 @@ async function seedChat(hob: TestHob, lines: string[]): Promise<void> {
 }
 
 describe("message_group", () => {
+  it("非主助手交给群，群主看到实际交接人，结论回到该助手", async () => {
+    const { hob, group } = setup();
+    try {
+      hob.faux.setResponses([text("我来核账"), text("收到结论")]);
+      const handoff = buildRouterTools(hob.runtime, "write").find((tool) => tool.name === "message_group")!;
+      await handoff.execute("handoff", { groupId: group.id, title: "核账", note: "核对两张票据" });
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      await waitFor(() => inputBody(hob, topic.id, "ops").includes("[hob-event]"));
+      const instructions = inputBody(hob, topic.id, "ops").split("[hob-event]")[1];
+      expect(instructions).toContain("写作");
+      expect(instructions).not.toContain("Hob");
+      expect(() => hob.runtime.groups.closeByOwner(topic.id, "")).toThrow(/写作/);
+      hob.runtime.groups.closeByOwner(topic.id, "合计 128 元");
+      await waitFor(() => Boolean(hob.runtime.store.group(topic.id)?.handover?.deliveredAt));
+      expect(await events(hob, "write")).toEqual([expect.stringContaining("合计 128 元")]);
+      expect(await events(hob, "hob")).toEqual([]);
+    } finally { hob.close(); }
+  });
+
+  it("助手接到委派再交给群，等群给出结论后才向最初的发起者汇报一次", async () => {
+    const { hob, group } = setup();
+    let restarted: HobRuntime | undefined;
+    try {
+      hob.faux.setResponses([
+        call("message_group", { groupId: group.id, title: "核账", note: "请核对两张票据" }),
+        text("已开始核账"),
+        text("核对完成，合计 128 元"),
+        text("收到，合计 128 元"),
+      ]);
+      const delegation = await hob.runtime.delegations.start("hob", "write", "请协调小组核对票据");
+      await waitFor(() => hob.runtime.groups.topicsOf(group.id).length === 1);
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      await waitFor(() => hob.runtime.groups.timeline(topic.id).some((item) => item.kind === "assistant" && item.text === "已开始核账"));
+      await hob.runtime.router.waitIdle("write");
+      expect(hob.runtime.store.delegation(delegation.id)?.status).toBe("running");
+      expect(await events(hob, "hob")).toEqual([]);
+      hob.runtime.router.disposeAll();
+      restarted = createRuntime({ home: hob.home, config: hob.runtime.config, pi: hob.runtime.pi });
+      const after = { ...hob, runtime: restarted };
+      after.runtime.delegations.recover();
+      after.runtime.groups.recoverHandovers();
+      expect(after.runtime.store.delegation(delegation.id)?.status).toBe("running");
+      after.runtime.groups.closeByOwner(topic.id, "合计 128 元");
+      await waitFor(() => Boolean(after.runtime.store.delegation(delegation.id)?.reportedAt));
+      expect(after.runtime.store.delegation(delegation.id)?.status).toBe("done");
+      expect(await events(after, "hob")).toEqual([expect.stringContaining("合计 128 元")]);
+      after.runtime.groups.reopen(topic.id);
+      after.runtime.groups.closeByOwner(topic.id, "第二次关闭");
+      after.runtime.groups.recoverHandovers();
+      after.runtime.delegations.recover();
+      expect(await events(after, "hob")).toHaveLength(1);
+    } finally {
+      restarted?.router.disposeAll();
+      restarted?.jobs.disposeAll();
+      restarted?.desktopEvents.stop();
+      restarted?.desktopControl.dispose();
+      hob.close();
+    }
+  });
+
+  it.each(["投递前", "接手助手收到后"])("群话题的产出沿委派链交回，%s重启仍只交付一次", async (checkpoint) => {
+    const { hob, group } = setup();
+    let restarted: HobRuntime | undefined;
+    try {
+      const report = join(hob.home, "核账.csv");
+      const image = join(hob.home, "图表.png");
+      const ledger = join(hob.home, "账本.csv");
+      const other = join(hob.home, "其他.csv");
+      writeFileSync(report, "金额\n128\n");
+      writeFileSync(ledger, "总计\n128\n");
+      writeFileSync(other, "其他\n");
+      writeFileSync(image, readFileSync(new URL("../../web/public/icons/favicon-32.png", import.meta.url)));
+      hob.faux.setResponses([
+        call("message_group", { groupId: group.id, title: "核账", note: "整理交付文件", files: [other] }),
+        call("send_file", { path: report }), text("已交付核账表"), text("群里已复核"),
+        call("send_file", { path: report }), text("核账表见附件"),
+      ]);
+      const delegation = await hob.runtime.delegations.start("hob", "write", "请小组整理交付文件");
+      await waitFor(() => hob.runtime.groups.topicsOf(group.id).some((topic) => hob.runtime.groups.timeline(topic.id).some((item) => item.kind === "assistant" && item.text === "已交付核账表")));
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      const sibling = hob.runtime.groups.createTopic(group.id, "其他事", "user");
+      hob.runtime.groups.appendItem(sibling.id, "ops", { kind: "file", path: other, name: "其他.csv" });
+      const drawing = hob.runtime.groups.appendItem(topic.id, "ops", { kind: "image", status: "pending", prompt: "图表", startedAt: ISO });
+      hob.runtime.groups.updateImageItem(topic.id, drawing.id, { status: "done", path: image });
+      hob.runtime.store.saveJob({ id: "t-ledger", assistantId: "ops", groupId: topic.id, title: "账本", instruction: "核对", status: "done", createdAt: ISO, activity: [], stats: { reads: 0, commands: 0, edits: 0 }, files: [report, ledger] });
+      for (const status of ["failed", "stopped"] as const) {
+        hob.runtime.store.saveJob({ id: `t-${status}`, assistantId: "ops", groupId: topic.id, title: "未交付的草稿", instruction: "核对", status, createdAt: ISO, activity: [], stats: { reads: 0, commands: 0, edits: 0 }, files: [other] });
+      }
+      if (checkpoint === "投递前") vi.spyOn(hob.runtime.router, "handoverResult").mockResolvedValue(false);
+      else vi.spyOn(hob.runtime.delegations, "topicEnded").mockImplementation(() => {});
+
+      hob.runtime.groups.closeByOwner(topic.id, "本次核账完成");
+      if (checkpoint === "接手助手收到后") await waitFor(() => Boolean(hob.runtime.store.group(topic.id)?.handover?.deliveredAt));
+      hob.runtime.groups.appendItem(topic.id, "ops", { kind: "file", path: other, name: "关闭后的文件" });
+      hob.runtime.router.disposeAll();
+      restarted = createRuntime({ home: hob.home, config: hob.runtime.config, pi: hob.runtime.pi });
+      const after = { ...hob, runtime: restarted };
+      restarted.delegations.recover();
+      restarted.groups.recoverHandovers();
+      await waitFor(() => Boolean(after.runtime.store.delegation(delegation.id)?.reportedAt));
+      for (const assistant of ["write", "hob"]) {
+        const results = (await events(after, assistant)).filter((line) => line.includes("本次核账完成"));
+        expect(results).toHaveLength(1);
+        expect(results[0].split("\n附件：")[1]).toBe([report, image, ledger].join("、"));
+      }
+      expect(restarted.router.items("hob").items.filter((item) => item.kind === "file")).toMatchObject([{ path: report }]);
+      expect(readFileSync(report, "utf8")).toContain("128");
+    } finally {
+      restarted?.router.disposeAll();
+      restarted?.jobs.disposeAll();
+      restarted?.desktopEvents.stop();
+      restarted?.desktopControl.dispose();
+      hob.close();
+    }
+  });
+
+  it("成员复核后没有再次 @ 群主，群主仍接着交付结论", async () => {
+    const { hob, group } = setup();
+    try {
+      hob.faux.setResponses([
+        text("@写作 请复核"), text("已复核，合计 128 元"),
+        call("close_topic", { note: "复核完成，合计 128 元" }), text("复核完成，合计 128 元"),
+      ]);
+      await toolOf(hob, "message_group").execute("c", { groupId: group.id, title: "核账", note: "请复核后交回" });
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      await waitFor(() => Boolean(hob.runtime.store.group(topic.id)?.handover?.deliveredAt));
+      expect(await events(hob)).toEqual([expect.stringContaining("复核完成，合计 128 元")]);
+      expect(hob.faux.state.callCount).toBe(4);
+    } finally { hob.close(); }
+  });
+
+  it("复核成员还在等用户答复时先等待，回答后群主再收尾", async () => {
+    const { hob, group } = setup();
+    try {
+      hob.faux.setResponses([
+        text("@写作 请确认月份"), call("ask_user", { title: "记入哪一月？", options: [{ label: "本月" }, { label: "下月" }] }),
+        text("已确认记入本月"), call("close_topic", { note: "已记入本月" }), text("已记入本月"),
+      ]);
+      await toolOf(hob, "message_group").execute("c", { groupId: group.id, title: "核账", note: "请确认月份后交回" });
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      await waitFor(() => hob.runtime.store.approvals().some((a) => a.groupId === topic.id && a.status === "pending"));
+      await hob.runtime.router.waitIdle("write", 10_000, { groupId: topic.id });
+      const question = hob.runtime.store.approvals().find((a) => a.groupId === topic.id && a.assistantId === "write")!;
+      expect(hob.runtime.store.group(topic.id)?.closedAt).toBeUndefined();
+      expect(hob.faux.state.callCount).toBe(2);
+      await answerApproval(hob.runtime, question.id, { key: "A" });
+      await waitFor(() => Boolean(hob.runtime.store.group(topic.id)?.handover?.deliveredAt));
+      expect(await events(hob)).toEqual([expect.stringContaining("已记入本月")]);
+      expect(hob.faux.state.callCount).toBe(5);
+    } finally { hob.close(); }
+  });
+
+  it("复核成员仅回复 NO_REPLY 时不误触发群主收尾", async () => {
+    const { hob, group } = setup();
+    try {
+      hob.faux.setResponses([text("@写作 请复核"), text("NO_REPLY")]);
+      await toolOf(hob, "message_group").execute("c", { groupId: group.id, title: "核账", note: "请复核后交回" });
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      await waitFor(() => hob.faux.state.callCount >= 2);
+      await hob.runtime.router.waitIdle("write", 10_000, { groupId: topic.id });
+      await hob.runtime.router.waitIdle("ops", 10_000, { groupId: topic.id });
+      expect(hob.runtime.store.group(topic.id)?.closedAt).toBeUndefined();
+      expect(hob.faux.state.callCount).toBe(2);
+    } finally { hob.close(); }
+  });
+
+  it("群交回送达后接手助手本轮模型失败，仍标记已送达并收敛原委派", async () => {
+    const hob = makeHob({}, { memory: "off", retry: { maxRetries: 0, baseDelayMs: 1 } });
+    try {
+      addAssistant(hob, "ops", "服务器", "机器");
+      addAssistant(hob, "write", "写作", "周报");
+      const group = hob.runtime.groups.create({
+        name: "家里机器",
+        purpose: "机器上的事",
+        ownerId: "ops",
+        members: ["hob", "ops", "write"],
+      });
+      hob.faux.setResponses([
+        call("message_group", { groupId: group.id, title: "核账", note: "核对票据" }),
+        call("close_topic", { note: "合计 128 元" }),
+        () => { throw new Error("上游模型超时"); },
+        text("已知晓接手助手异常"),
+      ]);
+      const delegation = await hob.runtime.delegations.start("hob", "write", "去群里核对后汇报");
+      await waitFor(() => {
+        const current = hob.runtime.store.delegation(delegation.id);
+        return Boolean(current?.reportedAt && current.status !== "running");
+      });
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      expect(hob.runtime.store.group(topic.id)?.handover?.deliveredAt).toBeTruthy();
+      expect(hob.runtime.store.delegation(delegation.id)?.status).not.toBe("running");
+      const lines = await events(hob, "hob");
+      expect(lines).toEqual([expect.stringContaining("上游模型超时")]);
+      expect(lines[0]).toContain("合计 128 元");
+    } finally { hob.close(); }
+  });
+
+  it("群交回后接手助手还要确认，原委派等用户答完才收尾", async () => {
+    const { hob, group } = setup();
+    try {
+      hob.faux.setResponses([
+        call("message_group", { groupId: group.id, title: "核账", note: "核对票据" }),
+        call("close_topic", { note: "合计 128 元" }),
+        call("ask_user", { title: "合计 128 元，记入本月吗？", options: [{ label: "本月" }, { label: "下月" }] }),
+        text("已记入本月"),
+        text("本月入账 128 元"),
+      ]);
+      const delegation = await hob.runtime.delegations.start("hob", "write", "核对后问我记入哪个月");
+      await waitFor(() => hob.runtime.store.delegation(delegation.id)?.status === "waiting");
+      const [approvalId] = hob.runtime.store.delegation(delegation.id)!.approvalIds!;
+      expect(hob.runtime.store.approval(approvalId)?.assistantId).toBe("write");
+      expect(await events(hob, "hob")).toEqual([]);
+      await answerApproval(hob.runtime, approvalId, { key: "A" });
+      await waitFor(() => Boolean(hob.runtime.store.delegation(delegation.id)?.reportedAt));
+      const lines = await events(hob, "hob");
+      expect(lines).toEqual([expect.stringContaining("已记入本月")]);
+      expect(lines[0]).toContain("合计 128 元");
+    } finally { hob.close(); }
+  });
+
+  it.each(["archive", "takeover"])("群仍在处理时归档或由用户接手，发起人只收到一次结果（%s）", async (action) => {
+    const { hob, group } = setup();
+    try {
+      hob.faux.setResponses([
+        call("message_group", { groupId: group.id, title: "核账", note: "核对票据" }),
+        text("已接单"), text("收到"), text("收到"), text("收到"),
+      ]);
+      const delegation = await hob.runtime.delegations.start("hob", "write", "请协调核账");
+      await waitFor(() => hob.runtime.groups.topicsOf(group.id).length === 1);
+      const [topic] = hob.runtime.groups.topicsOf(group.id);
+      await waitFor(() => inputBody(hob, topic.id, "ops").includes("[hob-event]"));
+      await hob.runtime.router.waitIdle("write");
+      if (action === "archive") {
+        await hob.runtime.groups.archive(group.id);
+      } else {
+        await hob.runtime.router.send("write", { text: "我来跟进这件事" });
+        await hob.runtime.router.waitIdle("write");
+        hob.runtime.groups.closeByOwner(topic.id, "合计 128 元");
+        await waitFor(() => Boolean(hob.runtime.store.group(topic.id)?.handover?.deliveredAt));
+      }
+      await waitFor(() => Boolean(hob.runtime.store.delegation(delegation.id)?.reportedAt));
+      expect(hob.runtime.store.delegation(delegation.id)?.status).toBe(action === "archive" ? "stuck" : "takenOver");
+      expect(await events(hob, "hob")).toEqual([expect.stringContaining(action === "archive" ? "归档" : "用户接手")]);
+    } finally { hob.close(); }
+  });
+
   it("非主助手交接时，综合提示使用交接方的名字", () => {
     const { hob, group } = setup();
     try {
@@ -135,7 +384,7 @@ describe("message_group", () => {
       await waitFor(() => inputBody(hob, topic.id, "ops").includes("[hob-event]"));
       const body = inputBody(hob, topic.id, "ops");
       expect(body).toContain("备份目录在 /vol/photo");
-      expect(body).toContain("[hob-event] 这个话题是 Hob 交给这个群的，上面是 Hob 写的交接说明。完成后用 close_topic 写结论，结论会转给 Hob，由它告诉用户。");
+      expect(body).toContain("[hob-event] 这个话题是 Hob 交给这个群的，上面是 Hob 写的交接说明。有成品文件要交回时，先用 send_file 发到本话题。完成后用 close_topic 写结论，结论和已交付的文件会转给 Hob，由它告诉用户。");
 
       // 主助手的对话里有话题卡；群的综合里有那一行
       expect(hob.runtime.router.items("hob").items.find((item) => item.kind === "topic" && item.topicId === topic.id)).toBeTruthy();
@@ -182,7 +431,7 @@ describe("message_group", () => {
 
       const empty = await toolOf(hob, "message_group").execute("c", { groupId: group.id, title: "  " });
       expect(isError(empty)).toBe(true);
-      expect(textOf(empty)).toBe("title 不能为空：写这件事，如「相册备份出错」。");
+      expect(textOf(empty)).toBe("title 和 topic 要填一个：创建新话题填 title，转到已有话题填 topic。");
 
       const long = await toolOf(hob, "message_group").execute("c", { groupId: group.id, title: "字".repeat(41) });
       expect(isError(long)).toBe(true);
@@ -227,11 +476,11 @@ describe("message_group", () => {
       expect(forwardedText).toBe("把两张票据整理成一张表。");
 
       // 群主会话是主助手：话题里能关话题
-      const tools = buildRouterTools(hob.runtime, "hob", topic.id).map((item) => item.name);
+      const tools = buildRouterTools(hob.runtime, "hob", { groupId: topic.id }).map((item) => item.name);
       expect(tools).toContain("close_topic");
       await waitFor(() => inputBody(hob, topic.id, "hob").includes("[hob-event]"));
 
-      const close = buildRouterTools(hob.runtime, "hob", topic.id).find((item) => item.name === "close_topic")!;
+      const close = buildRouterTools(hob.runtime, "hob", { groupId: topic.id }).find((item) => item.name === "close_topic")!;
       const closed = await close.execute("c", { note: "整理成了一列，缺一张等用户补" });
       expect(isError(closed)).toBe(false);
 
@@ -254,7 +503,7 @@ describe("话题的结论回到主助手", () => {
       const topic = hob.runtime.groups.topicsOf(group.id)[0]!;
       await waitFor(() => inputBody(hob, topic.id, "ops").includes("[hob-event]"));
 
-      const close = buildRouterTools(hob.runtime, "ops", topic.id).find((item) => item.name === "close_topic")!;
+      const close = buildRouterTools(hob.runtime, "ops", { groupId: topic.id }).find((item) => item.name === "close_topic")!;
       expect(isError(await close.execute("c", { note: "整理成 6 行，合计 1224.50" }))).toBe(false);
       const lines = await waitEvents(hob, (all) => all.length > 0);
       expect(lines).toHaveLength(1);
@@ -352,7 +601,7 @@ describe("话题的结论回到主助手", () => {
       await toolOf(hob, "message_group").execute("c", { groupId: group.id, title: "整理票据", note: "请整理票据并回报结论。" });
       const topic = hob.runtime.groups.topicsOf(group.id)[0]!;
       await waitFor(() => inputBody(hob, topic.id, "ops").includes("[hob-event]"));
-      const close = buildRouterTools(hob.runtime, "ops", topic.id).find((item) => item.name === "close_topic")!;
+      const close = buildRouterTools(hob.runtime, "ops", { groupId: topic.id }).find((item) => item.name === "close_topic")!;
       const failed = await close.execute("c", {});
       expect(isError(failed)).toBe(true);
       expect(textOf(failed)).toBe("note 不能为空：这个话题是 Hob 交给这个群的，结论会转给 Hob，由它告诉用户；不做了的写明原因。");
@@ -360,7 +609,7 @@ describe("话题的结论回到主助手", () => {
 
       // 没列待办、也不是交来的话题：不带 note 照旧能关
       const plain = hob.runtime.groups.createTopic(group.id, "打印机连不上", "user");
-      const plainClose = buildRouterTools(hob.runtime, "ops", plain.id).find((item) => item.name === "close_topic")!;
+      const plainClose = buildRouterTools(hob.runtime, "ops", { groupId: plain.id }).find((item) => item.name === "close_topic")!;
       expect(isError(await plainClose.execute("c", {}))).toBe(false);
       expect(hob.runtime.store.group(plain.id)?.closedAt).toBeTruthy();
     } finally {

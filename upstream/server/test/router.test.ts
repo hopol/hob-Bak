@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import type { Item, Job } from "../../shared/types.ts";
-import { answerApproval } from "../src/actions.ts";
+import { answerApproval, createFromDraft } from "../src/actions.ts";
+import { seedModels } from "../src/settings.ts";
 import { createRuntime } from "../src/runtime.ts";
 import { createApp } from "../src/http.ts";
 import { PiHost } from "../src/pi.ts";
@@ -10,6 +11,7 @@ import { applyDelta, mergeItems } from "../../web/src/merge.ts";
 import { call, makeHob, memoryDir, text, waitFor } from "./helpers.ts";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { briefModelError } from "../src/text.ts";
+import { setLocale } from "../../shared/i18n.ts";
 import { join } from "node:path";
 
 /** 模型这一轮收到的系统提示词：pi 把它存成 system 消息的 sections，改了的话再加一条只带 diff 的 system 消息。 */
@@ -69,15 +71,17 @@ describe("Router", () => {
     } finally { hob.close(); }
   });
 
-  it("任务或提问仍在时不把回合当成做完", async () => {
+  it("后台维护事件（workDone: false）与本轮派活/出提问卡不重复推送，其他运行中任务不拦截直接答复", async () => {
     const hob = makeHob();
     try {
       const push = vi.spyOn(hob.runtime.push, "send").mockResolvedValue({ sent: 1, removed: 0 });
+      // 纯后台维护事件（如任务提问/超时提醒）显式传 workDone: false -> 不推送
       hob.faux.setResponses([text("普通回复。")]);
-      await hob.runtime.router.event("hob", "普通事件");
+      await hob.runtime.router.event("hob", "后台提醒", { workDone: false });
       await hob.runtime.router.waitIdle("hob");
       expect(push).not.toHaveBeenCalled();
 
+      // 本轮调 start_job 派活 -> 过渡语不推送
       const activeJob: Job = {
         id: "t-notify-busy",
         assistantId: "hob",
@@ -88,26 +92,42 @@ describe("Router", () => {
         stats: { reads: 0, commands: 0, edits: 0 },
         activity: [],
       };
+      vi.spyOn(hob.runtime.jobs, "start").mockResolvedValueOnce(activeJob);
+      hob.faux.setResponses([
+        call("start_job", { title: "查日志", note: "查一下日志" }),
+        text("已派去查。"),
+      ]);
+      await hob.runtime.router.send("hob", { text: "帮我查日志" });
+      await hob.runtime.router.waitIdle("hob");
+      expect(push).not.toHaveBeenCalled();
+
+      // 会话里已有另一个 running 任务时：后台普通回流不推中间播报，用户主动提问的直接答复照常推送
       hob.runtime.store.saveJob(activeJob);
-      hob.faux.setResponses([text("任务还在进行。")]);
+      hob.faux.setResponses([text("第一批结果先汇报给你。")]);
       await hob.runtime.router.event("hob", "任务结果已送到", { workDone: true });
       await hob.runtime.router.waitIdle("hob");
       expect(push).not.toHaveBeenCalled();
 
-      hob.runtime.store.saveJob({ ...activeJob, status: "done", endedAt: new Date().toISOString() });
-      hob.runtime.store.saveApproval({
-        id: "q-notify-busy",
-        assistantId: "hob",
-        title: "还要继续吗？",
-        options: [{ key: "A", label: "继续" }, { key: "B", label: "停止" }],
-        status: "pending",
-        source: "router",
-        createdAt: new Date().toISOString(),
-      });
-      hob.faux.setResponses([text("问题还在等回答。")]);
-      await hob.runtime.router.event("hob", "任务结果已送到", { workDone: true });
+      hob.faux.setResponses([text("这是给你刚才问题的直接回答。")]);
+      await hob.runtime.router.send("hob", { text: "顺便问一下配置在哪" });
       await hob.runtime.router.waitIdle("hob");
-      expect(push).not.toHaveBeenCalled();
+      expect(push).toHaveBeenCalledTimes(1);
+      expect(push).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: "Hob", body: "这是给你刚才问题的直接回答。" }),
+        "assistant:hob",
+      );
+
+      // 本轮调 ask_user 出审批卡 -> 仅 pushApproval 推一条，finishTurn 不重复推第二条
+      hob.faux.setResponses([
+        call("ask_user", { title: "要继续吗？", options: [{ label: "继续" }, { label: "停止" }] }),
+      ]);
+      await hob.runtime.router.send("hob", { text: "帮我决定一下" });
+      await hob.runtime.router.waitIdle("hob");
+      expect(push).toHaveBeenCalledTimes(2);
+      expect(push).toHaveBeenLastCalledWith(
+        expect.objectContaining({ title: "要继续吗？", body: "Hob · 等待你的回答" }),
+        "assistant:hob",
+      );
     } finally { hob.close(); }
   });
 
@@ -240,13 +260,13 @@ describe("Router", () => {
   it("set_rule 写规则并出 note 条目", async () => {
     const hob = makeHob();
     try {
-      hob.faux.setResponses([call("set_rule", { text: "发公众号", mode: "ask" }), text("好。")]);
+      hob.faux.setResponses([call("set_rule", { text: "发公众号之前先问我" }), text("好。")]);
       await hob.runtime.router.send("hob", { text: "发公众号之前要问我" });
       await hob.runtime.router.waitIdle("hob");
 
-      expect(hob.runtime.store.rules("hob")).toMatchObject([{ text: "发公众号", mode: "ask" }]);
+      expect(hob.runtime.store.rules("hob")).toMatchObject([{ text: "发公众号之前先问我" }]);
       const note = hob.runtime.router.items("hob").items.find((item) => item.kind === "note");
-      expect(note).toMatchObject({ icon: "rule", text: "已记入Hob的规则 · 发公众号" });
+      expect(note).toMatchObject({ icon: "rule", text: "已记入Hob的规则 · 发公众号之前先问我" });
     } finally {
       hob.close();
     }
@@ -282,9 +302,12 @@ describe("Router", () => {
     }
   });
 
-  it("ask_user 出审批卡，选 always 选项写 allow 规则", async () => {
+  it("ask_user 出审批卡，选 always 选项写自然句规则并替换已有同类规则", async () => {
     const hob = makeHob();
     try {
+      hob.runtime.store.saveRules("hob", [
+        { id: "r-old", text: "执行前确认：发公众号", changedAt: "2026-01-01T00:00:00.000Z" },
+      ]);
       hob.faux.setResponses([
         call("ask_user", {
           title: "发到公众号吗？",
@@ -309,10 +332,98 @@ describe("Router", () => {
       expect(result.status).toBe(200);
       await hob.runtime.router.waitIdle("hob");
 
-      expect(hob.runtime.store.rules("hob")).toMatchObject([{ text: "发公众号", mode: "allow" }]);
+      expect(hob.runtime.store.rules("hob")).toMatchObject([{ id: "r-old", text: "发公众号，直接做，不用先问我。" }]);
+      expect(hob.runtime.store.rules("hob")).toHaveLength(1);
       const items = hob.runtime.router.items("hob").items;
-      expect(items.some((item) => item.kind === "note" && item.text === "已记入Hob的规则 · 发公众号")).toBe(true);
+      expect(items.some((item) => item.kind === "note" && item.text === "已记入Hob的规则 · 发公众号，直接做，不用先问我。")).toBe(true);
       expect(hob.runtime.store.approval(approval.id)).toMatchObject({ status: "answered", chosen: "C" });
+
+      // 已有文字和 remember 相同的规则时，选 always 也原地替换不新加
+      hob.runtime.store.saveRules("hob", [
+        { id: "r-plain", text: "清理构建缓存", changedAt: "2026-01-01T00:00:00.000Z" },
+      ]);
+      hob.runtime.store.saveApproval({
+        id: "q-plain",
+        assistantId: "hob",
+        title: "清理吗？",
+        options: [
+          { key: "A", label: "清理" },
+          { key: "B", label: "以后「清理构建缓存」直接执行", always: true },
+        ],
+        ruleText: "清理构建缓存",
+        status: "pending",
+        source: "router",
+        createdAt: new Date().toISOString(),
+      });
+      hob.faux.setResponses([text("已清理。")]);
+      expect((await answerApproval(hob.runtime, "q-plain", { key: "B" })).status).toBe(200);
+      await hob.runtime.router.waitIdle("hob");
+      expect(hob.runtime.store.rules("hob")).toMatchObject([{ id: "r-plain", text: "清理构建缓存，直接做，不用先问我。" }]);
+      expect(hob.runtime.store.rules("hob")).toHaveLength(1);
+
+      // 已有新写法「X之前，先问我。」和「X，直接做，不用先问我。」时也会原地替换不重复加
+      hob.runtime.store.saveRules("hob", [
+        { id: "r-new-ask", text: "重启服务之前，先问我。", changedAt: "2026-01-01T00:00:00.000Z" },
+      ]);
+      hob.runtime.store.saveApproval({
+        id: "q-new-ask",
+        assistantId: "hob",
+        title: "重启吗？",
+        options: [{ key: "A", label: "重启" }, { key: "B", label: "以后「重启服务」直接执行", always: true }],
+        ruleText: "重启服务",
+        status: "pending",
+        source: "router",
+        createdAt: new Date().toISOString(),
+      });
+      hob.faux.setResponses([text("已重启。")]);
+      expect((await answerApproval(hob.runtime, "q-new-ask", { key: "B" })).status).toBe(200);
+      await hob.runtime.router.waitIdle("hob");
+      expect(hob.runtime.store.rules("hob")).toMatchObject([{ id: "r-new-ask", text: "重启服务，直接做，不用先问我。" }]);
+      expect(hob.runtime.store.rules("hob")).toHaveLength(1);
+
+      // 已有同一条新写法「X，直接做，不用先问我。」时不重复加
+      hob.runtime.store.saveApproval({
+        id: "q-new-allow-dup",
+        assistantId: "hob",
+        title: "再次重启吗？",
+        options: [{ key: "A", label: "重启" }, { key: "B", label: "以后「重启服务」直接执行", always: true }],
+        ruleText: "重启服务",
+        status: "pending",
+        source: "router",
+        createdAt: new Date().toISOString(),
+      });
+      hob.faux.setResponses([text("好。")]);
+      expect((await answerApproval(hob.runtime, "q-new-allow-dup", { key: "B" })).status).toBe(200);
+      await hob.runtime.router.waitIdle("hob");
+      expect(hob.runtime.store.rules("hob")).toMatchObject([{ id: "r-new-ask", text: "重启服务，直接做，不用先问我。" }]);
+      expect(hob.runtime.store.rules("hob")).toHaveLength(1);
+
+      // 英文环境下写入英文自然句并能替换英文「Ask me before X.」
+      setLocale("en");
+      try {
+        hob.runtime.store.saveRules("hob", [
+          { id: "r-en", text: "Ask me before deleting temp files.", changedAt: "2026-01-01T00:00:00.000Z" },
+        ]);
+        hob.runtime.store.saveApproval({
+          id: "q-en",
+          assistantId: "hob",
+          title: "Delete temp files?",
+          options: [{ key: "A", label: "Delete" }, { key: "B", label: "Always allow", always: true }],
+          ruleText: "deleting temp files",
+          status: "pending",
+          source: "router",
+          createdAt: new Date().toISOString(),
+        });
+        hob.faux.setResponses([text("Done.")]);
+        expect((await answerApproval(hob.runtime, "q-en", { key: "B" })).status).toBe(200);
+        await hob.runtime.router.waitIdle("hob");
+        expect(hob.runtime.store.rules("hob")).toMatchObject([
+          { id: "r-en", text: "Go ahead with deleting temp files without asking me first." },
+        ]);
+        expect(hob.runtime.store.rules("hob")).toHaveLength(1);
+      } finally {
+        setLocale("zh-CN");
+      }
 
       // 再答一次 409
       const again = await answerApproval(hob.runtime, approval.id, { key: "A" });
@@ -384,7 +495,7 @@ describe("Router", () => {
 
       // 答 always 时规则已经写好了；Router 收到答案事件后按模型的实际做法又调了一次 set_rule
       hob.faux.setResponses([
-        call("set_rule", { text: "升级 hapi 后重启 hapi-hub / hapi-runner", mode: "allow" }),
+        call("set_rule", { text: "升级 hapi 后重启 hapi-hub / hapi-runner，直接做，不用先问我。" }),
         text("好，以后两个都重启。"),
       ]);
       expect((await answerApproval(hob.runtime, approval.id, { key: "C" })).status).toBe(200);
@@ -392,10 +503,10 @@ describe("Router", () => {
 
       const notes = hob.runtime
         .router.items("hob")
-        .items.filter((item) => item.kind === "note" && item.text === "已记入Hob的规则 · 升级 hapi 后重启 hapi-hub / hapi-runner");
+        .items.filter((item) => item.kind === "note" && item.text === "已记入Hob的规则 · 升级 hapi 后重启 hapi-hub / hapi-runner，直接做，不用先问我。");
       expect(notes).toHaveLength(1);
       expect(hob.runtime.store.rules("hob")).toMatchObject([
-        { text: "升级 hapi 后重启 hapi-hub / hapi-runner", mode: "allow" },
+        { text: "升级 hapi 后重启 hapi-hub / hapi-runner，直接做，不用先问我。" },
       ]);
     } finally {
       hob.close();
@@ -412,7 +523,7 @@ describe("Router", () => {
           dutyLong: "每周写周报，写公众号文章。",
           sprite: "page",
           routines: [{ name: "周报", instruction: "写本周周报", schedule: "0 17 * * 5" }],
-          askFirst: ["发公众号"],
+          askFirst: ["发公众号", "删除数据前先确认。"],
         }),
         text("建好了。"),
       ]);
@@ -430,6 +541,10 @@ describe("Router", () => {
       expect(draft).not.toHaveProperty("carry");
       expect(hob.runtime.store.assistant(draft.createdAssistantId!)?.splitFrom).not.toHaveProperty("conversations");
       expect(hob.runtime.store.assistant(draft.createdAssistantId!)).toMatchObject({ name: "写作", dutyLong: "每周写周报，写公众号文章。" });
+      expect(hob.runtime.store.rules(draft.createdAssistantId!).map((r) => r.text)).toEqual([
+        "发公众号之前，先问我。",
+        "删除数据前先确认。",
+      ]);
       expect(hob.runtime.router.items("hob").items.some((item) => item.kind === "draft" && item.draftId === draft.id)).toBe(true);
       // 不结束这一轮：建好之后模型还能接着说话
       expect(hob.runtime.router.items("hob").items.some((item) => item.kind === "assistant" && item.text === "建好了。")).toBe(true);
@@ -506,8 +621,8 @@ describe("Router", () => {
       const refreshed = hob.runtime.router.items("hob").items;
       expect(refreshed.map(lead)).toEqual(["user:false", "assistant:false", "assistant:true", "file:true", "assistant:false"]);
       expect(live.map(lead)).toEqual(refreshed.map(lead));
-      // 只有用户那一轮边写边推；事件那一轮（可能以 NO_REPLY 收尾）的文字整段在这一轮末尾才出，没有流式占位
-      expect(placeholders.map((item) => item.lead ?? false)).toEqual([false]);
+      // 事件那一轮也边写边推：流式占位就带着 lead，和刷新后一致
+      expect(placeholders.map((item) => item.lead ?? false)).toEqual([false, true, false]);
     } finally {
       hob.close();
     }
@@ -620,6 +735,53 @@ describe("Router", () => {
         kind: "assistant",
         text: "我是写作，负责周报和文章。\n定时任务：周报 · 每周五 17:00",
       });
+      // 开场白与来源说明已立即落盘，释放内存会话后仍可读回
+      hob.runtime.router.forget(id);
+      expect(hob.runtime.router.items(id).items).toEqual(items);
+    } finally {
+      hob.close();
+    }
+  });
+
+  it("未配置模型时创建助手仍落盘开场白，配好模型后从原记录接着聊", async () => {
+    const hob = makeHob({}, { memory: "off", settings: { models: seedModels() } });
+    try {
+      const draft = {
+        id: "d-nomodel",
+        assistantId: "hob",
+        status: "pending" as const,
+        name: "周报助手",
+        sprite: "page" as const,
+        duty: "周报",
+        dutyLong: "每周整理周报",
+        routines: [],
+        routinesText: "",
+        askFirst: [],
+        createdAt: new Date().toISOString(),
+      };
+      hob.runtime.store.saveDraft(draft);
+      const res = await createFromDraft(hob.runtime, draft.id);
+      expect(res.status).toBe(200);
+      const id = (res.body as { assistant: { id: string } }).assistant.id;
+      hob.runtime.router.forget(id);
+      const opening = hob.runtime.router.items(id).items;
+      expect(opening).toEqual([
+        expect.objectContaining({ kind: "note", icon: "split", text: expect.stringContaining("由 Hob 创建") }),
+        expect.objectContaining({ kind: "assistant", text: "我是周报助手，负责周报。" }),
+      ]);
+      expect(hob.faux.state.callCount).toBe(0);
+
+      // 配好模型后直接发消息，接着原有开场白继续对话
+      hob.runtime.settings.patch(hob.runtime.settings.get().revision, { models: seedModels({ conversation: "hob-faux/faux-1" }) });
+      hob.faux.setResponses([text("收到，马上写周报")]);
+      await hob.runtime.router.send(id, { text: "帮我写本周周报" });
+      await hob.runtime.router.waitIdle(id);
+      hob.runtime.router.forget(id);
+      expect(hob.runtime.router.items(id).items).toEqual([
+        ...opening,
+        expect.objectContaining({ kind: "user", text: "帮我写本周周报" }),
+        expect.objectContaining({ kind: "assistant", text: "收到，马上写周报" }),
+      ]);
     } finally {
       hob.close();
     }
@@ -699,7 +861,7 @@ describe("Router", () => {
     try {
       const seen: string[] = [];
       hob.faux.setResponses([
-        call("set_rule", { text: "发公众号", mode: "ask" }),
+        call("set_rule", { text: "执行前确认：发公众号" }),
         text("记下了。"),
         (context) => {
           seen.push(systemText(context));
@@ -862,7 +1024,7 @@ describe("Router", () => {
       const notes = hob.runtime.router.items("hob").items.filter((item) => item.kind === "note");
       expect(notes.at(-1)).toMatchObject({ kind: "note", text: expect.stringMatching(/^未能回复：模型调用失败（模型服务返回 400：request exceeds client API key limits）。可重新发送。$/) });
       await new Promise((resolve) => setTimeout(resolve, 10));
-      expect(push).toHaveBeenCalledWith(expect.objectContaining({ title: "Hob", body: expect.stringContaining("执行失败") }));
+      expect(push).toHaveBeenCalledWith(expect.objectContaining({ title: "Hob", body: expect.stringContaining("执行失败") }), "assistant:hob");
     } finally {
       hob.close();
     }

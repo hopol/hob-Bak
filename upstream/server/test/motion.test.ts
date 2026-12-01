@@ -1,21 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { PROP_IDS, spriteArt, spriteEyes } from "../../shared/sprites.ts";
-import type { CustomProp, HobEvent } from "../../shared/types.ts";
+import { FLAME_SERIES, renderAvatar } from "../../shared/avatar-series.ts";
+import { PROP_IDS, spriteEyes } from "../../shared/sprites.ts";
+import { setCustomFaces } from "../../shared/faces.ts";
+import type { CustomProp, Face, HobEvent } from "../../shared/types.ts";
 import { activityLabel, thinkingLine } from "../src/router-activity.ts";
 import { fauxAssistantMessage, fauxText, fauxThinking } from "@earendil-works/pi-ai";
 import { call, makeHob, text, waitFor } from "./helpers.ts";
 
 const custom: CustomProp = { dx: 2, pal: { p: "#ff00ff" }, art: ["....pppppp......"] };
 
+/** 一个自己做的头像：手上画着那块粉色。 */
+const CUSTOM_FACE: Face = { id: "f-motion", name: "粉色", preset: false, flame: custom };
+
 describe("火苗动画", () => {
   it("每个头像都能把眼睛拆出来单独动，拆完拼回去和静态图一样", () => {
-    for (const id of [...PROP_IDS, "custom", "unknown"]) {
-      const art = spriteArt(id, id === "custom" ? custom : undefined);
-      const { body, eyes } = spriteEyes(art);
-      expect(eyes).toHaveLength(4);
-      expect(body.join("")).not.toContain("e");
-      const back = body.map((row, y) => [...row].map((ch, x) => (eyes.some(([ex, ey]) => ex === x && ey === y) ? "e" : ch)).join(""));
-      expect(back).toEqual(art.rows);
+    setCustomFaces([CUSTOM_FACE]);
+    try {
+      for (const id of [...PROP_IDS, CUSTOM_FACE.id, "unknown"]) {
+        const rendered = renderAvatar({ series: FLAME_SERIES, sprite: id });
+        if (rendered.kind !== "pixel") throw new Error("火苗应该画成像素");
+        const { body, eyes } = spriteEyes({ rows: rendered.rows, eyeBg: rendered.eyeBg });
+        expect(eyes).toHaveLength(4);
+        expect(body.join("")).not.toContain("e");
+        const back = body.map((row, y) => [...row].map((ch, x) => (eyes.some(([ex, ey]) => ex === x && ey === y) ? "e" : ch)).join(""));
+        expect(back).toEqual(rendered.rows);
+      }
+    } finally {
+      setCustomFaces([]);
     }
   });
 
@@ -83,7 +94,7 @@ describe("火苗动画", () => {
     try {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
-      hob.faux.setResponses([async () => { await gate; return call("set_rule", { text: "测试", mode: "ask" }); }, text("完成")]);
+      hob.faux.setResponses([async () => { await gate; return call("set_rule", { text: "测试" }); }, text("完成")]);
       await hob.runtime.router.send("hob", { text: "记下规矩" });
       await waitFor(() => hob.runtime.router.bootstrap().assistants[0].activity?.state === "thinking");
       release();

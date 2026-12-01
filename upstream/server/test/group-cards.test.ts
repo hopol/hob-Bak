@@ -68,7 +68,7 @@ describe("群任务权限", () => {
       save("t-inside", topic.id); save("t-outside", other.id); save("t-direct");
       const reply = vi.spyOn(hob.runtime.jobs, "reply").mockResolvedValue(undefined as never);
       const stop = vi.spyOn(hob.runtime.jobs, "stop").mockResolvedValue(undefined as never);
-      const tools = buildRouterTools(hob.runtime, "ops", group.id);
+      const tools = buildRouterTools(hob.runtime, "ops", { groupId: group.id });
       const invoke = (name: string, jobId: string) => tools.find((tool) => tool.name === name)!.execute("test", { jobId, text: "继续" });
       expect((await invoke("check_job", "t-inside")).isError).not.toBe(true);
       expect((await invoke("reply_job", "t-inside")).isError).not.toBe(true);
@@ -82,40 +82,56 @@ describe("群任务权限", () => {
 });
 
 describe("群规则", () => {
-  it("话题记的规则归群，其他话题和任务能看到，单聊规则不受影响", async () => {
+  it("话题记的规则带 scope: topic 只管本话题，带 scope: group 才写到群规则", async () => {
     const { hob, group } = setup();
     try {
       const first = hob.runtime.groups.createTopic(group.id, "第一件事", "user");
       const second = hob.runtime.groups.createTopic(group.id, "第二件事", "user");
-      const tool = buildRouterTools(hob.runtime, "ops", first.id).find((item) => item.name === "set_rule")!;
-      await tool.execute("rule", { text: "发布前确认", mode: "ask" });
+      const tool = buildRouterTools(hob.runtime, "ops", { groupId: first.id }).find((item) => item.name === "set_rule")!;
+      const missingScope = await tool.execute("missing-scope", { text: "只在这个话题确认" });
+      expect(missingScope.isError).toBe(true);
+      await tool.execute("rule", { text: "只在这个话题确认", scope: "topic" });
       expect(hob.runtime.store.rules("ops")).toEqual([]);
-      expect(hob.runtime.store.groupRules(second.id)).toMatchObject([{ text: "发布前确认", mode: "ask" }]);
+      expect(hob.runtime.store.groupRules(first.id)).toMatchObject([{ text: "只在这个话题确认", from: "topic" }]);
+      expect(hob.runtime.store.groupRules(second.id)).toEqual([]);
+
+      await tool.execute("group-rule", { text: "发布前确认", scope: "group" });
+      expect(hob.runtime.store.groupRules(second.id)).toMatchObject([{ text: "发布前确认", from: "parent" }]);
       const options = { timezone: "Asia/Shanghai", aboutYou: { name: "", language: "", notes: "" }, memory: "off" as const };
-      const onlyGroup = buildSystemPrompt(hob.runtime.store, "ops", { ...options, group: second });
-      expect(onlyGroup).toContain("本群的规则：");
-      expect(onlyGroup).not.toContain("你自己的规则：");
-      expect(onlyGroup).not.toContain("本群的规则和你自己的规则说法不一样时");
-      hob.runtime.store.saveRules("ops", [{ id: "own-ask", text: "个人先问", mode: "ask", changedAt: new Date().toISOString() }, { id: "own-allow", text: "个人直接做", mode: "allow", changedAt: new Date().toISOString() }]);
-      const prompt = buildSystemPrompt(hob.runtime.store, "ops", { ...options, group: second });
-      expect(prompt).toContain("本群的规则：\n- 执行前确认：发布前确认\n你自己的规则：");
-      expect(prompt).toContain("本群的规则和你自己的规则说法不一样时，在这个群里按本群规则执行。");
+      const onlyTopic = buildSystemPrompt(hob.runtime.store, "ops", { ...options, group: hob.runtime.store.group(second.id)! });
+      expect(onlyTopic).toContain("这个话题的规则：");
+      expect(onlyTopic).not.toContain("本群的规则：");
+      expect(onlyTopic).not.toContain("你自己的规则：");
+      expect(onlyTopic).not.toContain("这个话题的规则和你自己的规则说法不一样时");
+      hob.runtime.store.saveRules("ops", [{ id: "own-ask", text: "个人先问", changedAt: new Date().toISOString() }, { id: "own-allow", text: "个人直接做", changedAt: new Date().toISOString() }]);
+      const prompt = buildSystemPrompt(hob.runtime.store, "ops", { ...options, group: hob.runtime.store.group(second.id)! });
+      expect(prompt).toContain("这个话题的规则：\n- 发布前确认\n你自己的规则：");
+      expect(prompt).toContain("这个话题的规则和你自己的规则说法不一样时，在这里按这个话题的规则执行。");
+      const parentPrompt = buildSystemPrompt(hob.runtime.store, "ops", { ...options, group: hob.runtime.store.group(group.id)! });
+      expect(parentPrompt).toContain("本群的规则：\n- 发布前确认\n你自己的规则：");
+      expect(parentPrompt).toContain("本群的规则和你自己的规则说法不一样时，在这个群里按本群规则执行。");
       hob.runtime.store.saveJob({ id: "t-rules", assistantId: "ops", title: "规则测试", instruction: "测试", groupId: second.id, status: "done", createdAt: new Date().toISOString(), stats: { reads: 0, commands: 0, edits: 0 }, activity: [] });
       const worker = buildWorkerPrompt(hob.runtime.store, "t-rules", options);
       expect(worker).toContain("发布前确认");
       expect(worker).toContain("个人先问");
-      expect(worker).not.toContain("个人直接做");
+      expect(worker).toContain("个人直接做");
+      expect(worker).toContain("规则里要求先问用户的事，执行前用 ask_user 询问。");
     } finally { hob.close(); }
   });
 
-  it("群内确认卡的 always 选项写入群规则", async () => {
+  it("话题内确认卡的 always 写入话题层，综合内写入群规则", async () => {
     const { hob, group } = setup();
     try {
       const topic = hob.runtime.groups.createTopic(group.id, "话题", "user");
-      hob.runtime.store.saveApproval({ id: "a-group-rule", assistantId: "ops", groupId: topic.id, title: "发布？", options: [{ key: "A", label: "以后直接发布", always: true }], status: "pending", source: "router", createdAt: new Date().toISOString() });
-      await answerApproval(hob.runtime, "a-group-rule", { key: "A" });
-      expect(hob.runtime.store.groupRules(group.id)).toMatchObject([{ text: "以后直接发布", mode: "allow" }]);
+      hob.runtime.store.saveApproval({ id: "a-topic-rule", assistantId: "ops", groupId: topic.id, title: "发布？", options: [{ key: "A", label: "以后直接发布", always: true }], status: "pending", source: "router", createdAt: new Date().toISOString() });
+      await answerApproval(hob.runtime, "a-topic-rule", { key: "A" });
+      expect(hob.runtime.store.groupRules(topic.id)).toMatchObject([{ text: "以后直接发布，直接做，不用先问我。", from: "topic" }]);
+      expect(hob.runtime.store.groupParentRules(group.id)).toEqual([]);
       expect(hob.runtime.store.rules("ops")).toEqual([]);
+
+      hob.runtime.store.saveApproval({ id: "a-group-rule", assistantId: "ops", groupId: group.id, title: "部署？", options: [{ key: "A", label: "以后直接部署", always: true }], status: "pending", source: "router", createdAt: new Date().toISOString() });
+      await answerApproval(hob.runtime, "a-group-rule", { key: "A" });
+      expect(hob.runtime.store.groupParentRules(group.id)).toMatchObject([{ text: "以后直接部署，直接做，不用先问我。" }]);
     } finally { hob.close(); }
   });
 });
@@ -186,7 +202,7 @@ describe("群里的卡片和结果回流", () => {
     try {
       const state = await hob.runtime.router.ensure("ops");
       state.currentDelegationId = "dg-test";
-      const tools = buildRouterTools(hob.runtime, "ops", group.id);
+      const tools = buildRouterTools(hob.runtime, "ops", { groupId: group.id });
       hob.faux.setResponses([call("report", { outcome: "done", result: "完成" }), text("好")]);
       await tools.find((tool) => tool.name === "start_job")!.execute("call", { title: "测试任务", note: "测试任务交接说明" });
       const job = hob.runtime.store.jobs().find((item) => item.title === "测试任务")!;
@@ -221,7 +237,7 @@ describe("群里的卡片和结果回流", () => {
     const { hob, group } = setup();
     const outside = mkdtempSync(join(tmpdir(), "hob-send-"));
     try {
-      const send = buildRouterTools(hob.runtime, "ops", group.id).find((tool) => tool.name === "send_file")!;
+      const send = buildRouterTools(hob.runtime, "ops", { groupId: group.id }).find((tool) => tool.name === "send_file")!;
       const shot = join(outside, "截图.png");
       writeFileSync(shot, PNG);
       const sent = await send.execute("call", { path: shot });
@@ -250,7 +266,7 @@ describe("群里的卡片和结果回流", () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
-      const tools = buildRouterTools(hob.runtime, "ops", group.id);
+      const tools = buildRouterTools(hob.runtime, "ops", { groupId: group.id });
       const file = join(hob.home, "报告.txt");
       writeFileSync(file, "内容");
       const sent = await tools.find((tool) => tool.name === "send_file")!.execute("call", { path: file });
@@ -263,7 +279,7 @@ describe("群里的卡片和结果回流", () => {
       writeSecret(hob.home, "imageApiKey", "fake");
       const events: GroupItem[] = [];
       hob.runtime.bus.subscribe((event) => { if (event.type === "group-item" && event.item.kind === "image") events.push(event.item); });
-      const image = buildRouterTools(hob.runtime, "ops", group.id).find((tool) => tool.name === "generate_image")!.execute("call", { prompt: "猫" });
+      const image = buildRouterTools(hob.runtime, "ops", { groupId: group.id }).find((tool) => tool.name === "generate_image")!.execute("call", { prompt: "猫" });
       await waitFor(() => !!respond);
       expect(events[0]).toMatchObject({ kind: "image", speaker: "ops", status: "pending", prompt: "猫" });
       respond!();
@@ -301,12 +317,12 @@ describe("群里的卡片和结果回流", () => {
     const { hob, group } = setup();
     try {
       hob.runtime.groups.update(group.id, { members: ["hob", "write"] });
-      const card = await hob.runtime.router.addItem("ops", { kind: "note", icon: "info", text: "给用户的一句话" }, group.id);
+      const card = await hob.runtime.router.addItem("ops", { kind: "note", icon: "info", text: "给用户的一句话" }, { groupId: group.id });
       expect(card.id.startsWith("g-")).toBe(false);
       expect(hob.runtime.router.items("ops").items.at(-1)).toMatchObject({ kind: "note", text: "给用户的一句话" });
 
       hob.faux.setResponses([text("收到")]);
-      await hob.runtime.router.event("ops", "结果回来了", undefined, group.id);
+      await hob.runtime.router.event("ops", "结果回来了", undefined, { groupId: group.id });
       await hob.runtime.router.waitIdle("ops");
       expect(readFileSync(hob.runtime.store.routerFile("ops"), "utf8")).toContain("[hob-event] 结果回来了");
       expect(groupItems(hob, group.id).some((item) => item.kind === "note" && item.text === "给用户的一句话")).toBe(false);
@@ -322,7 +338,7 @@ describe("群里的卡片和结果回流", () => {
       hob.faux.setResponses([text("收到")]);
       await hob.runtime.groups.send(group.id, { text: "你好" });
       await settled(hob, group.id, 1);
-      const state = await hob.runtime.router.ensure("hob", group.id);
+      const state = await hob.runtime.router.ensure("hob", { groupId: group.id });
       expect(state.session!.getActiveToolNames()).toContain("memory_read");
     } finally {
       hob.close();
@@ -332,7 +348,7 @@ describe("群里的卡片和结果回流", () => {
   it("群会话的工具里没有 show_page，也没有改档案和规矩的；能把自己的任务沉淀成技能", async () => {
     const { hob, group } = setup();
     try {
-      const state = await hob.runtime.router.ensure("ops", group.id);
+      const state = await hob.runtime.router.ensure("ops", { groupId: group.id });
       const names = state.session!.getActiveToolNames();
       expect(names).toContain("start_job");
       expect(names).toContain("ask_user");
@@ -353,7 +369,7 @@ describe("群里的卡片和结果回流", () => {
       hob.faux.setResponses([call("bash", { command: "sleep 0.5" }), text("好了")]);
       await hob.runtime.groups.send(group.id, { text: "跑一下" });
       await waitFor(() => Boolean(hob.runtime.groups.summary(group.id).activity?.[owner]));
-      await hob.runtime.router.waitIdle(owner, 15_000, group.id);
+      await hob.runtime.router.waitIdle(owner, 15_000, { groupId: group.id });
       await waitFor(() => hob.runtime.groups.summary(group.id).activity === undefined);
     } finally {
       hob.close();
@@ -370,7 +386,7 @@ describe("群里的卡片和结果回流", () => {
       expect(hob.runtime.groups.summary(group.id).busy).toContain("ops");
 
       await hob.runtime.jobs.waitIdle();
-      await hob.runtime.router.waitIdle("ops", 15_000, group.id);
+      await hob.runtime.router.waitIdle("ops", 15_000, { groupId: group.id });
       await waitFor(() => hob.runtime.groups.summary(group.id).busy.length === 0);
     } finally {
       hob.close();

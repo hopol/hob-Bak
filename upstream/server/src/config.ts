@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { avatarSeriesDirName } from "../../shared/avatar-series.ts";
+import { isValidTopicId } from "./place.ts";
 import { hashPassword, isPasswordHash } from "./password.ts";
 import type { ThinkingLevel } from "../../shared/types.ts";
 
@@ -100,6 +102,38 @@ export function assistantTodosPath(home: string, id: string): string {
   return join(assistantDir(home, id), "todos.json");
 }
 
+/** 这个助手的话题根目录：一个话题一个目录。 */
+export function assistantTopicsDir(home: string, id: string): string {
+  return join(assistantDir(home, id), "topics");
+}
+
+/** 一个助手话题的目录：topic.json、router.jsonl、state.json、todos.json、rule-overrides.json。 */
+export function assistantTopicDir(home: string, id: string, tid: string): string {
+  if (!isValidTopicId(tid)) throw new Error(`话题 id 无效：${tid}`);
+  return join(assistantTopicsDir(home, id), tid);
+}
+
+/** 这个助手话题里的待办：一份 json。 */
+export function assistantTopicTodosPath(home: string, id: string, tid: string): string {
+  return join(assistantTopicDir(home, id, tid), "todos.json");
+}
+
+export function assistantTopicFile(home: string, id: string, tid: string): string {
+  return join(assistantTopicDir(home, id, tid), "topic.json");
+}
+
+export function assistantTopicStatePath(home: string, id: string, tid: string): string {
+  return join(assistantTopicDir(home, id, tid), "state.json");
+}
+
+export function assistantTopicRuleOverridesPath(home: string, id: string, tid: string): string {
+  return join(assistantTopicDir(home, id, tid), "rule-overrides.json");
+}
+
+export function assistantTopicRouterPath(home: string, id: string, tid: string): string {
+  return join(assistantTopicDir(home, id, tid), "router.jsonl");
+}
+
 /** 这个群（话题）的待办：一份 json，群里的人共用。 */
 export function groupTodosPath(home: string, gid: string): string {
   return join(groupDir(home, gid), "todos.json");
@@ -113,6 +147,23 @@ export function archiveGroupsDir(home: string): string {
 /** 归档助手的地方：一个助手一个目录，目录名是 <id>-<归档时间>。 */
 export function archiveAssistantsDir(home: string): string {
   return join(home, "archive", "assistants");
+}
+
+/**
+ * 本机生成的头像角色：avatars/<系列 id>/<角色 id>.json 和同名图片；生成过程在 runs/ 下。
+ * 自己设计的系列（user-…）的 series.json、参考图也在这个目录；插件系列的 id 里有「/」，目录名换成「__」，和插件分开。
+ */
+export function avatarsDir(home: string): string {
+  return join(home, "avatars");
+}
+
+export function avatarSeriesDir(home: string, seriesId: string): string {
+  return join(avatarsDir(home), avatarSeriesDirName(seriesId));
+}
+
+/** 自己做的头像：avatars/faces/<头像 id>.json。 */
+export function facesDir(home: string): string {
+  return join(avatarsDir(home), "faces");
 }
 
 /** v1 → v2 迁移记下的「旧路径 → 新路径」；会话文件里的老路径靠它解析。 */

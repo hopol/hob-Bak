@@ -94,7 +94,7 @@ describe("前端失败路径", () => {
     await root.getByTitle("编辑助手").click();
     await check(top);
     await back();
-    for (const title of ["定时任务", "技能", "知识库", "执行前确认"]) {
+    for (const title of ["定时任务", "技能", "知识库", "规则"]) {
       await page.locator(".panelwrap > .panel .pbody").getByText(title, { exact: false }).first().click();
       await check(top);
       if (title === "定时任务") {
@@ -193,7 +193,7 @@ describe("前端失败路径", () => {
     expect(await page.getByLabel("数量").getAttribute("min")).toBe("1");
     expect(await page.getByLabel("数量").getAttribute("max")).toBe("10");
     expect(await page.getByLabel("开关").isChecked()).toBe(true);
-    expect(await page.getByLabel("选项").inputValue()).toBe("a");
+    expect((await page.getByLabel("选项").textContent())?.trim()).toBe("a");
     await page.getByLabel("名称").fill("example");
     await page.locator('input[type="file"]').setInputFiles({ name: "example-file", mimeType: "text/plain", buffer: Buffer.from("/tmp/example-file") });
     await page.getByLabel("目录路径").fill("/tmp/example-dir");

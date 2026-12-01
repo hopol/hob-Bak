@@ -38,13 +38,13 @@ describe("react 工具", () => {
     try {
       const group = hob.runtime.groups.create({ name: "研发组", purpose: "开发协作", ownerId: "hob", members: ["hob"] });
       const singleTools = buildRouterTools(hob.runtime, "hob");
-      const groupTools = buildRouterTools(hob.runtime, "hob", group.id);
+      const groupTools = buildRouterTools(hob.runtime, "hob", { groupId: group.id });
 
       expect(singleTools.some((tool) => tool.name === "react")).toBe(true);
       expect(groupTools.some((tool) => tool.name === "react")).toBe(true);
 
       // 群成员会话实际放行的工具里也包含 react
-      const memberSession = await hob.runtime.router.ensure("hob", group.id);
+      const memberSession = await hob.runtime.router.ensure("hob", { groupId: group.id });
       expect(memberSession.session?.getActiveToolNames()).toContain("react");
 
       // 任务（Worker）会话里没有 react
@@ -137,8 +137,8 @@ describe("react 工具", () => {
     try {
       addMember(hob, "analyst", "分析员");
       const group = hob.runtime.groups.create({ name: "项目群", purpose: "推进项目", ownerId: "hob", members: ["hob", "analyst"] });
-      const hobTool = buildRouterTools(hob.runtime, "hob", group.id).find((entry) => entry.name === "react")!;
-      const analystTool = buildRouterTools(hob.runtime, "analyst", group.id).find((entry) => entry.name === "react")!;
+      const hobTool = buildRouterTools(hob.runtime, "hob", { groupId: group.id }).find((entry) => entry.name === "react")!;
+      const analystTool = buildRouterTools(hob.runtime, "analyst", { groupId: group.id }).find((entry) => entry.name === "react")!;
 
       // 群里还没有用户消息时报错
       const empty = await hobTool.execute("g0", { emoji: "👍" }, undefined, undefined, undefined as never);
@@ -175,7 +175,7 @@ describe("react 工具", () => {
       // 从综合转进话题的用户消息也能点，且与综合分开存储
       const topic = hob.runtime.groups.createTopic(group.id, "周报节奏", "hob");
       const forwarded = hob.runtime.groups.forwardUserItem(group.id, topic.id, userItem)!;
-      const topicTool = buildRouterTools(hob.runtime, "hob", topic.id).find((entry) => entry.name === "react")!;
+      const topicTool = buildRouterTools(hob.runtime, "hob", { groupId: topic.id }).find((entry) => entry.name === "react")!;
       await topicTool.execute("t1", { emoji: "👀" }, undefined, undefined, undefined as never);
 
       expect(hob.runtime.groups.items(topic.id).items.find((item) => item.id === forwarded.id)).toMatchObject({
@@ -312,12 +312,12 @@ describe("react 工具", () => {
       expect(reactTool.description).toBe("给用户最新的一条消息加一个表情回应，显示在那条消息的右下角，像聊天软件里的点赞。再调一次会换成新的表情。");
       expect((reactTool.parameters as { properties: { emoji: { description: string } } }).properties.emoji.description).toBe("一个 emoji，比如 👍 ✅ ❤️ 😂");
 
-      const expected = "用户的消息可以用 react 点一个表情回应，像聊天软件里朋友之间那样：赞同、开心、好笑、感谢，一个表情让对话有来有回。表情是回复之外的互动，该说的话照常用文字说。";
+      const expected = "用户的消息可以用 react 点一个表情回应，就像同事在聊天软件里回别人的消息：对方拍板了一个决定、认可了你的做法、道谢、分享了好消息、开了个玩笑，点一个表情就是在说「收到，我懂你的意思」，比打一句客套话轻，也让对话有来有回。拍板的消息常常顺带交代了下一步，点个表情表示收到，再接着把事办了。拿不准时想一想：如果这是两个人在聊天软件里，对方看到这条消息会不会顺手点个表情？会，就点；对方只是在交代一件事、问一个问题，或者正为出了错着急，就用文字把事情办好。表情是回复之外的互动，该说的话照常用文字说；它可以和这一轮要调的其他工具一起调用。";
       const baseOpts = { timezone: "Asia/Shanghai", aboutYou: { name: "", language: "", notes: "" }, memory: "off" as const };
       const singlePrompt = buildSystemPrompt(hob.runtime.store, "hob", baseOpts);
       const memberPrompt = buildSystemPrompt(hob.runtime.store, "analyst", { ...baseOpts, group });
-      expect(singlePrompt).toContain(`几句话能说清的，直接回复。\n\n${expected}`);
-      expect(memberPrompt).toContain(`几句话能说清的，直接回复。\n\n${expected}`);
+      expect(singlePrompt).toContain(`没有这样的话就不写，直接结束这一轮。\n\n${expected}`);
+      expect(memberPrompt).toContain(`没有这样的话就不写，直接结束这一轮。\n\n${expected}`);
     } finally {
       hob.close();
     }

@@ -1,24 +1,67 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { archiveAssistantsDir, archiveGroupsDir, assistantDir, assistantJobsDir, groupDir, groupFilesDir, groupsDir } from "./config.ts";
+import {
+  archiveAssistantsDir,
+  archiveGroupsDir,
+  assistantDir,
+  assistantJobsDir,
+  assistantTopicFile,
+  assistantTopicRouterPath,
+  assistantTopicRuleOverridesPath,
+  assistantTopicsDir,
+  assistantTopicStatePath,
+  groupDir,
+  groupFilesDir,
+  groupsDir,
+} from "./config.ts";
 import { newId } from "./ids.ts";
+import { isValidTopicId } from "./place.ts";
+import {
+  effectiveRules,
+  emptyRuleOverrides,
+  layerOverrides,
+  normalizeRuleOverrides,
+  normalizeRules,
+  type TopicConfigHost,
+} from "./topic-config.ts";
 import type { Locale } from "../../shared/i18n.ts";
 import { t } from "../../shared/i18n.ts";
 import type {
   Approval,
-  CardRecord,
   Assistant,
+  AssistantTopic,
+  CardRecord,
   Delegation,
   Draft,
+  EffectiveRule,
   Group,
   GroupItem,
+  GroupReplyMode,
   Job,
+  ModelPick,
+  Place,
   Routine,
   Rule,
+  RuleOverrides,
+  TopicOverrides,
   WorklogEntry,
   StarredMessage,
   ConversationRef,
 } from "../../shared/types.ts";
+
+function cleanRule(rule: Rule): Rule {
+  return { id: rule.id, text: rule.text, changedAt: rule.changedAt };
+}
+
+function cleanRuleOverrides(overrides: RuleOverrides): RuleOverrides {
+  return {
+    own: overrides.own.map(cleanRule),
+    changed: Object.fromEntries(
+      Object.entries(overrides.changed).map(([id, entry]) => [id, { text: entry.text, changedAt: entry.changedAt }]),
+    ),
+    hidden: { ...overrides.hidden },
+  };
+}
 
 function writeJsonAtomic(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -61,9 +104,13 @@ function readJsonl<T>(path: string): T[] {
   return out;
 }
 
-export type StoredDelegation = Delegation & { pendingResult?: string };
+export type StoredDelegation = Delegation & {
+  pendingResult?: string;
+  resultFiles?: string[];
+  topics?: Record<string, "pending" | "done" | "failed">;
+};
 export function publicDelegation(record: StoredDelegation): Delegation {
-  const { pendingResult: _pending, ...visible } = record;
+  const { pendingResult: _pending, resultFiles: _files, topics: _topics, ...visible } = record;
   return visible;
 }
 
@@ -95,6 +142,21 @@ export interface GroupState {
  * 进不到目录的地方要知道 jobId 落在哪个助手下面，所以这里维护一份内存索引，启动时扫一遍、
  * 新建任务时登记；不存索引文件，免得和实际目录对不上。
  */
+/** 从指定会话（单聊主对话或助手话题）交给群、尚未关闭的话题，供 nowBlock / hasPendingWork / todosBusy 共用。 */
+export function openHandedOverTopics(store: { groups?: () => Group[] }, assistantId: string, place?: Place): Group[] {
+  if (place?.groupId) return [];
+  const topicId = place?.topicId || undefined;
+  return (store.groups?.() ?? [])
+    .filter(
+      (group) =>
+        group.parentId !== undefined &&
+        !group.closedAt &&
+        group.handover?.by === assistantId &&
+        (group.handover.fromTopicId || undefined) === topicId,
+    )
+    .sort((a, b) => (a.handover?.at ?? a.createdAt).localeCompare(b.handover?.at ?? b.createdAt));
+}
+
 export class Store {
   /** jobId → 任务目录（含归档助手目录里的） */
   private jobIndex: Map<string, string> | null = null;
@@ -105,21 +167,16 @@ export class Store {
     mkdirSync(join(this.home, "assistants"), { recursive: true });
     if (!locale || existsSync(join(this.home, "rules.json"))) return;
     const changedAt = new Date().toISOString();
-    const ask = [
-      "删除或覆盖文件、数据和备份",
-      "对外发送（消息、邮件、发布）、付费、充值、改计费",
-      "停止或重启别人正在使用的服务和设备",
-      "修改可能让你失去远程访问的设置（网络、防火墙、登录方式）",
-    ];
-    const allow = [
+    const defaults = [
+      "删除或覆盖文件、数据和备份之前，先问我。",
+      "对外发消息、发邮件、发布内容，或者付费、充值、改计费之前，先问我。",
+      "停止或重启别人正在用的服务和设备之前，先问我。",
+      "改网络、防火墙、登录方式这类可能让我连不上的设置之前，先问我。",
       "过去的记录是线索不是现状：动手前先核实实际状态。",
       "改配置、改数据前先留好退路（备份或记下原值）；改完用实际效果验证，不只看命令返回。",
       "凭据（密码、密钥、令牌、Cookie）只在用的时候读取，不回显，不写进文件和报告，也不存起来。",
     ];
-    this.saveGlobalRules([
-      ...ask.map((text) => ({ id: newId("r-"), text: t(text, {}, locale), mode: "ask" as const, changedAt })),
-      ...allow.map((text) => ({ id: newId("r-"), text: t(text, {}, locale), mode: "allow" as const, changedAt })),
-    ]);
+    this.saveGlobalRules(defaults.map((text) => ({ id: newId("r-"), text: t(text, {}, locale), changedAt })));
   }
 
   /** Apply the defaults that depend on the first interface language. */
@@ -144,6 +201,11 @@ export class Store {
         for (const name of ["profile.json", "rules.json", "state.json", "approvals.json", "cards.json", "routines.json", "drafts.json", "delegations.json"]) {
           readJson(join(root, id, name), null);
         }
+        const topics = join(root, id, "topics");
+        if (existsSync(topics)) for (const topic of readdirSync(topics, { withFileTypes: true })) {
+          if (!topic.isDirectory()) continue;
+          for (const name of ["topic.json", "rule-overrides.json", "state.json"]) readJson(join(topics, topic.name, name), null);
+        }
       }
     }
     const archivedGroups = archiveGroupsDir(this.home);
@@ -152,11 +214,11 @@ export class Store {
       for (const name of ["group.json", "rules.json", "state.json", "cards.json", "routines.json"]) readJson(join(dir, name), null);
       const topics = join(dir, "topics");
       if (existsSync(topics)) for (const topic of readdirSync(topics)) {
-        for (const name of ["group.json", "state.json"]) readJson(join(topics, topic, name), null);
+        for (const name of ["group.json", "rule-overrides.json", "state.json"]) readJson(join(topics, topic, name), null);
       }
     }
     for (const id of this.groupIds()) {
-      for (const name of ["group.json", "rules.json", "state.json", "cards.json", "routines.json"]) readJson(join(groupDir(this.home, id), name), null);
+      for (const name of ["group.json", "rules.json", "rule-overrides.json", "state.json", "cards.json", "routines.json"]) readJson(join(groupDir(this.home, id), name), null);
     }
   }
 
@@ -184,11 +246,11 @@ export class Store {
     const path = join(this.home, "rules.json");
     const rules = readJson<unknown>(path, []);
     if (!Array.isArray(rules)) throw new Error(`全局规则文件格式无效：${path}`);
-    return rules as Rule[];
+    return normalizeRules(rules);
   }
 
   saveGlobalRules(rules: Rule[]): void {
-    writeJsonAtomic(join(this.home, "rules.json"), rules);
+    writeJsonAtomic(join(this.home, "rules.json"), rules.map(cleanRule));
   }
 
   // ---------- 助手 ----------
@@ -212,6 +274,17 @@ export class Store {
     const profile = readJson<Assistant | null>(join(this.assistantDir(id), "profile.json"), null);
     if (!profile) return undefined;
     return profile;
+  }
+
+  /** 从归档目录查已归档助手的名字，给「对方已经不在了」的提示用。 */
+  archivedAssistantName(id: string): string | undefined {
+    const root = archiveAssistantsDir(this.home);
+    if (!existsSync(root)) return undefined;
+    for (const folder of readdirSync(root)) {
+      const profile = readJson<{ id?: unknown; name?: unknown }>(join(root, folder, "profile.json"), {});
+      if (profile.id === id && typeof profile.name === "string" && profile.name.trim()) return profile.name;
+    }
+    return undefined;
   }
 
   saveAssistant(assistant: Assistant): void {
@@ -249,31 +322,191 @@ export class Store {
     return join(this.assistantDir(id), "router.jsonl");
   }
 
+  assistantTopics(aid: string): AssistantTopic[] {
+    const root = assistantTopicsDir(this.home, aid);
+    if (!existsSync(root)) return [];
+    const out: AssistantTopic[] = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const topic = this.assistantTopic(aid, entry.name);
+        if (topic) out.push(topic);
+      } catch (error) {
+        console.error(`跳过损坏的话题目录 ${aid}/${entry.name}：`, error);
+      }
+    }
+    return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  assistantTopic(aid: string, tid: string): AssistantTopic | undefined {
+    if (!isValidTopicId(tid)) return undefined;
+    const file = assistantTopicFile(this.home, aid, tid);
+    const raw = readJson<unknown>(file, null);
+    if (raw === null) return undefined;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`话题文件格式无效：${file}`);
+    }
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.id !== "string" || typeof obj.assistantId !== "string" || typeof obj.name !== "string" || typeof obj.createdAt !== "string") {
+      throw new Error(`话题文件格式无效：${file}`);
+    }
+    return raw as AssistantTopic;
+  }
+
+  saveAssistantTopic(topic: AssistantTopic): void {
+    writeJsonAtomic(assistantTopicFile(this.home, topic.assistantId, topic.id), topic);
+  }
+
+  assistantTopicById(tid: string): AssistantTopic | undefined {
+    if (!isValidTopicId(tid)) return undefined;
+    for (const assistant of this.assistants()) {
+      const topic = this.assistantTopic(assistant.id, tid);
+      if (topic && topic.assistantId === assistant.id && topic.id === tid) return topic;
+    }
+    return undefined;
+  }
+
+  assistantTopicRouterFile(aid: string, tid: string): string {
+    return assistantTopicRouterPath(this.home, aid, tid);
+  }
+
+  assistantTopicState(aid: string, tid: string): AssistantState {
+    return readJson<AssistantState>(assistantTopicStatePath(this.home, aid, tid), {});
+  }
+
+  /** 只改给出的字段，别的照旧。 */
+  saveAssistantTopicState(aid: string, tid: string, patch: AssistantState): void {
+    writeJsonAtomic(assistantTopicStatePath(this.home, aid, tid), { ...this.assistantTopicState(aid, tid), ...patch });
+  }
+
   rules(id: string): Rule[] {
-    return readJson<Rule[]>(join(this.assistantDir(id), "rules.json"), []);
+    return normalizeRules(readJson<unknown>(join(this.assistantDir(id), "rules.json"), []));
   }
 
   saveRules(id: string, rules: Rule[]): void {
-    writeJsonAtomic(join(this.assistantDir(id), "rules.json"), rules);
+    writeJsonAtomic(join(this.assistantDir(id), "rules.json"), rules.map(cleanRule));
   }
 
-  groupMatches(filter: string, groupId?: string): boolean {
+  groupMatches(filter: string, groupId?: string, exact = false): boolean {
     if (filter === "none") return !groupId;
     if (!groupId) return false;
     const target = this.group(filter), actual = this.group(groupId);
-    return !!target && !!actual && (target.parentId ?? target.id) === (actual.parentId ?? actual.id);
+    if (!target || !actual) return false;
+    if (exact) return target.id === actual.id;
+    return (target.parentId ?? target.id) === (actual.parentId ?? actual.id);
   }
 
-  groupRules(id: string): Rule[] {
+  groupParentRules(id: string): Rule[] {
     const group = this.group(id);
     if (!group) throw new Error("群不存在");
-    return readJson<Rule[]>(join(groupDir(this.home, group.parentId ?? group.id), "rules.json"), []);
+    return normalizeRules(readJson<unknown>(join(groupDir(this.home, group.parentId ?? group.id), "rules.json"), []));
+  }
+
+  private parseRuleOverrides(path: string, rawParent: unknown): RuleOverrides {
+    const raw = readJson<unknown>(path, null);
+    if (raw === null) return emptyRuleOverrides();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`话题规则覆盖文件格式无效：${path}`);
+    }
+    return normalizeRuleOverrides(raw, rawParent);
+  }
+
+  assistantTopicRuleOverrides(aid: string, tid: string): RuleOverrides {
+    if (!isValidTopicId(tid)) throw new Error("话题不存在");
+    const rawParent = readJson<unknown>(join(this.assistantDir(aid), "rules.json"), []);
+    return this.parseRuleOverrides(assistantTopicRuleOverridesPath(this.home, aid, tid), rawParent);
+  }
+
+  saveAssistantTopicRuleOverrides(aid: string, tid: string, overrides: RuleOverrides): void {
+    const topic = this.assistantTopic(aid, tid);
+    if (!topic || topic.assistantId !== aid || topic.id !== tid) throw new Error("话题不存在");
+    writeJsonAtomic(assistantTopicRuleOverridesPath(this.home, aid, tid), cleanRuleOverrides(overrides));
+  }
+
+  assistantTopicConfigHost(aid: string, tid: string): TopicConfigHost {
+    const topic = this.assistantTopic(aid, tid);
+    if (!topic || topic.assistantId !== aid || topic.id !== tid) throw new Error("话题不存在");
+    return {
+      parentRules: () => this.rules(aid),
+      readOverrides: () => {
+        const cur = this.assistantTopic(aid, tid);
+        if (!cur || cur.assistantId !== aid || cur.id !== tid) throw new Error("话题不存在");
+        return cur.overrides ?? {};
+      },
+      writeOverrides: (next) => {
+        const cur = this.assistantTopic(aid, tid);
+        if (!cur || cur.assistantId !== aid || cur.id !== tid) throw new Error("话题不存在");
+        const { overrides: _old, ...rest } = cur;
+        const cleanOverrides: TopicOverrides = {};
+        if (next.models && (next.models.conversation || next.models.work)) {
+          cleanOverrides.models = {
+            ...(next.models.conversation ? { conversation: next.models.conversation } : {}),
+            ...(next.models.work ? { work: next.models.work } : {}),
+          };
+        }
+        const updated: AssistantTopic = {
+          ...rest,
+          ...(cleanOverrides.models ? { overrides: cleanOverrides } : {}),
+        };
+        this.saveAssistantTopic(updated);
+      },
+      readRuleOverrides: () => this.assistantTopicRuleOverrides(aid, tid),
+      writeRuleOverrides: (next) => this.saveAssistantTopicRuleOverrides(aid, tid, next),
+    };
+  }
+
+  topicRules(aid: string, tid: string): EffectiveRule[] {
+    const topic = this.assistantTopic(aid, tid);
+    if (!topic || topic.assistantId !== aid || topic.id !== tid) throw new Error("话题不存在");
+    return effectiveRules(this.rules(aid), this.assistantTopicRuleOverrides(aid, tid));
+  }
+
+  groupRuleOverrides(id: string): RuleOverrides {
+    const group = this.group(id);
+    const rawParent = group
+      ? readJson<unknown>(join(groupDir(this.home, group.parentId ?? group.id), "rules.json"), [])
+      : [];
+    return this.parseRuleOverrides(join(groupDir(this.home, id), "rule-overrides.json"), rawParent);
+  }
+
+  saveGroupRuleOverrides(id: string, overrides: RuleOverrides): void {
+    const group = this.group(id);
+    if (!group?.parentId) throw new Error("话题不存在");
+    writeJsonAtomic(join(groupDir(this.home, id), "rule-overrides.json"), cleanRuleOverrides(overrides));
+  }
+
+  groupTopicConfigHost(tid: string): TopicConfigHost {
+    const own = readJson<Group | null>(join(groupDir(this.home, tid), "group.json"), null);
+    if (!own?.parentId) throw new Error("话题不存在");
+    const parentId = own.parentId;
+    return {
+      parentRules: () => this.groupParentRules(parentId),
+      readOverrides: () => {
+        const cur = readJson<Group | null>(join(groupDir(this.home, tid), "group.json"), null);
+        return cur?.overrides ?? {};
+      },
+      writeOverrides: (next) => {
+        const cur = this.group(tid);
+        if (!cur) throw new Error("话题不存在");
+        this.saveGroup({ ...cur, overrides: next });
+      },
+      readRuleOverrides: () => this.groupRuleOverrides(tid),
+      writeRuleOverrides: (next) => this.saveGroupRuleOverrides(tid, next),
+    };
+  }
+
+  groupRules(id: string): EffectiveRule[] {
+    const group = this.group(id);
+    if (!group) throw new Error("群不存在");
+    const parent = this.groupParentRules(group.parentId ?? group.id);
+    if (!group.parentId) return parent.map((rule) => ({ ...rule, from: "parent" as const }));
+    return effectiveRules(parent, this.groupRuleOverrides(group.id));
   }
 
   saveGroupRules(id: string, rules: Rule[]): void {
     const group = this.group(id);
     if (!group) throw new Error("群不存在");
-    writeJsonAtomic(join(groupDir(this.home, group.parentId ?? group.id), "rules.json"), rules);
+    writeJsonAtomic(join(groupDir(this.home, group.parentId ?? group.id), "rules.json"), rules.map(cleanRule));
   }
 
   worklog(id: string, limit = 30): WorklogEntry[] {
@@ -301,8 +534,8 @@ export class Store {
   }
 
   /**
-   * 读一个群。话题带 parentId，读出来时补上所属群的成员、群主和负责什么；
-   * 这些只在群上存一份，群改了，话题读到的跟着变。旧 workflow 字段保留在文件里但不进入视图。
+   * 读一个群。话题带 parentId，读出来时补上所属群的成员、群主和负责什么，
+   * 再把话题的 overrides 叠上去；视图另外保留 overrides 原值。旧 workflow 字段保留在文件里但不进入视图。
    */
   group(id: string): Group | undefined {
     const own = readJson<Group | null>(join(groupDir(this.home, id), "group.json"), null);
@@ -311,46 +544,101 @@ export class Store {
     const parent = readJson<Group | null>(join(groupDir(this.home, own.parentId), "group.json"), null);
     // 所属的群不在了（目录坏了）：当这个话题不存在，别处拿不到缺成员、缺群主的数据
     if (!parent) return undefined;
+    const overrides: TopicOverrides = own.overrides ?? (own.replyMode ? { replyMode: own.replyMode } : {});
+    const layered = layerOverrides(parent, overrides);
     return {
       id: own.id,
       name: own.name,
       purpose: parent.purpose,
       ownerId: parent.ownerId,
       members: parent.members,
-      ...(parent.models ? { models: parent.models } : {}),
-      ...(parent.memberModels ? { memberModels: parent.memberModels } : {}),
-      ...(own.replyMode ? { replyMode: own.replyMode } : {}),
+      ...(layered.models ? { models: layered.models } : {}),
+      ...(layered.memberModels ? { memberModels: layered.memberModels } : {}),
+      ...(layered.replyMode ? { replyMode: layered.replyMode } : {}),
+      ...(own.overrides !== undefined ? { overrides: own.overrides } : {}),
       createdAt: own.createdAt,
       parentId: own.parentId,
       ...(own.cwd ? { cwd: own.cwd } : {}),
       ...(own.createdBy ? { createdBy: own.createdBy } : {}),
+      ...(own.pinnedAt ? { pinnedAt: own.pinnedAt } : {}),
       ...(own.closedAt ? { closedAt: own.closedAt } : {}),
       ...(own.closeNote ? { closeNote: own.closeNote } : {}),
       ...(own.handover ? { handover: own.handover } : {}),
     };
   }
 
-  /** 存一个群。话题只写自己的字段；旧 workflow 若已经存在，原样保留但不主动新增或删除。 */
+  /**
+   * 存一个群。话题只写自己的字段和 overrides 原值，不把视图上叠好的 replyMode/models/memberModels 固化回去；
+   * 写群文件时顺手去掉 memberModels 里残留的 conversation 键。旧 workflow 若已经存在，原样保留。
+   */
   saveGroup(group: Group): void {
     const path = join(groupDir(this.home, group.id), "group.json");
     if (!group.parentId) {
-      writeJsonAtomic(path, group);
+      const out = { ...group };
+      if (out.memberModels) {
+        const cleaned: Record<string, { work?: ModelPick }> = {};
+        for (const [aid, entry] of Object.entries(out.memberModels)) {
+          if (entry && typeof entry === "object" && "work" in entry && entry.work) {
+            cleaned[aid] = { work: entry.work };
+          }
+        }
+        if (Object.keys(cleaned).length) out.memberModels = cleaned;
+        else delete out.memberModels;
+      }
+      writeJsonAtomic(path, out);
       return;
     }
     const existing = readJson<Record<string, unknown> | null>(path, null);
+    const legacyReplyMode = existing
+      ? existing.replyMode === "owner" || existing.replyMode === "all"
+        ? existing.replyMode
+        : undefined
+      : group.replyMode === "owner" || group.replyMode === "all"
+        ? group.replyMode
+        : undefined;
+    const overrides =
+      group.overrides ??
+      (existing && Object.prototype.hasOwnProperty.call(existing, "overrides")
+        ? (existing.overrides as TopicOverrides)
+        : legacyReplyMode
+          ? { replyMode: legacyReplyMode }
+          : {});
     writeJsonAtomic(path, {
       id: group.id,
       parentId: group.parentId,
       name: group.name,
-      ...(group.replyMode ? { replyMode: group.replyMode } : {}),
+      overrides,
       createdAt: group.createdAt,
       ...(group.cwd ? { cwd: group.cwd } : {}),
       ...(existing && Object.prototype.hasOwnProperty.call(existing, "workflow") ? { workflow: existing.workflow } : {}),
       ...(group.createdBy ? { createdBy: group.createdBy } : {}),
+      ...(group.pinnedAt ? { pinnedAt: group.pinnedAt } : {}),
       ...(group.closedAt ? { closedAt: group.closedAt } : {}),
       ...(group.closeNote ? { closeNote: group.closeNote } : {}),
       ...(group.handover ? { handover: group.handover } : {}),
     });
+  }
+
+  /** 老数据里的群话题补一次 overrides（已经有 overrides 键的不再处理）。 */
+  migrateTopicOverrides(): void {
+    for (const id of this.groupIds()) {
+      const path = join(groupDir(this.home, id), "group.json");
+      const own = readJson<Record<string, unknown> | null>(path, null);
+      if (!own || typeof own.parentId !== "string" || !own.parentId) continue;
+      if (Object.prototype.hasOwnProperty.call(own, "overrides")) continue;
+      const parent = readJson<Record<string, unknown> | null>(
+        join(groupDir(this.home, own.parentId), "group.json"),
+        null,
+      );
+      if (!parent) continue;
+      const parentReplyMode = parent.replyMode ?? "owner";
+      const overrides: TopicOverrides = {};
+      if (own.replyMode !== undefined && own.replyMode !== parentReplyMode) {
+        overrides.replyMode = own.replyMode as GroupReplyMode;
+      }
+      const { replyMode: _removed, ...rest } = own;
+      writeJsonAtomic(path, { ...rest, overrides });
+    }
   }
 
   /**

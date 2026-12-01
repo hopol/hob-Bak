@@ -2,34 +2,36 @@ import { t } from "../../shared/i18n.ts";
 import { Type } from "typebox";
 import { propArtSchema } from "./prop-art-schema.ts";
 import { createReadToolDefinition, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { readFile } from "node:fs/promises";
 import { IMAGE_TYPES } from "../../shared/media.ts";
 import { checkSensitivePath, lookupFile, isInPagesDir, OUTSIDE_HOB } from "./files.ts";
 import { resolveMovedPath } from "./layout.ts";
-import { assistantFilesDir, assistantWorkDir } from "./config.ts";
+import { assistantFilesDir, assistantTopicDir, assistantWorkDir } from "./config.ts";
 import {
   COLORS,
   COLOR_IDS,
-  customSprite,
   parseSprite,
-  PROP_IDS,
-  PROPS,
-  spriteId,
   validateCustomProp,
 } from "../../shared/sprites.ts";
 import type { ColorId } from "../../shared/sprites.ts";
+import { customFaceList, faceById, presetFaceList } from "../../shared/faces.ts";
+import { lastFaceOf, spriteForFace, assistantsUsingFace } from "./faces.ts";
+import { DEFAULT_AVATAR_SERIES, avatarName, canGenerateAvatars, getAvatarSeries, type AvatarSeries } from "../../shared/avatar-series.ts";
 import { buildAdminTools } from "./admin-tools.ts";
-import type { Approval, ApprovalQuestion, ApprovalQuestionInput, CardRecord, CustomProp, Job, Routine, RoutineCheck } from "../../shared/types.ts";
+import type { Approval, ApprovalQuestion, ApprovalQuestionInput, AssistantTopic, CardRecord, CustomProp, Job, Place, Routine, RoutineCheck } from "../../shared/types.ts";
 import { loginCard, prepareLogin } from "./login.ts";
 import { prepareFillNewPassword } from "./new-password.ts";
 import { cronToChinese, timePointText } from "./cron-text.ts";
 import { newId } from "./ids.ts";
+import { isValidTopicId, placeFields, placeOf, samePlace } from "./place.ts";
 import { findKnowledgeTool, searchKnowledgeTool } from "./knowledge-tools.ts";
 import { generateImage, imageConfigured } from "./image.ts";
-import { assistantInGroup, defaultWorkRef, jobModel, noteOf, thinkingLevelsOf, usableRefs } from "./models.ts";
+import { updateAssistant } from "./actions.ts";
+import { ensureFacePicture } from "./avatar-auto.ts";
+import { assistantForPlace, defaultWorkRef, jobModel, noteOf, thinkingLevelsOf, usableRefs } from "./models.ts";
 import { overviewTool } from "./overview.ts";
 import { pageTool } from "./pages.ts";
 import { pushApproval } from "./push.ts";
@@ -39,7 +41,7 @@ import type { HobRuntime } from "./runtime.ts";
 import { assistantSkillsDir, groupSkillsDir, listSkills } from "./assistant-skills.ts";
 import { bundledPlaywrightSkillDir, generalSkillsDir, notEditable, skillDirOf, visibleSkills } from "./skills.ts";
 import { jobView, reviewedSkillsText } from "./job-view.ts";
-import { HANDOVER_EVENT } from "./groups.ts";
+import { handoverEvent } from "./groups.ts";
 import { sessionOrigin } from "./origin.ts";
 import { deleteSkill } from "./delete-skill.ts";
 import { askOptions, cleanRecommended, unnumber } from "./worker-tools.ts";
@@ -48,7 +50,8 @@ import { searchHistory } from "./history.ts";
 import { saveSkillTool } from "./save-skill.ts";
 import { validateCard } from "./cards.ts";
 import { markdownToCard } from "./card-markdown.ts";
-import { CWD_IMMUTABLE, normalizeWorkspaceCwdInput, resolveWorkspaceCwd } from "./workspace.ts";
+import { existingTopicCwdImmutable, isWorkspaceCwdChanged, normalizeWorkspaceCwdInput, resolveWorkspaceCwd, topicCwdLockedByAssistant } from "./workspace.ts";
+import { deleteTopicRule, setTopicRule } from "./topic-config.ts";
 
 type Tool = ToolDefinition<any, any>;
 
@@ -79,7 +82,7 @@ const QUESTIONS_DESCRIPTION =
  * 把 ask_user 的参数变成审批卡：有 questions 就是一张问几个问题的卡，没有就是原来那张单问题卡。
  * 参数不合规时给一句写清怎么改的话。
  */
-function approvalFromParams(assistantId: string, groupId: string | undefined, params: any): Approval | { error: string } {
+function approvalFromParams(assistantId: string, place: Place | undefined, params: any): Approval | { error: string } {
   const base = {
     id: newId("q-"),
     assistantId,
@@ -87,7 +90,7 @@ function approvalFromParams(assistantId: string, groupId: string | undefined, pa
     ...(params.detail ? { detail: String(params.detail) } : {}),
     status: "pending" as const,
     source: "router" as const,
-    ...(groupId ? { groupId } : {}),
+    ...placeFields(place),
     createdAt: new Date().toISOString(),
   };
   const remember = typeof params.remember === "string" ? params.remember.trim() : "";
@@ -211,18 +214,34 @@ function fileMeta(path: string): string | undefined {
 }
 
 /** 一个助手的 Router 能用的全部工具。改状态的工具都写卡片 + 发事件。 */
+/** 建工具那一刻的当前头像系列（和调用时可能不一样，执行时再查一次）。 */
+function currentAvatarSeriesOf(runtime: HobRuntime): AvatarSeries {
+  return getAvatarSeries(runtime.settings.settings.general.avatarSeries ?? DEFAULT_AVATAR_SERIES);
+}
+
+/** 系列里的图给工具说明用：每个「id 名字」，顿号隔开；火苗画的是一张本体，没有可挑的图。 */
+function characterListOf(series: AvatarSeries, assistantId?: string): string {
+  void assistantId;
+  if (series.supportsProps) return "（这套形象画的就是助手本人的火苗，没有可挑的图，用 sprite 换头像）";
+  return series.characters.map((c) => `${c.id} ${avatarName(c)}`).join("、");
+}
+
 export function buildRouterTools(
   runtime: HobRuntime,
   assistantId: string,
-  groupId?: string,
+  place?: Place,
   cwd = runtime.home,
   ownWorkDir = assistantWorkDir(runtime.home, assistantId),
 ): Tool[] {
   const { store, bus, router, jobs, routines } = runtime;
-  const resolvedWorkspace = resolveWorkspaceCwd(store, runtime.home, assistantId, groupId);
+  const groupId = place?.groupId;
+  const resolvedWorkspace = resolveWorkspaceCwd(store, runtime.home, assistantId, place);
   const boundSession = Boolean(resolvedWorkspace.bound);
   const currentGroup = groupId ? store.group(groupId) : undefined;
   const parentGroup = currentGroup?.parentId ? store.group(currentGroup.parentId) : currentGroup;
+  const isGroupTopic = Boolean(currentGroup?.parentId);
+  const topicId = !groupId ? place?.topicId : undefined;
+  const isAssistantTopic = Boolean(topicId);
   const groupHasBoundCwd = Boolean(parentGroup?.cwd);
   const assistant = () => {
     const found = store.assistant(assistantId);
@@ -230,7 +249,7 @@ export function buildRouterTools(
     return found;
   };
   const note = (icon: "memory" | "rule" | "routine" | "split" | "info" | "skill", text: string) =>
-    router.addItem(assistantId, { kind: "note", icon, text }, groupId);
+    router.addItem(assistantId, { kind: "note", icon, text }, place);
   const presentApproval = async (approval: Approval, signal?: AbortSignal) => {
     const cancel = () => {
       const current = store.approval(approval.id);
@@ -243,7 +262,7 @@ export function buildRouterTools(
     if (signal?.aborted) cancel(); else signal?.addEventListener("abort", cancel, { once: true });
     try {
       signal?.throwIfAborted();
-      await router.addItem(assistantId, { kind: "question", approvalId: approval.id }, groupId);
+      await router.addItem(assistantId, { kind: "question", approvalId: approval.id }, place);
       signal?.throwIfAborted();
       bus.emit({ type: "approval", approval });
       pushApproval({ push: runtime.push, store }, approval);
@@ -278,7 +297,7 @@ export function buildRouterTools(
     return !!job && (groupId ? sameGroup(groupId, job.groupId) : assistant().primary || job.assistantId === assistantId);
   };
   /** 任务不是这个会话开的：它在哪（给模型看的出处）；是的话 undefined。 */
-  const jobOrigin = (job: Job) => (job.groupId ?? undefined) === (groupId ?? undefined) ? undefined : sessionOrigin(store, job.groupId, groupId);
+  const jobOrigin = (job: Job) => samePlace(placeOf(job), place) ? undefined : sessionOrigin(store, placeOf(job), place, job.assistantId);
 
   // 检查脚本试运行的结果写成事实交给模型：脚本写错了，现在就能改，不用等到执行时间才失败
   const trialFact = async (routine: Routine): Promise<string> => {
@@ -307,17 +326,33 @@ export function buildRouterTools(
     return ownerId !== assistantId || groupDir ? t("「{name}」的", { name: nameOf(ownerId) }) : "";
   };
 
+  /** 定时任务在哪个会话（综合 / 主对话 / 话题「…」）；单会话助手的单聊返回 undefined。 */
+  const routinePlace = (routine: Routine): string | undefined => {
+    if (routine.groupId) {
+      const dest = store.group(routine.groupId);
+      return dest?.parentId ? `话题「${dest.name}」` : dest ? "综合" : undefined;
+    }
+    const owner = store.assistant(routine.assistantId);
+    if (!owner?.topics) return undefined;
+    if (!routine.topicId) return "主对话";
+    const topic = store.assistantTopic(routine.assistantId, routine.topicId);
+    return `话题「${topic?.name ?? routine.topicId}」`;
+  };
   /** 定时任务归属：本群的、另一个助手的写清楚；自己在单聊里建的不用说。 */
   const whoseRoutine = (ownerId: string): string => groupId ? t("本群的") : ownerId === assistantId ? "" : t("「{name}」的", { name: nameOf(ownerId) });
   /** 现在有哪些定时任务（带 id）：删完、或者 id 填错了，模型看得出该填哪个。 */
   const routinesLeft = (ownerId: string): string => {
     const left = store.routines().filter((routine) => groupId ? sameGroup(groupId, routine.groupId) : !routine.groupId && routine.assistantId === ownerId);
-    return `${groupId ? "本群" : ownerId === assistantId ? "你" : `「${store.assistant(ownerId)?.name ?? ownerId}」`}现在${left.length ? `的定时任务：${left.map((routine) => `「${routine.name}」（${routine.id}）`).join("、")}` : "没有定时任务"}。`;
+    const label = (routine: Routine) => {
+      const where = routinePlace(routine);
+      return `「${routine.name}」（${routine.id}${where ? ` · ${where}` : ""}）`;
+    };
+    return `${groupId ? "本群" : ownerId === assistantId ? "你" : `「${store.assistant(ownerId)?.name ?? ownerId}」`}现在${left.length ? `的定时任务：${left.map(label).join("、")}` : "没有定时任务"}。`;
   };
 
   // 能派的模型：写进 start_job 的参数说明，助手知道有哪些可选、哪个是默认
   const modelSettings = runtime.settings.settings.models;
-  const modelAssistant = assistantInGroup(assistant(), groupId ? store.group(groupId) : undefined, runtime.models, modelSettings);
+  const modelAssistant = assistantForPlace(store, assistant(), place, runtime.models, modelSettings);
   const usable = usableRefs(modelSettings, modelAssistant, runtime.models);
   const defaultModel = defaultWorkRef(modelSettings, modelAssistant, runtime.models);
   const modelList = usable.map((ref) => {
@@ -326,9 +361,24 @@ export function buildRouterTools(
     const levels = modelSettings.thinkingChoice === "fixed"
       ? jobModel({ settings: modelSettings, assistant: modelAssistant, catalog: runtime.models, requested: { model: ref } }).model.thinking
       : thinkingLevelsOf(runtime.models.find(ref)).join("、");
-    return `${ref}${ref === defaultModel ? "（默认）" : ""}${note ? ` · ${note}` : ""} · 思考档 ${levels}`;
+    return `${ref}${!groupId && ref === defaultModel ? "（默认）" : ""}${note ? ` · ${note}` : ""} · 思考档 ${levels}`;
   });
   const modelText = modelList.length ? modelList.join("\n") : "（现在没有可用的模型）";
+  // 群里不填模型时用的是接活那位成员在这里的任务模型，各人不同：逐个写清
+  const memberModelText = groupId
+    ? (store.group(groupId)?.members ?? []).flatMap((id) => {
+      const member = store.assistant(id);
+      if (!member) return [];
+      let pick: string;
+      try {
+        const { model } = jobModel({ settings: modelSettings, assistant: assistantForPlace(store, member, place, runtime.models, modelSettings), catalog: runtime.models });
+        pick = `${model.ref} · 思考档 ${model.thinking}`;
+      } catch (error) {
+        pick = error instanceof Error ? error.message : String(error);
+      }
+      return [`${member.name}（${id}${id === assistantId ? "，你自己" : ""}）：${pick}`];
+    }).join("\n")
+    : "";
 
   const checkFile = (path: string) => {
     try {
@@ -359,6 +409,27 @@ export function buildRouterTools(
     const desktop = runtime.desktop.view();
     return desktop.enabled && Boolean(desktop.url && desktop.tokenConfigured) && runtime.plugins.hasPasswordGenerator(assistantId);
   })();
+  const topicScope = isGroupTopic ? ("group" as const) : isAssistantTopic ? ("assistant" as const) : undefined;
+  const scopeSchema = topicScope
+    ? Type.Union([Type.Literal("topic"), Type.Literal(topicScope)], {
+        description:
+          topicScope === "group"
+            ? "必填：topic 表示只在这个话题生效；group 表示写到整个群，仅当用户明确要求整个群以后都这样时选。"
+            : "必填：topic 表示只在这个话题生效；assistant 表示写到你自己的规则里，仅当用户明确要求你以后都这样时选。",
+      })
+    : undefined;
+  const badScope = (scope: unknown) =>
+    topicScope && scope !== "topic" && scope !== topicScope
+      ? topicScope === "group"
+        ? "在话题里调用请填 scope：topic（只在这个话题生效）或 group（写到整个群，仅当用户明确要求整个群以后都这样时选）。"
+        : "在话题里调用请填 scope：topic（只在这个话题生效）或 assistant（写到你的规则里，仅当用户明确要求你以后都这样时选）。"
+      : undefined;
+  const targetGroupOf = (scope: unknown) => (isGroupTopic && scope === "group" ? currentGroup!.parentId! : groupId);
+  const topicConfigHost = () =>
+    isGroupTopic ? store.groupTopicConfigHost(groupId!) : store.assistantTopicConfigHost(assistantId, topicId!);
+  const topicCurrentRules = () =>
+    isGroupTopic ? store.groupRules(groupId!) : store.topicRules(assistantId, topicId!);
+
   const tools: Tool[] = [
     {
       name: "react",
@@ -370,7 +441,7 @@ export function buildRouterTools(
       execute: async (_id, params: { emoji: string }) => {
         const emoji = typeof params.emoji === "string" ? params.emoji.trim() : "";
         if (!isSingleEmoji(emoji)) return fail("emoji 要正好一个表情，比如 👍");
-        const result = groupId ? runtime.groups.react(groupId, assistantId, emoji) : router.react(assistantId, emoji);
+        const result = groupId ? runtime.groups.react(groupId, assistantId, emoji) : router.react(assistantId, emoji, undefined, place);
         if (!result.ok) return fail(result.error);
         return ok(`已给用户的消息点了 ${emoji}。`);
       },
@@ -395,7 +466,7 @@ export function buildRouterTools(
         } catch (error) { return fail(error instanceof Error ? error.message : String(error)); }
       },
     },
-    saveSkillTool(runtime, assistantId, groupId, cwd, undefined, [cwd, ownWorkDir]),
+    saveSkillTool(runtime, assistantId, place, cwd, undefined, [cwd, ownWorkDir]),
     searchPluginsTool(runtime.plugins, assistantId),
     {
       name: "check_job",
@@ -407,7 +478,7 @@ export function buildRouterTools(
         if (!job || !canManageJob(params.jobId)) return fail(`没有这个任务：${params.jobId}`);
         try {
           const transcript = jobs.transcript(params.jobId);
-          if (router.checkJobUnchanged(assistantId, groupId, params.jobId, job, transcript)) {
+          if (router.checkJobUnchanged(assistantId, place, params.jobId, job, transcript)) {
             return ok("和你上次查看时一样，没有新的步骤。任务结束或提问时会通知你。");
           }
           return ok(jobView({ ...job, cwd: job.cwd ?? store.workDir(job.id) }, transcript, store.approvals(), visibleSkills(runtime, job.assistantId, job.groupId ? store.group(job.groupId) : undefined), runtime.settings.settings.general.timezone, undefined, jobOrigin(job)));
@@ -431,7 +502,7 @@ export function buildRouterTools(
           if (found.problem || !found.dir) return fail(found.problem!);
           const title = found.skill?.title ?? params.name;
           const text = deleteSkill(runtime, target.id, params.name, params.replaced_by || undefined, groupId);
-          await router.addItem(assistantId, { kind: "note", icon: "skill", text: t("已删除{whose}技能「{title}」", { whose: whoseSkill(found.dir, target.id), title }) }, groupId);
+          await router.addItem(assistantId, { kind: "note", icon: "skill", text: t("已删除{whose}技能「{title}」", { whose: whoseSkill(found.dir, target.id), title }) }, place);
           return ok(text);
         } catch (error) { return fail(error instanceof Error ? error.message : String(error)); }
       },
@@ -501,7 +572,11 @@ export function buildRouterTools(
         ...(groupId ? { assistantId: Type.Optional(Type.String({ description: "谁来做：群里一位成员的 id，任务以它的身份运行，用它的技能和记忆。不填就是你自己。" })) } : {}),
         after: Type.Optional(Type.Array(Type.String(), { description: "可选。要等这些任务完成才开始，填任务 id。前置任务未完成（受阻、失败、已停止），这个任务就不开始，会告诉你。" })),
         expect_minutes: Type.Optional(Type.Number({ description: "可选，预计多少分钟能交结果。超过了会通知你；不填按 10 分钟。" })),
-        model: Type.Optional(Type.String({ description: `可选，不填用默认。智能、成本、速度 0–100，越高越智能、越贵、越快：\n${modelText}` })),
+        model: Type.Optional(Type.String({
+          description: groupId
+            ? `可选。不填就用接活成员在这里的任务模型：\n${memberModelText}\n能填的模型，智能、成本、速度 0–100，越高越智能、越贵、越快：\n${modelText}`
+            : `可选，不填用默认。智能、成本、速度 0–100，越高越智能、越贵、越快：\n${modelText}`,
+        })),
         ...(modelSettings.thinkingChoice === "fixed" ? {} : {
           thinking: Type.Optional(Type.String({ description: "可选：思考档以可分派模型列表里每个模型标的为准。不填用模型的默认思考档。" })),
         }),
@@ -520,6 +595,7 @@ export function buildRouterTools(
           const job = await jobs.start(assignee.id, {
             title: String(params.title),
             ...(groupId ? { groupId } : {}),
+            ...(topicId ? { topicId } : {}),
             ...(assignee.id === assistantId ? {} : { startedBy: assistantId }),
             ...(params.expect_minutes != null ? { expectMinutes: params.expect_minutes } : {}),
             instruction: note,
@@ -528,11 +604,12 @@ export function buildRouterTools(
             ...(files.length ? { files } : {}),
             ...(params.model ? { model: String(params.model) } : {}),
             ...(params.thinking ? { thinking: String(params.thinking) } : {}),
-            ...(router.currentDelegation(assistantId, groupId) ? { delegationId: router.currentDelegation(assistantId, groupId) } : {}),
-            ...(router.currentRoutineId(assistantId, groupId) ? { routineId: router.currentRoutineId(assistantId, groupId) } : {}),
+            ...(router.currentDelegation(assistantId, place) ? { delegationId: router.currentDelegation(assistantId, place) } : {}),
+            ...(router.currentRoutineId(assistantId, place) ? { routineId: router.currentRoutineId(assistantId, place) } : {}),
           }, signal);
           if (job.status === "failed") return fail(`任务启动失败：${job.statusReason ?? "原因不明"}`);
-          if (assignee.id !== assistantId) return ok(`已派给「${nameOf(assignee.id)}」：${job.title}（${job.id}）。结果会回到这里。`);
+          const usedModel = job.model ? `用的模型：${job.model}${job.thinking ? ` · 思考档 ${job.thinking}` : ""}（${params.model ? "你指定的" : `${nameOf(assignee.id)}在这里的任务模型`}）。` : "";
+          if (assignee.id !== assistantId) return ok(`已派给「${nameOf(assignee.id)}」：${job.title}（${job.id}）。${usedModel}结果会回到这里。`);
           if (job.after?.length) {
             const titles = job.after.map((id) => `「${store.job(id)?.title ?? id}」`).join("、");
             return ok(`任务「${job.title}」（${job.id}）已排上，等${titles}做完就开始。`);
@@ -581,7 +658,7 @@ export function buildRouterTools(
           const job = store.job(jobId)!;
           const origin = jobOrigin(job);
           // 停止原因里写清在哪停的，这句话界面上也会显示
-          await jobs.stop(jobId, origin ? `${assistant().name}在${sessionOrigin(store, groupId, job.groupId)}停止了` : `${assistant().name}停止了`);
+          await jobs.stop(jobId, origin ? `${assistant().name}在${sessionOrigin(store, place, placeOf(job), assistantId)}停止了` : `${assistant().name}停止了`);
           return ok(origin ? `已停止。这个任务是${origin}创建的。` : "已停止。");
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
@@ -591,7 +668,7 @@ export function buildRouterTools(
     {
       name: "send_card",
       label: "发送卡片",
-      description: `**说明**：在对话里发一张卡片。卡片有自己的标题、分栏、表格和折叠的段落，用来放文档式排版的内容；也可以让用户填表、选择、点按钮。卡片里有能操作的东西时，这一轮在这里结束，用户操作完，结果会作为系统消息回到对话；只有展示内容的卡片不结束这一轮。你发的卡片不能有密码框：密码、密钥这类值要用插件的卡片收，不经过你。
+      description: `**说明**：在对话里发一张卡片，用于放让用户填写、选择或点按钮的交互组件，或放气泡里排不好的简单展示内容（一张表、几个并排的数字、一个短清单）。卡片里有能操作的东西时，这一轮在这里结束，用户操作完，结果会作为系统消息回到对话；只有展示内容的卡片不结束这一轮。你发的卡片不能有密码框：密码、密钥这类值要用插件的卡片收，不经过你。
 
 **参数**
 - \`markdown\`：卡片内容。普通的 Markdown 照常写（小标题、列表、表格、代码块、链接），另外有这些写法：
@@ -625,15 +702,15 @@ export function buildRouterTools(
         const record: CardRecord = {
           id: newId("c-"),
           owner: { type: "assistant", assistantId },
-          ...(groupId ? { groupId } : {}),
+          ...placeFields(place),
           card: result.value.card,
           status: "open",
           createdAt: new Date().toISOString(),
         };
-        await router.addCard(assistantId, record, groupId);
+        await router.addCard(assistantId, record, place);
         const shown = result.value.interactive
           ? "卡片已显示给用户，用户操作完结果会回到对话。"
-          : "卡片已显示给用户。";
+          : "卡片已显示给用户，里面的内容用户已经看到。";
         const reply = warnings.length ? `${shown}注意：${warnings.join("；")}。` : shown;
         return result.value.interactive ? endTurn(reply) : ok(reply);
       },
@@ -661,20 +738,20 @@ export function buildRouterTools(
           if (prepared.kind === "mismatch") {
             const approval: Approval = {
               id: newId("q-"), assistantId, title: "没有填写密码", detail: prepared.text, options: [], status: "answered", source: "router",
-              ...(groupId ? { groupId } : {}), login: { site, reason, fillLogin: prepared.approval }, createdAt: new Date().toISOString(), answeredAt: new Date().toISOString(),
+              ...placeFields(place), login: { site, reason, fillLogin: prepared.approval }, createdAt: new Date().toISOString(), answeredAt: new Date().toISOString(),
             };
             store.saveApproval(approval);
-            await router.addItem(assistantId, { kind: "question", approvalId: approval.id }, groupId);
+            await router.addItem(assistantId, { kind: "question", approvalId: approval.id }, place);
             bus.emit({ type: "approval", approval });
             return ok(prepared.text);
           }
           const card = loginCard(prepared, site, reason);
           const approval: Approval = {
             id: newId("q-"), assistantId, title: card.title, ...(card.detail ? { detail: card.detail } : {}),
-            options: card.options, status: "pending", source: "router", ...(groupId ? { groupId } : {}), login: card.login, createdAt: new Date().toISOString(),
+            options: card.options, status: "pending", source: "router", ...placeFields(place), login: card.login, createdAt: new Date().toISOString(),
           };
           store.saveApproval(approval);
-          const delegationId = router.currentDelegation(assistantId, groupId);
+          const delegationId = router.currentDelegation(assistantId, place);
           if (delegationId) runtime.delegations.addApproval(delegationId, approval.id);
           await presentApproval(approval, signal);
           return endTurn(card.endTurn);
@@ -703,12 +780,12 @@ export function buildRouterTools(
           const approval: Approval = {
             id: newId("q-"), assistantId, title: prepared.title, detail: prepared.detail,
             options: [{ key: "A", label: "不允许" }, { key: "B", label: "生成并填写" }],
-            status: "pending", source: "router", ...(groupId ? { groupId } : {}),
+            status: "pending", source: "router", ...placeFields(place),
             login: { site: prepared.approval.host, reason: prepared.detail, fillNewPassword: prepared.approval },
             createdAt: new Date().toISOString(),
           };
           store.saveApproval(approval);
-          const delegationId = router.currentDelegation(assistantId, groupId);
+          const delegationId = router.currentDelegation(assistantId, place);
           if (delegationId) runtime.delegations.addApproval(delegationId, approval.id);
           await presentApproval(approval, signal);
           return endTurn(`已请用户批准在 ${prepared.approval.host} ${prepared.approval.mode === "register" ? "注册新账号" : "修改密码"}，这一轮先到这里；用户批准后 Hob 会生成、保存并填好。`);
@@ -753,12 +830,12 @@ export function buildRouterTools(
         remember: Type.Optional(Type.String({ description: "这类事以后可以不再问时，填这类事的简称（如「清理临时文件」）；卡片上会多一个「以后直接执行」的选项。" })),
       }),
       execute: async (_id, params: any, signal) => {
-        const approval = approvalFromParams(assistantId, groupId, params);
+        const approval = approvalFromParams(assistantId, place, params);
         if ("error" in approval) return fail(approval.error);
         store.saveApproval(approval);
         // 话题里挂了待答的提问卡：左栏和话题卡上的「等你」跟着变
         if (groupId) runtime.groups.publish(groupId);
-        const delegationId = router.currentDelegation(assistantId, groupId);
+        const delegationId = router.currentDelegation(assistantId, place);
         if (delegationId) runtime.delegations.addApproval(delegationId, approval.id);
         await presentApproval(approval, signal);
         return endTurn("问题卡已显示给用户。");
@@ -767,61 +844,95 @@ export function buildRouterTools(
     {
       name: "set_rule",
       label: "记录规则",
-      description: `记下用户对某类事的处理方式：ask 是执行前确认，allow 是直接执行。${groupId ? "在群里记的，只在这个群生效。" : ""}`,
+      description: `记下用户定的一条规则。text 写成一行完整的话，照用户的原意写：要怎么做、什么情况下先问他，单独读这一行也明白该怎么做，比如「发布公众号前先问我」「BUG 修好、验证通过后直接合并 PR」。${groupId ? (isGroupTopic ? "在话题里要填 scope：topic 只在这个话题生效，group 写到整个群。" : "在群里记的，只在这个群生效。") : isAssistantTopic ? "在话题里要填 scope：topic 只在这个话题生效，assistant 写到你的规则里。" : ""}`,
       parameters: Type.Object({
-        text: Type.String({ description: "规则内容，如「发布公众号」" }),
-        mode: Type.Unsafe<"ask" | "allow">(Type.String({ description: "ask 或 allow" })),
+        text: Type.String({ description: "规则原文，一行完整的话" }),
+        ...(scopeSchema ? { scope: scopeSchema } : {}),
         ...(assistant().primary && !groupId ? { assistantId: Type.Optional(Type.String({ description: "可选，改哪个助手的；不填是你自己的" })) } : {}),
       }),
       execute: async (_id, params: any) => {
         const target = targetOf(params.assistantId);
         if ("error" in target) return fail(target.error);
+        const scopeErr = badScope(params.scope);
+        if (scopeErr) return fail(scopeErr);
         const text = String(params.text).trim();
         if (!text) return fail("规则内容为空。");
-        const mode = params.mode === "allow" ? "allow" : "ask";
-        const rules = groupId ? store.groupRules(groupId) : store.rules(target.id);
+        if (topicScope && params.scope === "topic") {
+          const existing = topicCurrentRules().find((rule) => rule.text === text);
+          if (existing) return ok("这条规则已经记着了，没有改动。");
+          setTopicRule(topicConfigHost(), { text });
+          await note("rule", t("已记入{owner}的规则 · {rule}", { owner: t("这个话题"), rule: text }));
+          profileChanged(target.id);
+          return ok("已加到这个话题的规则，只在这个话题生效。");
+        }
+        const targetGroupId = targetGroupOf(params.scope);
+        const rules = targetGroupId ? store.groupParentRules(targetGroupId) : store.rules(target.id);
         const existing = rules.find((rule) => rule.text === text);
+        const topicOverrideNote = (ruleId: string): string => {
+          if (!isGroupTopic && !isAssistantTopic) return "";
+          const overrides = topicConfigHost().readRuleOverrides();
+          if (Object.prototype.hasOwnProperty.call(overrides.hidden, ruleId)) return "这个话题停用了这一条，这里不受影响。";
+          if (Object.prototype.hasOwnProperty.call(overrides.changed, ruleId)) return "这个话题对这一条单独改过，这里不受影响。";
+          return "";
+        };
         // 答 always 审批时规则已经写好了（Actions 那行提示也已经出过），这里没改动就不重复出：
         // 模型看到答案之后常会把同一句再记一遍，重复的提示行对用户没有信息量。
-        if (existing?.mode === mode) return ok("这条规则已经记着了，没有改动。");
-        if (existing) {
-          existing.mode = mode;
-          existing.changedAt = new Date().toISOString();
-        } else {
-          rules.push({ id: newId("r-"), text, mode, changedAt: new Date().toISOString() });
-        }
-        if (groupId) store.saveGroupRules(groupId, rules);
+        if (existing) return ok(`这条规则已经记着了，没有改动。${topicOverrideNote(existing.id)}`);
+        const ruleId = newId("r-");
+        rules.push({ id: ruleId, text, changedAt: new Date().toISOString() });
+        if (targetGroupId) store.saveGroupRules(targetGroupId, rules);
         else store.saveRules(target.id, rules);
-        await note("rule", t("已记入{owner}的规则 · {rule}", { owner: groupId ? t("本群") : nameOf(target.id), rule: text }));
+        await note("rule", t("已记入{owner}的规则 · {rule}", { owner: targetGroupId ? t("本群") : nameOf(target.id), rule: text }));
         profileChanged(target.id);
-        return ok("已记录规则。");
+        const suffix = topicOverrideNote(ruleId);
+        return ok(
+          isGroupTopic
+            ? `已加到本群的规则，没有单独改过这一条的话题都会用。${suffix}`
+            : isAssistantTopic
+              ? `已加到你的规则，没有单独改过这一条的话题都会用。${suffix}`
+              : "已记录规则。",
+        );
       },
     },
     {
       name: "remove_rule",
       label: "删除规则",
-      description: "删除一条规则。",
+      description: `删除一条规则。${isGroupTopic ? "在话题里要填 scope：topic 只在这个话题停用，group 从整个群的规则里删除。" : isAssistantTopic ? "在话题里要填 scope：topic 只在这个话题停用，assistant 从你的规则里删除。" : ""}`,
       parameters: Type.Object({
         ruleId: Type.String({ description: "规则 id" }),
+        ...(scopeSchema ? { scope: scopeSchema } : {}),
         ...(assistant().primary && !groupId ? { assistantId: Type.Optional(Type.String({ description: "可选，改哪个助手的；不填是你自己的" })) } : {}),
       }),
       execute: async (_id, params: any) => {
         const target = targetOf(params.assistantId);
         if ("error" in target) return fail(target.error);
-        const rules = groupId ? store.groupRules(groupId) : store.rules(target.id);
+        const scopeErr = badScope(params.scope);
+        if (scopeErr) return fail(scopeErr);
+        if (topicScope && params.scope === "topic") {
+          try {
+            deleteTopicRule(topicConfigHost(), String(params.ruleId));
+          } catch {
+            return fail("没有这条规则。");
+          }
+          await note("rule", t("删除了{owner}的一条规则", { owner: t("这个话题") }));
+          profileChanged(target.id);
+          return ok("已从这个话题的规则里删除，只在这个话题生效。");
+        }
+        const targetGroupId = targetGroupOf(params.scope);
+        const rules = targetGroupId ? store.groupParentRules(targetGroupId) : store.rules(target.id);
         const kept = rules.filter((rule) => rule.id !== params.ruleId);
         if (kept.length === rules.length) return fail("没有这条规则。");
-        if (groupId) store.saveGroupRules(groupId, kept);
+        if (targetGroupId) store.saveGroupRules(targetGroupId, kept);
         else store.saveRules(target.id, kept);
-        await note("rule", t("删除了{owner}的一条规则", { owner: groupId ? t("本群") : nameOf(target.id) }));
+        await note("rule", t("删除了{owner}的一条规则", { owner: targetGroupId ? t("本群") : nameOf(target.id) }));
         profileChanged(target.id);
-        return ok("已删除。");
+        return ok(isGroupTopic ? "已从本群的规则里删除。" : isAssistantTopic ? "已从你的规则里删除。" : "已删除。");
       },
     },
     {
       name: "create_routine",
       label: "新增定时任务",
-      description: `新增一个定时任务。执行时间用 cron 表达式，如「0 9 * * *」每天 9 点；只运行一次就填具体时间；多个执行时间就传多个。${groupId ? "在群里创建的归这个群，到执行时间交给群主在这里处理。" : ""}`,
+      description: `新增一个定时任务。执行时间用 cron 表达式，如「0 9 * * *」每天 9 点；只运行一次就填具体时间；多个执行时间就传多个。${groupId ? (isGroupTopic ? "在这个话题里创建的归这个话题，到执行时间交给群主在这里处理。" : "在群里创建的归这个群，到执行时间交给群主在这里处理。") : ""}`,
       parameters: Type.Object({
         name: Type.String({ description: "定时任务名称，如「每日简报」" }),
         instruction: Type.String({ description: "到执行时间要执行的内容" }),
@@ -837,6 +948,7 @@ export function buildRouterTools(
           const routine = routines.create({
             assistantId: target.id,
             ...(groupId ? { groupId } : {}),
+            ...(isAssistantTopic && target.id === assistantId ? { topicId: place!.topicId } : {}),
             name: String(params.name),
             instruction: String(params.instruction),
             instructionBy: assistantId,
@@ -846,7 +958,7 @@ export function buildRouterTools(
           });
           await note("routine", t("新增{whose}定时任务 · {name} · {schedules}", { whose: whoseRoutine(target.id), name: routine.name, schedules: routine.schedules.map((schedule) => cronToChinese(schedule)).join("、") }));
           profileChanged(target.id);
-          return ok(`定时任务「${routine.name}」已创建${routineFact(routine.schedules, routine.check, routine.once, !!groupId)}。它的目录是 ${routines.dir(routine)}，检查脚本在这里运行；脚本要用的其他文件，可以分派任务写到这个目录。${await trialFact(routine)}`);
+          return ok(`定时任务「${routine.name}」已创建${isGroupTopic || isAssistantTopic ? "，到执行时间会在这个话题里执行" : ""}${routineFact(routine.schedules, routine.check, routine.once, !!groupId)}。它的目录是 ${routines.dir(routine)}，检查脚本在这里运行；脚本要用的其他文件，可以分派任务写到这个目录。${await trialFact(routine)}`);
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
         }
@@ -885,7 +997,8 @@ export function buildRouterTools(
           });
           await note("routine", t("修改{whose}定时任务 · {name} · {schedules}", { whose: whoseRoutine(target.id), name: routine.name, schedules: routine.schedules.map((schedule) => cronToChinese(schedule)).join("、") }));
           profileChanged(target.id);
-          return ok(`已修改${routineFact(routine.schedules, routine.check, routine.once, !!groupId)}。目录是 ${routines.dir(routine)}。${params.check ? await trialFact(routine) : ""}`);
+          const where = routinePlace(routine);
+          return ok(`已修改${where ? `「${routine.name}」（${where}）` : ""}${routineFact(routine.schedules, routine.check, routine.once, !!groupId)}。目录是 ${routines.dir(routine)}。${params.check ? await trialFact(routine) : ""}`);
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
         }
@@ -909,7 +1022,8 @@ export function buildRouterTools(
           await note("routine", t("删除了{whose}定时任务「{name}」", { whose: whoseRoutine(target.id), name: found.name }));
           profileChanged(target.id);
           // 删完还剩哪些写清楚：模型以为有重复、删掉的其实是唯一一条时，看得出来
-          return ok(`已删除「${found.name}」。${routinesLeft(target.id)}`);
+          const where = routinePlace(found);
+          return ok(`已删除「${found.name}」${where ? `（${where}）` : ""}。${routinesLeft(target.id)}`);
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
         }
@@ -922,6 +1036,7 @@ export function buildRouterTools(
       parameters: Type.Object({ path: Type.String({ description: "文件路径；相对路径以你的工作目录为准" }) }),
       execute: async (_id, params: any) => {
         const requested = resolve(cwd, String(params.path));
+        const delegationId = router.currentDelegation(assistantId, place);
         // 迁移后的老路径直接换到新位置（不给模型提示），卡片里存新路径
         let path = existsSync(requested) ? requested : resolveMovedPath(runtime.home, requested);
         if (!existsSync(path)) return fail(`文件不存在：${requested}`);
@@ -948,60 +1063,130 @@ export function buildRouterTools(
           const unescape = (value: string) => value.replace(/&(amp|lt|gt|quot);/g, (_, key: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"' })[key]!);
           if (title !== undefined && summary !== undefined) { name = unescape(title); meta = unescape(summary); }
         }
-        await router.addItem(assistantId, { kind: "file", path, name, ...(meta ? { meta } : {}) }, groupId);
+        await router.addItem(assistantId, { kind: "file", path, name, ...(meta ? { meta } : {}) }, place);
+        if (delegationId) runtime.delegations.addFile(delegationId, path);
         return ok("已发送。");
       },
     },
     {
       name: "set_avatar",
       label: "更换头像",
-      description: "给自己更换头像：更换内置道具、更换颜色，或用 prop_art 自画一件像素道具。主助手还可以传 assistant 给其他助手更换。",
+      description: "更换头像。头像是助手挑来用的样子，几个助手可以用同一个；换了以后，所有形象里都跟着变。用 sprite 换成一个已有的头像；用 prop_art 自画火苗手上的一件东西，做成新头像换上；用 character 填当前这一套里一张图的 id，换成那张图对应的头像；用 generate 新做一个头像，并在当前这一套里画它的图。主助手还可以传 assistant 给其他助手更换。",
       parameters: Type.Object({
-        sprite: Type.String({
-          description: `内置道具 id 之一（${PROP_IDS.filter((id) => id !== "hob").join(" ")}），或 custom（自画的，同时填 prop_art；已画过时不填 prop_art 就是换回那件）`,
-        }),
+        sprite: Type.Optional(
+          Type.String({
+            description: `头像 id：预设的有 ${presetFaceList()}；自定义的有 ${customFaceList()}。填 custom 并同时给 prop_art 是自画一个；已画过时只填 custom 就是换回自己最近画的那个。`,
+          }),
+        ),
         color: Type.Optional(
-          Type.String({ description: `可选：火苗颜色，${COLOR_IDS.join(" ")} 之一；不填用道具的默认色` }),
+          Type.String({ description: `可选：代表色，${COLOR_IDS.join(" ")} 之一；不填保持现在的颜色` }),
         ),
         prop_art: propArtSchema,
+        character: Type.Optional(Type.String({ description: `当前这一套里一张图的 id，换成它对应的头像：${characterListOf(currentAvatarSeriesOf(runtime))}` })),
+        generate: Type.Optional(Type.Boolean({ description: "填 true：新做一个头像换上，并在当前这一套里画它的图，要几分钟，画好自动显示" })),
         assistant: Type.Optional(Type.String({ description: "仅主助手：要更换头像的助手 id；不填是自己" })),
       }),
       execute: async (_id, params: any) => {
         const target = store.assistant(String(params.assistant ?? assistantId));
         if (!target) return fail(`没有这个助手：${params.assistant}`);
         if (target.id !== assistantId && !assistant().primary) return fail("只有主助手能给其他助手更换头像。");
+        // 按调用那一刻的当前系列校验（会话中途可能换过系列）
+        const seriesId = runtime.settings.settings.general.avatarSeries ?? DEFAULT_AVATAR_SERIES;
+        const series = getAvatarSeries(seriesId);
+        const drawsProps = series.supportsProps;
+        const given = [params.sprite !== undefined && params.sprite !== "", params.character !== undefined && params.character !== "", params.generate !== undefined].filter(Boolean).length;
+        if (given === 0) {
+          return fail(drawsProps ? t("sprite、character、generate 一个都没填：填 sprite（内置头像 id 或 custom）。") : t("sprite、character、generate 一个都没填：用 sprite 换头像，用 character 选当前这一套里的一张图，或填 generate 新做一个头像。"));
+        }
+        if (given > 1) {
+          const names = [params.sprite !== undefined && params.sprite !== "" ? "sprite" : "", params.character !== undefined && params.character !== "" ? "character" : "", params.generate !== undefined ? "generate" : ""].filter(Boolean);
+          return fail(t("sprite、character、generate 只能填一个，收到 {n} 个：{given}。", { n: given, given: names.join("、") }));
+        }
+        if (params.generate !== undefined) {
+          if (params.generate !== true) return fail(t("generate 填 true，收到「{value}」。", { value: String(params.generate) }));
+          if (!canGenerateAvatars(series)) {
+            return fail(drawsProps ? t("当前是火苗系列，用 sprite 换头像；generate 用于能画图的系列。") : t("这套系列不能画图：没有给头像画图的设计（世界描述、画风、基准）；用 sprite 或 character 换一个已有的头像。"));
+          }
+          if (!imageConfigured(runtime.settings.settings.image)) return fail(t("图像生成还没配置：去 设置 → 图像生成 配置以后再生成。"));
+          // 新做一个自定义头像（空手），助手指向它，开始画它在当前这一套里的图；标志物照新建助手的做法在后台写
+          const color = (typeof params.color === "string" && Object.hasOwn(COLORS, params.color) ? params.color : parseSprite(target.sprite)?.color ?? "orange") as ColorId;
+          const created = runtime.faces.create({ name: `${target.name}的头像`, createdBy: target.id });
+          const next = { ...target, sprite: spriteForFace(created.id, color) };
+          store.saveAssistant(next);
+          bus.emit({ type: "faces", faces: [...runtime.faces.list()] });
+          bus.emit({ type: "assistant", assistant: runtime.router.summary(next) });
+          void runtime.assistantLook.writeInBackground(target.id);
+          const started = runtime.avatarDesign.generateForFace(seriesId, created.id);
+          await note("info", t("已更换头像 · {assistant} · {description}", { assistant: target.name, description: t("新做头像 · {color}", { color: COLORS[color].name }) }));
+          if (started.error) return ok(t("已换成新头像；画图没开始：{reason}。可以在 设置 → 外观 → 头像系列 → {series} 里重试。", { reason: started.error, series: avatarName(series) }));
+          return ok(t("已换成新头像，已开始画它在「{series}」里的图，画好会自动换上。", { series: avatarName(series) }));
+        }
+        if (params.character !== undefined) {
+          const id = String(params.character);
+          if (series.supportsProps) return fail(t("当前是火苗系列，这一套里没有可挑的图；用 sprite 换头像。"));
+          const character = series.characters.find((c) => c.id === id);
+          if (!character) return fail(t("当前头像系列「{series}」里没有这张图「{id}」。可选：{list}", { series: avatarName(series), id, list: characterListOf(series) }));
+          if (!character.face || !faceById(character.face)) return fail(t("这张图「{id}」没记着是哪个头像的（缺 face），用不了；用 sprite 换成别的头像。", { id }));
+          const nextColor = (parseSprite(target.sprite)?.color ?? "orange") as ColorId;
+          const next = { ...target, sprite: spriteForFace(character.face, nextColor) };
+          store.saveAssistant(next);
+          bus.emit({ type: "assistant", assistant: runtime.router.summary(next) });
+          await note("info", t("已更换头像 · {assistant} · {description}", { assistant: target.name, description: `${avatarName(series)} · ${avatarName(character)}` }));
+          return ok(t("已换成「{name}」这个头像。", { name: avatarName(character) }));
+        }
         const parsed = parseSprite(String(params.sprite ?? ""));
         if (!parsed) {
           return fail(
-            `sprite 要是内置道具 id 之一（${PROP_IDS.filter((id) => id !== "hob").join(" ")}）或 custom，收到「${params.sprite}」。`,
+            `sprite 要是预设头像 id 之一（${presetFaceList()}）、自定义头像 id（${customFaceList()}）或 custom，收到「${params.sprite}」。`,
           );
         }
+        const oldParsed = parseSprite(target.sprite);
         const color = typeof params.color === "string" ? params.color : undefined;
         if (color !== undefined && !Object.hasOwn(COLORS, color)) {
           return fail(`color 要是 ${COLOR_IDS.join(" ")} 之一，收到「${color}」。`);
         }
-        let sprite: string;
-        let prop: CustomProp | undefined;
-        if (parsed.prop === "custom") {
-          if (params.prop_art !== undefined) {
-            const checked = validateCustomProp(params.prop_art);
-            if (!checked.ok) return fail(`prop_art 画得不对：${checked.error}；照着原因改好，再调用一次。`);
-            prop = checked.prop;
-          } else if (!target.prop) {
-            return fail("sprite 是 custom 但还没有画过的道具：要给 prop_art（art、pal、dx）画一件。");
-          }
-          sprite = customSprite((color ?? parsed.color) as ColorId);
-        } else {
-          if (params.prop_art !== undefined) return fail("sprite 是内置道具时不要传 prop_art；要自画一件就把 sprite 填 custom。");
-          sprite = spriteId(parsed.prop, (color ?? parsed.color) as ColorId);
+        // 换头像不填颜色就保持助手现在的颜色：代表色跟着助手，不跟着头像
+        const nextColor = (color ?? oldParsed?.color ?? "orange") as ColorId;
+        let faceId = parsed.face;
+        let custom: CustomProp | undefined;
+        if (params.prop_art !== undefined) {
+          if (parsed.face !== "custom") return fail("sprite 是已有头像时不要传 prop_art；要自画一件就把 sprite 填 custom。");
+          const checked = validateCustomProp(params.prop_art);
+          if (!checked.ok) return fail(`prop_art 画得不对：${checked.error}；照着原因改好，再调用一次。`);
+          custom = checked.prop;
         }
-        const next = { ...target, sprite, ...(prop ? { prop } : {}) };
+        if (parsed.face === "custom") {
+          // 不带 prop_art：换回这个助手以前画的那件
+          const previous = lastFaceOf(target.id);
+          if (!custom) {
+            if (!previous) return fail("sprite 是 custom 但还没有画过的头像：要给 prop_art（art、pal、dx）画一件。");
+            faceId = previous.id;
+          } else {
+            // 自画：正在用的头像只有这个助手在用就原地改它，不然新建一个
+            const current = faceById(oldParsed?.face);
+            const sole = current && !current.preset && assistantsUsingFace(store.assistants(), current.id).length === 1;
+            if (sole) {
+              runtime.faces.save({ ...current, flame: custom });
+              faceId = current.id;
+            } else {
+              faceId = runtime.faces.create({ flame: custom, name: `${target.name}的头像`, createdBy: target.id }).id;
+            }
+            runtime.bus.emit({ type: "faces", faces: [...runtime.faces.list()] });
+          }
+        } else {
+          if (!faceById(parsed.face)) return fail(`没有这个头像：「${parsed.face}」。可选的头像 id：预设的有 ${presetFaceList()}；自定义的有 ${customFaceList()}。`);
+        }
+        const sprite = spriteForFace(faceId, nextColor);
+        const next = { ...target, sprite };
         store.saveAssistant(next);
         bus.emit({ type: "assistant", assistant: runtime.router.summary(next) });
+        // 换到一个在这一套里还没有图的头像：开关开着、能生成就给它补画一张
+        void ensureFacePicture(runtime, next);
+        const face = faceById(faceId);
         const desc =
-          parsed.prop === "custom"
-            ? `自画道具 · ${COLORS[(color ?? parsed.color) as ColorId].name}`
-            : `${PROPS[parsed.prop].label} · ${COLORS[(color ?? parsed.color) as ColorId].name}`;
+          face && !face.preset
+            ? `自画头像 · ${COLORS[nextColor].name}`
+            : `${face?.name ?? faceId} · ${COLORS[nextColor].name}`;
         await note("info", t("已更换头像 · {assistant} · {description}", { assistant: target.name, description: desc }));
         return ok(t("已更换头像。"));
       },
@@ -1020,32 +1205,48 @@ export function buildRouterTools(
       }),
       execute: async (_id, params: any, signal) => {
         const config = runtime.settings.settings.image;
+        const delegationId = router.currentDelegation(assistantId, place);
         const prompt = String(params.prompt ?? "");
         const size = params.size ? String(params.size) : config.source === "openai" ? config.size : undefined;
-        const item = await router.addItem(assistantId, { kind: "image", status: "pending", prompt, ...(size ? { size } : {}), startedAt: new Date().toISOString() }, groupId);
+        const item = await router.addItem(assistantId, { kind: "image", status: "pending", prompt, ...(size ? { size } : {}), startedAt: new Date().toISOString() }, place);
         try {
           const path = await generateImage({ home: runtime.home, dir: join(runtime.home, "assistants", assistantId, "files", "images"), config, signal }, {
             prompt,
             ...(params.size ? { size: String(params.size) } : {}),
             ...(Array.isArray(params.refs) && params.refs.length ? { refs: params.refs.map(String) } : {}),
           });
-          await router.updateImage(assistantId, item.id, { status: "done", path }, groupId);
+          await router.updateImage(assistantId, item.id, { status: "done", path }, place);
+          if (delegationId) runtime.delegations.addFile(delegationId, path);
           return ok(`图片已经显示在对话里。路径：${path}，之后修改图片可以作为参考图。`);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          await router.updateImage(assistantId, item.id, { status: "failed", error: message }, groupId);
+          await router.updateImage(assistantId, item.id, { status: "failed", error: message }, place);
           return fail(message);
         }
       },
     });
   }
 
-  if (runtime.settings.settings.general.showPage !== false) tools.push(pageTool(runtime, assistantId));
+  const resolveHandoffFiles = (raw: unknown): { files: string[] } | { error: string } => {
+    if (!Array.isArray(raw)) return { files: [] };
+    const files: string[] = [];
+    for (const entry of raw) {
+      const trimmed = typeof entry === "string" ? entry.trim() : "";
+      if (!trimmed) continue;
+      const path = resolve(cwd, trimmed);
+      const sensitive = checkSensitivePath(path, runtime.home);
+      if (sensitive) return { error: `${sensitive}：${path}` };
+      files.push(path);
+    }
+    return { files };
+  };
+
+  if (runtime.settings.settings.general.showPage !== false) tools.push(pageTool(runtime, assistantId, place));
 
   {
     tools.push(
       overviewTool(runtime),
-      ...buildAdminTools(runtime, assistantId, groupId, { primary: assistant().primary }),
+      ...buildAdminTools(runtime, assistantId, place, { primary: assistant().primary }),
       {
         name: "message_assistant",
         label: "转交其他助手",
@@ -1060,7 +1261,7 @@ export function buildRouterTools(
           const target = store.assistant(targetId);
           if (!target) return fail(`没有这个助手：${targetId}`);
           if (targetId === assistantId) return fail("不能转交给自己。");
-          const currentDelegationId = router.currentDelegation(assistantId, groupId);
+          const currentDelegationId = router.currentDelegation(assistantId, place);
           if (currentDelegationId) {
             const current = store.delegation(currentDelegationId);
             const sourceName = current ? nameOf(current.from) : "发起委派的助手";
@@ -1071,15 +1272,17 @@ export function buildRouterTools(
           try {
             const note = String(params.note ?? "").trim();
             if (!note) return fail("note 不能为空：写清交接说明后再调用一次。");
-            const files = Array.isArray(params.files) ? params.files.map((file: unknown) => resolve(cwd, String(file))) : [];
-            const unfinished = readTodos(sessionTodosPath(runtime.home, assistantId, groupId)).filter((item) => item.status !== "done");
+            const resolvedFiles = resolveHandoffFiles(params.files);
+            if ("error" in resolvedFiles) return fail(resolvedFiles.error);
+            const { files } = resolvedFiles;
+            const unfinished = readTodos(sessionTodosPath(runtime.home, assistantId, place)).filter((item) => item.status !== "done");
             const carried = unfinished.length
               ? `${note}\n\n「${assistant().name}」转交前列过的待办，没做完的：\n${unfinished.map((item) => `· ${item.text}`).join("\n")}`
               : note;
-            await runtime.delegations.start(assistantId, targetId, carried, files, signal);
+            await runtime.delegations.start(assistantId, targetId, carried, files, signal, ...(place?.topicId ? [place.topicId] : []));
             signal?.throwIfAborted();
             if (!unfinished.length) return endTurn(`已转交给「${target.name}」。`);
-            await handOffTodos(runtime, assistantId, groupId);
+            await handOffTodos(runtime, assistantId, place);
             return endTurn(`已转交给「${target.name}」。你手上那份待办（没做完 ${unfinished.length} 项）一起交过去了，已经清掉。`);
           } catch (error) {
             return fail(error instanceof Error ? error.message : String(error));
@@ -1089,10 +1292,11 @@ export function buildRouterTools(
       {
         name: "message_group",
         label: "交给群",
-        description: "把一件事交给一个群处理：在群里创建一个话题，你写的 note 是话题的第一条，由群主接手。群主关闭话题时写的结论会回到这里。",
+        description: "把一件事交给一个群处理：在群里创建一个话题，你写的 note 是话题的第一条，由群主接手。群主关闭话题时写的结论会回到这里。topic 填你交给过这个群的话题 id，就转到那个话题，由群主接着办（已关闭的会重新打开）。",
         parameters: Type.Object({
           groupId: Type.String({ description: "群 id（见「群」一节）。" }),
-          title: Type.String({ description: "话题名，写这件事，如「相册备份出错」，最多 40 字。" }),
+          title: Type.Optional(Type.String({ description: "话题名，写这件事，如「相册备份出错」，最多 40 字。转到已有话题时不填。" })),
+          topic: Type.Optional(Type.String({ description: "可选。你交给过这个群的话题 id。创建新话题时不填。" })),
           note: Type.String({ description: HANDOFF_NOTE_DESCRIPTION }),
           files: Type.Optional(Type.Array(Type.String({ description: "要交给群的文件路径" }))),
           cwd: Type.Optional(Type.String({ description: "可选，仅目标群未绑定工作目录时可用，为新话题指定工作目录（绝对路径，创建后不可修改）。" })),
@@ -1107,17 +1311,46 @@ export function buildRouterTools(
           if (group.parentId) return fail(`${id} 是话题，不是群：groupId 填群 id，会在群里创建一个新话题。`);
           if (groupId && sameGroup(groupId, group.id)) return fail(`你就在群「${group.name}」里，不用交给它。`);
           const title = typeof params.title === "string" ? params.title.trim() : "";
-          if (!title) return fail("title 不能为空：写这件事，如「相册备份出错」。");
-          if ([...title].length > 40) return fail(`title 最多 40 字，现在 ${[...title].length} 字：写成一句话，如「相册备份出错」。`);
+          const targetTopicId = typeof params.topic === "string" ? params.topic.trim() : "";
+          if (!title && !targetTopicId) return fail("title 和 topic 要填一个：创建新话题填 title，转到已有话题填 topic。");
+          if (title && targetTopicId) return fail("title 和 topic 只能填一个：创建新话题填 title，转到已有话题填 topic。");
+          if (title && [...title].length > 40) return fail(`title 最多 40 字，现在 ${[...title].length} 字：写成一句话，如「相册备份出错」。`);
           const note = String(params.note ?? "").trim();
           if (!note) return fail("note 不能为空：写清交接说明后再调用一次。");
-          const files = Array.isArray(params.files) ? params.files.map((file: unknown) => resolve(cwd, String(file))) : [];
+          const resolvedFiles = resolveHandoffFiles(params.files);
+          if ("error" in resolvedFiles) return fail(resolvedFiles.error);
+          const { files } = resolvedFiles;
           try {
             signal?.throwIfAborted();
+            if (targetTopicId) {
+              const target = store.group(targetTopicId);
+              if (!target || target.parentId !== group.id || target.handover?.by !== assistantId) {
+                const mine = store
+                  .groups()
+                  .filter((item) => item.parentId === group.id && item.handover?.by === assistantId)
+                  .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+                const list = mine.length ? mine.map((item) => `${item.name}（${item.id}）`).join("、") : "还没有";
+                return fail(`「${targetTopicId}」不是你交给这个群的话题。你交给这个群的话题：${list}`);
+              }
+              const currentCwd = resolveWorkspaceCwd(store, runtime.home, assistantId, { groupId: target.id }).bound;
+              if (isWorkspaceCwdChanged(params.cwd, currentCwd)) return fail(existingTopicCwdImmutable(target.name, currentCwd));
+              const { topic, item } = runtime.groups.handOverExisting(target.id, assistantId, {
+                text: note,
+                files,
+                ...(place?.topicId ? { fromTopicId: place.topicId } : {}),
+              });
+              const delegationId = router.currentDelegation(assistantId, place);
+              if (delegationId) runtime.delegations.addTopic(delegationId, topic.id);
+              void runtime.groups
+                .deliverEvent(topic.id, topic.ownerId, handoverEvent(nameOf(assistantId)), item.id, { workDone: true, userInitiated: false, bypassBusy: false })
+                .catch((error) => console.error("交给群的事件没送到：", error));
+              return endTurn(`已转到群「${group.name}」的话题「${topic.name}」（${topic.id}），群主「${nameOf(topic.ownerId)}」接着办。有了结论会回到这里。`);
+            }
             const { topic, item } = runtime.groups.handOver(group.id, title, assistantId, {
               text: note,
               files,
               ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
+              ...(place?.topicId ? { fromTopicId: place.topicId } : {}),
             });
             const cancel = () => {
               const current = store.group(topic.id);
@@ -1128,12 +1361,16 @@ export function buildRouterTools(
             signal?.addEventListener("abort", cancel, { once: true });
             try {
               // 这次说话所在的对话里落一张话题卡：进度、等你回答、结论都在卡上
-              await router.addItem(assistantId, { kind: "topic", topicId: topic.id }, groupId);
+              await router.addItem(assistantId, { kind: "topic", topicId: topic.id }, place);
               signal?.throwIfAborted();
             } finally {
               signal?.removeEventListener("abort", cancel);
             }
-            void runtime.groups.deliverEvent(topic.id, topic.ownerId, HANDOVER_EVENT, item.id).catch((error) => console.error("交给群的事件没送到：", error));
+            const delegationId = router.currentDelegation(assistantId, place);
+            if (delegationId) runtime.delegations.addTopic(delegationId, topic.id);
+            void runtime.groups
+              .deliverEvent(topic.id, topic.ownerId, handoverEvent(nameOf(assistantId)), item.id, { workDone: true, userInitiated: false, bypassBusy: false })
+              .catch((error) => console.error("交给群的事件没送到：", error));
             return endTurn(`已交给群「${group.name}」：创建了话题「${topic.name}」（${topic.id}），群主「${nameOf(topic.ownerId)}」接手。有了结论会回到这里。`);
           } catch (error) {
             return fail(error instanceof Error ? error.message : String(error));
@@ -1153,7 +1390,7 @@ export function buildRouterTools(
         const reason = String(params.reason ?? "").trim();
         if (!text || !reason) return fail("请写清用户要求和交回原因。");
         try {
-          const delegationId = router.currentDelegation(assistantId, groupId);
+          const delegationId = router.currentDelegation(assistantId, place);
           if (delegationId) {
             const delegation = store.delegation(delegationId);
             const destinationName = delegation ? nameOf(delegation.from) : "发起委派的助手";
@@ -1165,11 +1402,11 @@ export function buildRouterTools(
           await router.ensure(destination.id);
           signal?.throwIfAborted();
           const handbackId = newId("hb-");
-          await router.addItem(assistantId, { kind: "note", icon: "info", text: `已交回「${destination.name}」：${reason}`, handbackId });
+          await router.addItem(assistantId, { kind: "note", icon: "info", text: `已交回「${destination.name}」：${reason}`, handbackId }, place);
           signal?.throwIfAborted();
           await router.addForwarded(destination.id, text, handbackId, assistantId);
           signal?.throwIfAborted();
-          await router.event(destination.id, `转自「${assistant().name}」：${text}\n交回原因：${reason}`);
+          await router.event(destination.id, `转自「${assistant().name}」：${text}\n交回原因：${reason}`, { userInitiated: true });
           return endTurn(`已交回「${destination.name}」。`);
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
@@ -1246,25 +1483,31 @@ export function buildRouterTools(
           if (title && [...title].length > 40) return fail(`title 最多 40 字，现在 ${[...title].length} 字：写成一句话，如「相册备份出错」。`);
           const note = typeof params.note === "string" ? params.note.trim() : "";
           if (!note) return fail("note 不能为空：写清交接说明后再调用一次。");
-          const files = Array.isArray(params.files) ? params.files.map((file: unknown) => resolve(cwd, String(file))) : [];
-          const event = `这个话题是你从综合创建的，上面是交接说明。\n\n${note}`;
+          const resolvedFiles = resolveHandoffFiles(params.files);
+          if ("error" in resolvedFiles) return fail(resolvedFiles.error);
+          const { files } = resolvedFiles;
+          const event = `这个话题是你从综合创建的，用户已经切到这里等你接着办，这件事还没开始做。上面是交接说明。\n\n${note}`;
 
+          const origin = router.turnOrigin(assistantId, place);
           try {
             if (topicId) {
-              if (!groupHasBoundCwd && params.cwd !== undefined) return fail(CWD_IMMUTABLE);
               const target = store.group(topicId);
               if (!target || target.parentId !== gid) return fail(`「${topicId}」不是这个群的话题。这个群进行中的话题：${topicList()}`);
-              // 已关闭的话题先重新打开，接着在里面处理
-              const topic = target.closedAt ? runtime.groups.reopen(topicId) : target;
+              const currentCwd = resolveWorkspaceCwd(store, runtime.home, assistantId, { groupId: target.id }).bound;
+              if (isWorkspaceCwdChanged(params.cwd, currentCwd)) return fail(existingTopicCwdImmutable(target.name, currentCwd));
+              // 交接写入成功后再重新打开已关闭的话题，避免写失败留下已重开的半成品
               runtime.groups.appendItem(topicId, "user", { kind: "user", text: note, ...(files.length ? { files } : {}), forwardedFrom: { assistantId } });
-              runtime.groups.note(gid, assistantId, `转到了话题「${topic.name}」`, "info", undefined, topicId);
-              void runtime.groups.deliverEvent(topicId, assistantId, event).catch((error) => console.error("转到话题的事件没送到：", error));
+              runtime.groups.note(gid, assistantId, `转到了话题「${target.name}」`, "info", undefined, topicId);
+              const topic = target.closedAt ? runtime.groups.reopen(topicId) : target;
+              void runtime.groups
+                .deliverEvent(topicId, assistantId, event, "", { workDone: true, ...origin })
+                .catch((error) => console.error("转到话题的事件没送到：", error));
               return endTurn(`已转到话题「${topic.name}」（${topic.id}），接下来在话题里处理。`);
             }
             const topic = runtime.groups.createTopic(gid, title, assistantId, !groupHasBoundCwd && params.cwd !== undefined ? { cwd: params.cwd } : undefined);
             runtime.groups.appendItem(topic.id, "user", { kind: "user", text: note, ...(files.length ? { files } : {}), forwardedFrom: { assistantId } });
             void runtime.groups
-              .deliverEvent(topic.id, assistantId, event)
+              .deliverEvent(topic.id, assistantId, event, "", { workDone: true, ...origin })
               .catch((error) => console.error("创建话题的事件没送到：", error));
             return endTurn(t("话题「{name}」（{id}）已创建，交接说明已转过去，接下来在话题里处理。", { name: topic.name, id: topic.id }));
           } catch (error) {
@@ -1275,7 +1518,379 @@ export function buildRouterTools(
     }
   }
 
-  tools.push(updateTodosTool(runtime, { assistantId, ...(groupId ? { groupId } : {}) }), findKnowledgeTool(runtime), searchKnowledgeTool(runtime, assistantId), ...searchTools(runtime.home, () => runtime.settings.settings.search, () => runtime.settings.settings.providers));
+  const hasAssistantTopics = !groupId && !assistant().primary && Boolean(assistant().topics);
+  if (hasAssistantTopics) {
+    const assistantHasBoundCwd = Boolean(!assistant().primary && assistant().cwd);
+    const activeAssistantTopicList = (): string => {
+      const topics = store
+        .assistantTopics(assistantId)
+        .filter((topic) => !topic.closedAt)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      return topics.length ? topics.map((topic) => `${topic.name}（${topic.id}）`).join("、") : "还没有";
+    };
+    const resolveAssistantTopic = (rawTopic: unknown, missingMessage: string): AssistantTopic | { error: string } => {
+      const given = typeof rawTopic === "string" ? rawTopic.trim() : "";
+      const targetId = given || (isAssistantTopic ? place!.topicId! : "");
+      if (!targetId) return { error: `${missingMessage}进行中的话题：${activeAssistantTopicList()}` };
+      if (!isValidTopicId(targetId)) return { error: `「${targetId}」不是你的话题。进行中的话题：${activeAssistantTopicList()}` };
+      const target = store.assistantTopic(assistantId, targetId);
+      if (!target || target.assistantId !== assistantId || target.id !== targetId) {
+        return { error: `「${targetId}」不是你的话题。进行中的话题：${activeAssistantTopicList()}` };
+      }
+      return target;
+    };
+
+    tools.push(
+      {
+        name: "close_topic",
+        label: "关闭话题",
+        description: "关闭话题：这件事办完了，或者用户不做了。",
+        parameters: Type.Object({
+          topic: Type.Optional(Type.String({ description: "话题 id。在话题里关这个话题时不填。" })),
+          note: Type.String({ description: "这件事的结论，或者为什么不做了。会显示在话题上，主对话里的你也会收到。" }),
+        }),
+        execute: async (_id, params: any) => {
+          const resolved = resolveAssistantTopic(params.topic, "topic 不能为空：在主对话里关哪个话题就填哪个。");
+          if ("error" in resolved) return fail(resolved.error);
+          const closeNote = typeof params.note === "string" ? params.note.trim() : "";
+          if (!closeNote) return fail("note 不能为空：写清这件事的结论或为什么不做了后再调用一次。");
+          try {
+            const closed = await runtime.assistantTopics.close(assistantId, resolved.id, closeNote);
+            return isAssistantTopic && resolved.id === place!.topicId
+              ? endTurn(`话题「${closed.name}」已关闭。`)
+              : ok(`话题「${closed.name}」已关闭。`);
+          } catch (error) {
+            return fail(error instanceof Error ? error.message : String(error));
+          }
+        },
+      },
+      {
+        name: "rename_topic",
+        label: "修改话题名",
+        description: "修改话题名。",
+        parameters: Type.Object({
+          topic: Type.Optional(Type.String({ description: "话题 id。在话题里改这个话题时不填。" })),
+          title: Type.String({ description: "新名字，最多 40 字。" }),
+        }),
+        execute: async (_id, params: any) => {
+          const resolved = resolveAssistantTopic(params.topic, "topic 不能为空：在主对话里改哪个话题就填哪个。");
+          if ("error" in resolved) return fail(resolved.error);
+          try {
+            const renamed = runtime.assistantTopics.rename(assistantId, resolved.id, params.title);
+            return ok(`话题已改名为「${renamed.name}」。`);
+          } catch (error) {
+            return fail(error instanceof Error ? error.message : String(error));
+          }
+        },
+      },
+    );
+
+    if (!isAssistantTopic) {
+      tools.push({
+        name: "open_topic",
+        label: "创建话题",
+        description: "创建一个话题，把你的交接说明放进去，接下来在话题里处理。topic 填已有话题的 id，就转到那个话题（已关闭的会重新打开）。话题是一段独立的对话，主对话里说过什么话题里看不到，要用到的都写进 note。",
+        parameters: Type.Object({
+          title: Type.Optional(Type.String({ description: "新话题的名字，写这件事，如「下月搬家」。转到已有话题时不填。" })),
+          topic: Type.Optional(Type.String({ description: "已有话题的 id。创建新话题时不填。" })),
+          note: Type.String({ description: HANDOFF_NOTE_DESCRIPTION }),
+          files: Type.Optional(Type.Array(Type.String({ description: "要交给话题的文件路径" }))),
+          ...(assistantHasBoundCwd ? {} : {
+            cwd: Type.Optional(Type.String({ description: "仅创建新话题时可选，话题的工作目录（绝对路径，创建后不可修改）。" })),
+          }),
+        }),
+        execute: async (_id, params: any) => {
+          const liveAssistant = assistant();
+          if (liveAssistant.primary || !liveAssistant.topics) return fail("这个助手没有开启多话题。");
+          const title = typeof params.title === "string" ? params.title.trim() : "";
+          const topicId = typeof params.topic === "string" ? params.topic.trim() : "";
+          if (!title && !topicId) return fail("title 和 topic 要填一个：创建新话题填 title，转到已有话题填 topic。");
+          if (title && topicId) return fail("title 和 topic 只能填一个：创建新话题填 title，转到已有话题填 topic。");
+          if (title && [...title].length > 40) return fail(`title 最多 40 字，现在 ${[...title].length} 字：写成一句话，如「下月搬家」。`);
+          const noteText = typeof params.note === "string" ? params.note.trim() : "";
+          if (!noteText) return fail("note 不能为空：写清交接说明后再调用一次。");
+
+          const resolvedFiles = resolveHandoffFiles(params.files);
+          if ("error" in resolvedFiles) return fail(resolvedFiles.error);
+          const { files } = resolvedFiles;
+          const origin = router.turnOrigin(assistantId, place);
+          const delegationId = router.currentDelegation(assistantId, place);
+          const delegationConflict = (): string | undefined => {
+            if (!delegationId) return undefined;
+            const current = store.internalDelegation(delegationId);
+            const hasMainJob = store.jobs().some(
+              (job) =>
+                !job.topicId &&
+                (job.delegationId === delegationId || current?.jobIds.includes(job.id)) &&
+                ["queued", "running", "waiting"].includes(job.status),
+            );
+            if (hasMainJob) {
+              return "这件转交已经在主对话派了进行中的任务，等任务结束后再决定是否转到话题，或继续在主对话处理。";
+            }
+            const hasMainApproval = store.approvals().some(
+              (approval) =>
+                approval.status === "pending" &&
+                !approval.topicId &&
+                !approval.groupId &&
+                (current?.approvalIds?.includes(approval.id) ||
+                  (approval.jobId && (current?.jobIds.includes(approval.jobId) || store.job(approval.jobId)?.delegationId === delegationId))),
+            );
+            if (hasMainApproval) {
+              return "这件转交已经在主对话向用户发了待答提问，等用户答复后再决定是否转到话题，或继续在主对话处理。";
+            }
+            const hasMainGroupTopic = Object.entries(current?.topics ?? {}).some(
+              ([tid, status]) => status === "pending" && !store.group(tid)?.handover?.fromTopicId,
+            );
+            if (hasMainGroupTopic) {
+              return "这件转交已经在主对话交给群处理，等群返回结论后再决定是否转到话题，或继续在主对话处理。";
+            }
+            return undefined;
+          };
+          const conflict = delegationConflict();
+          if (conflict) return fail(conflict);
+
+          try {
+            let targetTopic: AssistantTopic;
+            let createdNew = false;
+            let shouldReopen = false;
+            if (topicId) {
+              const resolved = resolveAssistantTopic(topicId, "");
+              if ("error" in resolved) return fail(resolved.error);
+              const currentCwd = resolveWorkspaceCwd(store, runtime.home, assistantId, { topicId: resolved.id }).bound;
+              if (isWorkspaceCwdChanged(params.cwd, currentCwd)) return fail(existingTopicCwdImmutable(resolved.name, currentCwd));
+              targetTopic = resolved;
+              shouldReopen = Boolean(resolved.closedAt);
+            } else {
+              const normalizedCwd = params.cwd !== undefined ? normalizeWorkspaceCwdInput(params.cwd) : undefined;
+              if (liveAssistant.cwd && normalizedCwd) return fail(topicCwdLockedByAssistant(liveAssistant.cwd));
+              const created = await runtime.assistantTopics.create(assistantId, {
+                title,
+                createdBy: "assistant",
+                publish: false,
+                ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
+              });
+              targetTopic = created.topic;
+              createdNew = true;
+            }
+
+            try {
+              const postCreateConflict = delegationConflict();
+              if (postCreateConflict) throw new Error(postCreateConflict);
+              await router.addTopicHandoff(assistantId, targetTopic.id, noteText, files);
+              if (createdNew) {
+                await router.addItem(assistantId, { kind: "topic", topicId: targetTopic.id }, place);
+              } else {
+                await router.addItem(assistantId, { kind: "note", icon: "info", text: t("转到了话题「{name}」", { name: targetTopic.name }) }, place);
+              }
+            } catch (error) {
+              if (createdNew) {
+                router.forgetSession(assistantId, { topicId: targetTopic.id });
+                rmSync(assistantTopicDir(runtime.home, assistantId, targetTopic.id), { recursive: true, force: true });
+              }
+              throw error;
+            }
+
+            if (createdNew) {
+              runtime.assistantTopics.publish(assistantId, targetTopic.id);
+            } else if (shouldReopen) {
+              targetTopic = runtime.assistantTopics.reopen(assistantId, targetTopic.id);
+            }
+
+            const movedDelegation = delegationId ? runtime.delegations.moveToTopic(delegationId, targetTopic.id) : undefined;
+            if (movedDelegation) {
+              router.clearCurrentDelegation(assistantId, place);
+            }
+            const delegationSuffix = movedDelegation
+              ? `这件转交的事接下来在话题里处理，结果从话题回给「${nameOf(movedDelegation.from)}」。`
+              : "";
+
+            const filesSuffix = files.length ? `（附件：${files.join("、")}）` : "";
+            const eventText = createdNew
+              ? `这个话题是你从主对话创建的，用户已经切到这里等你接着办，这件事还没开始做。交接说明：${noteText}${filesSuffix}`
+              : `你从主对话把一件事转到了这个话题，用户会在这里看你接着办。交接说明：${noteText}${filesSuffix}`;
+            if (movedDelegation) {
+              void router
+                .relay(assistantId, eventText, movedDelegation.id, { workDone: true, ...origin }, undefined, { topicId: targetTopic.id })
+                .catch((error: unknown) => {
+                  runtime.delegations.turnEnded(movedDelegation.id, error instanceof Error ? error.message : String(error), true);
+                });
+            } else {
+              void router
+                .event(assistantId, eventText, { workDone: true, ...origin }, { topicId: targetTopic.id })
+                .catch((error) => console.error("转到话题的事件没送到：", error));
+            }
+
+            const baseReply = createdNew
+              ? t("话题「{name}」（{id}）已创建，交接说明已转过去，接下来在话题里处理。", { name: targetTopic.name, id: targetTopic.id })
+              : `已转到话题「${targetTopic.name}」（${targetTopic.id}），接下来在话题里处理。`;
+            return endTurn(`${baseReply}${delegationSuffix}`);
+          } catch (error) {
+            return fail(error instanceof Error ? error.message : String(error));
+          }
+        },
+      });
+    }
+  }
+
+  const reportBackKind = currentGroup
+    ? (currentGroup.parentId && currentGroup.ownerId === assistantId
+      ? (currentGroup.handover ? "group-handover" : "group-topic")
+      : undefined)
+    : (!assistant().primary
+      ? (isAssistantTopic ? "assistant-topic" : "one-on-one")
+      : undefined);
+
+  if (reportBackKind) {
+    const reportBackDescription =
+      reportBackKind === "group-topic"
+        ? "把这个话题的结果、进展，或者要综合来定的事交回综合。综合里的你会收到并接着安排；话题不关，这里还能接着办。"
+        : reportBackKind === "group-handover"
+          ? `把这个话题的结果、进展，或者要「${nameOf(currentGroup!.handover!.by)}」来定的事交回给它。它会收到并接着处理；话题不关，这里还能接着办。`
+          : reportBackKind === "assistant-topic"
+            ? "把这个话题的结果、进展，或者要主对话来定的事交回主对话。主对话里的你会收到并接着安排；话题不关，这里还能接着办。"
+            : "把转来的事的新结果交回最近一次把事转给你的助手。它会收到并接着处理。";
+
+    const formatReportNote = (source: string, body: string, attached: string[]): { text: string; detail?: string } => {
+      const withFiles = attached.length
+        ? t("{text}（附件：{files}）", { text: body, files: attached.map((file) => basename(file)).join("、") })
+        : body;
+      const isLong = withFiles.split("\n").length > 2 || [...withFiles].length > 180;
+      if (!isLong) return { text: t("{source} 交回：{text}", { source, text: withFiles }) };
+      const firstLine = withFiles.split("\n").map((line) => line.trim()).find(Boolean) ?? withFiles;
+      const preview = [...firstLine].length > 80 ? `${[...firstLine].slice(0, 80).join("")}…` : `${firstLine}…`;
+      return { text: t("{source} 交回：{text}", { source, text: preview }), detail: withFiles };
+    };
+    const missingAssistantName = (id: string) => store.assistant(id)?.name ?? store.archivedAssistantName(id) ?? id;
+    const shortDelegation = (value: string) => {
+      const clean = value.replace(/\s+/g, " ").trim();
+      return [...clean].length > 20 ? `${[...clean].slice(0, 20).join("")}…` : clean;
+    };
+
+    tools.push({
+      name: "report_back",
+      label: "汇报",
+      description: reportBackDescription,
+      parameters: Type.Object({
+        text: Type.String({ description: "要对方知道什么：结果、做到哪了、要它定什么。对方看不到这里的对话，要用到的都写进来。" }),
+        files: Type.Optional(Type.Array(Type.String({ description: "要一起交回的文件路径" }))),
+      }),
+      execute: async (_id, params: any) => {
+        const reportText = typeof params.text === "string" ? params.text.trim() : "";
+        if (!reportText) return fail("text 不能为空：写清结果、进展或要对方定什么，再调用一次。");
+        const resolvedFiles = resolveHandoffFiles(params.files);
+        if ("error" in resolvedFiles) return fail(resolvedFiles.error);
+        const { files } = resolvedFiles;
+
+        if (groupId) {
+          const live = store.group(groupId);
+          if (!live || !live.parentId) return fail("这个群和话题只在群里用。");
+          if (live.ownerId !== assistantId) return fail("只有群主能向上一层汇报。");
+          if (live.handover) {
+            const targetId = live.handover.by;
+            const target = store.assistant(targetId);
+            if (!target) return fail(`「${missingAssistantName(targetId)}」已经不在了，交不回去：结果直接告诉用户。`);
+            const targetPlace = live.handover.fromTopicId ? { topicId: live.handover.fromTopicId } : undefined;
+            const host = store.group(live.parentId);
+            const groupName = host?.name ?? live.parentId;
+            if (targetPlace?.topicId) {
+              await router.reopenForEvent(
+                targetId,
+                targetPlace,
+                t("群「{group}」的话题「{name}」交回了进展，话题已重新打开", { group: groupName, name: live.name }),
+              );
+            }
+            const formatted = formatReportNote(live.name, reportText, files);
+            await router.addItem(
+              targetId,
+              {
+                kind: "note",
+                icon: "info",
+                text: formatted.text,
+                ...(formatted.detail ? { detail: formatted.detail } : {}),
+                targetGroupId: live.id,
+                ...(files.length ? { files } : {}),
+              },
+              targetPlace,
+            );
+            const eventText = `群「${groupName}」的话题「${live.name}」（${live.id}）交回：${reportText}\n话题里看不到你这边说的话：要群里接着做什么，用 message_group 填 topic: ${live.id} 转过去。`;
+            void router
+              .event(targetId, eventText, { workDone: true, ...(files.length ? { files } : {}) }, targetPlace)
+              .catch((error) => console.error("话题交回事件没送到：", error));
+            return ok(`已交回「${target.name}」。`);
+          }
+          const host = store.group(live.parentId);
+          if (!host) return fail("所属的群已经不在了，交不回去：结果直接告诉用户。");
+          const owner = store.assistant(host.ownerId);
+          if (!owner) return fail(`「${missingAssistantName(host.ownerId)}」已经不在了，交不回去：结果直接告诉用户。`);
+          const formatted = formatReportNote(live.name, reportText, files);
+          runtime.groups.note(host.id, assistantId, formatted.text, "info", formatted.detail, live.id, files);
+          const eventText = `话题「${live.name}」（${live.id}）交回：${reportText}\n话题里看不到综合说的话：要它接着做什么，或者要别的话题配合，用 open_topic 填 topic 转过去。`;
+          void runtime.groups
+            .deliverEvent(host.id, host.ownerId, eventText, "", { workDone: true, ...(files.length ? { files } : {}) })
+            .catch((error) => console.error("话题交回综合的事件没送到：", error));
+          return ok("已交回综合。");
+        }
+
+        if (isAssistantTopic) {
+          const liveTopic = store.assistantTopic(assistantId, topicId!);
+          if (!liveTopic) return fail("这个话题已经不在了，交不回去：结果直接告诉用户。");
+          const formatted = formatReportNote(liveTopic.name, reportText, files);
+          await router.addItem(assistantId, {
+            kind: "note",
+            icon: "info",
+            text: formatted.text,
+            ...(formatted.detail ? { detail: formatted.detail } : {}),
+            targetTopicId: liveTopic.id,
+            ...(files.length ? { files } : {}),
+          });
+          const eventText = `话题「${liveTopic.name}」（${liveTopic.id}）交回：${reportText}\n话题里看不到主对话说的话：要它接着做什么，或者要别的话题配合，用 open_topic 填 topic 转过去。`;
+          void router
+            .event(assistantId, eventText, { workDone: true, ...(files.length ? { files } : {}) })
+            .catch((error) => console.error("助手话题交回主对话的事件没送到：", error));
+          return ok("已交回主对话。");
+        }
+
+        const latest = store
+          .delegations()
+          .filter((record) => record.to === assistantId && !record.toTopicId)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+        if (!latest) return fail("这里没有别的助手转来的事，没有可以交回的地方：结果直接告诉用户。");
+        if (latest.status === "running" || latest.status === "waiting") {
+          return fail(`你在办「${missingAssistantName(latest.from)}」转来的事，这一轮说完，结果会自动回到它那里，不用另外交回。`);
+        }
+        const target = store.assistant(latest.from);
+        if (!target) return fail(`「${missingAssistantName(latest.from)}」已经不在了，交不回去：结果直接告诉用户。`);
+        const targetPlace = latest.fromTopicId ? { topicId: latest.fromTopicId } : undefined;
+        const selfName = assistant().name;
+        if (targetPlace?.topicId) {
+          await router.reopenForEvent(
+            target.id,
+            targetPlace,
+            t("「{name}」交回了进展，话题已重新打开", { name: selfName }),
+          );
+        }
+        const formatted = formatReportNote(selfName, reportText, files);
+        await router.addItem(
+          target.id,
+          {
+            kind: "note",
+            icon: "info",
+            text: formatted.text,
+            ...(formatted.detail ? { detail: formatted.detail } : {}),
+            ...(files.length ? { files } : {}),
+          },
+          targetPlace,
+        );
+        const eventText = `「${selfName}」交回（你之前转给它的「${shortDelegation(latest.text)}」）：${reportText}\n要它接着做什么，用 message_assistant 再转给它。`;
+        void router
+          .event(target.id, eventText, { workDone: true, ...(files.length ? { files } : {}) }, targetPlace)
+          .catch((error) => console.error("单聊交回转交方的事件没送到：", error));
+        return ok(`已交回「${target.name}」。`);
+      },
+    });
+  }
+
+  tools.push(updateTodosTool(runtime, { assistantId, ...(place ? { place } : {}) }), findKnowledgeTool(runtime), searchKnowledgeTool(runtime, assistantId), ...searchTools(runtime.home, () => runtime.settings.settings.search, () => runtime.settings.settings.providers));
   return tools;
 }
 

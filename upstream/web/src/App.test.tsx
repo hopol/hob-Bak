@@ -5,12 +5,15 @@ const state = vi.hoisted(() => ({
   phase: "ready", page: "main", mobile: "chat", sel: "hob", sheet: false,
   assistants: [], panelStack: [] as Array<{ kind: string; id?: string; path?: string; full?: boolean }>,
   livePages: {}, collapsed: true, nowWide: false,
+  settings: { revision: 1, settings: { general: { avatarSeries: "flame" } } },
   notice: null, updateReady: false, offline: null,
   knowledge: { category: "all", q: "", kind: "", assistantId: "", entries: [{ id: "k-1", name: "测试文档.md", kind: "markdown", path: "/mock/test.md", size: 100, updatedAt: "2026-01-01T00:00:00Z", collections: [] }], collections: [], loading: false, hasMore: false, error: null },
 }));
 vi.mock("./store.ts", () => ({
   loadDesktopWidth: () => undefined,
   saveDesktopWidth: vi.fn(),
+  loadSideWidth: () => undefined,
+  saveSideWidth: vi.fn(),
   useApp: () => state,
   backPanel: () => { state.panelStack.pop(); }, closePanelPages: vi.fn(), closeSheet: vi.fn(), collapsePanel: vi.fn(),
   fileUrl: (path: string) => path,
@@ -20,6 +23,7 @@ vi.mock("./store.ts", () => ({
 }));
 vi.mock("./components/Sidebar.tsx", () => ({ Sidebar: () => <aside className="side" /> }));
 vi.mock("./components/Chat.tsx", () => ({ Chat: () => <main className="chat"><input defaultValue="草稿" /></main>, ChatPage: () => null }));
+vi.mock("./components/CommandPalette.tsx", () => ({ CommandPalette: () => null }));
 vi.mock("./components/Panel.tsx", () => ({ Panel: () => <div>右栏</div> }));
 vi.mock("./components/JobDetail.tsx", () => ({ JobOverlay: () => <div className="jd-embedded">任务详情</div> }));
 vi.mock("./components/AssistantMenu.tsx", () => ({ AssistantMenu: () => null }));

@@ -7,12 +7,17 @@ import type {
   AboutInfo,
   AnswerApprovalBody,
   Assistant,
+  AssistantSummary,
+  AvatarGenRun,
+  AvatarGenView,
+  AssistantTopicSummary,
   Bootstrap,
   ClaudeCodeSettings,
   ClaudeCodeView,
   DiscoveredModels,
   Draft,
   DesktopScreen,
+  DesktopScreenUser,
   DesktopView,
   DesktopTestResult,
   HobEvent,
@@ -20,6 +25,9 @@ import type {
   EmbeddingKeyView,
   EmbeddingSettingsSaved,
   EmbeddingTestResult,
+  ExportedMarkdown,
+  Face,
+  LookPatch,
   Group,
   GroupItemsPage,
   GroupProfile,
@@ -41,6 +49,7 @@ import type {
   LoreTestResult,
   MemoryConfig,
   MemoryProvider,
+  ModelPick,
   ModelThinkingPatch,
   PluginModelOverridePatch,
   ModelThinkingSaved,
@@ -62,6 +71,7 @@ import type {
   SendMessageBody,
   SettingsFile,
   SettingsPatch,
+  TopicConfigView,
   UsagePricePatch,
   UsagePriceSaved,
   UsageView,
@@ -73,7 +83,11 @@ import type { AssistantSkill, SkillImportResult, SkillImportSource, SkillImportV
 import type { SearchSettings, SearchView } from "../../shared/search.ts";
 import type { PluginCatalogView, PluginLoginsView, PluginPatch, PluginToolLoginPollResult, PluginToolLoginStartResult, PluginToolLoginStatus, PluginView, PluginsView } from "../../shared/types.ts";
 
-export type KnowledgeQuery = { origin?: KnowledgeOrigin; collection?: string; kind?: KnowledgeGroup; assistantId?: string; groupId?: string; q?: string; before?: string; limit?: number };
+export type KnowledgeQuery = { origin?: KnowledgeOrigin; collection?: string; kind?: KnowledgeGroup; assistantId?: string; groupId?: string; topicId?: string; exact?: boolean; q?: string; before?: string; limit?: number };
+/** 自己设计一系列的表单：一句话、参考图、画风（画风库 id 或自己写的一句）、世界的来源（沿用哪一套的角色） */
+export type AvatarDesignInput = { description: string; name?: string; refs?: string[]; style?: string; styleText?: string; source?: string };
+/** 选角表里的一行（页面改完整张存） */
+export type AvatarDesignRole = { face: string; name: string; subject: string; action: string; emblem: boolean };
 
 export class ApiError extends Error {
   status: number;
@@ -111,6 +125,8 @@ function json(body: unknown, method = "POST"): RequestInit {
 
 export interface EventHandlers {
   onEvent(ev: HobEvent): void;
+  /** 第一次真正连上（不是开始连）：这之后拉的快照不会漏掉推送 */
+  onOpen?(): void;
   onReconnect(): void;
   onDown(reason: string): void;
 }
@@ -138,7 +154,7 @@ export interface HobApi {
   bootstrap(): Promise<Bootstrap>;
   settings(): Promise<SettingsFile>;
   rules(): Promise<{ rules: Rule[] }>;
-  saveRules(rules: { id?: string; text: string; mode: Rule["mode"] }[]): Promise<{ rules: Rule[] }>;
+  saveRules(rules: { id?: string; text: string }[]): Promise<{ rules: Rule[] }>;
   models(): Promise<ModelsView>;
   putSettings(revision: number, patch: SettingsPatch): Promise<SettingsFile>;
   providers(): Promise<ProvidersView>;
@@ -167,7 +183,7 @@ export interface HobApi {
   deleteSkill(id: string): Promise<void>;
   rollbackGeneralSkill(name: string): Promise<AssistantSkill>;
   desktop(): Promise<DesktopView>;
-  desktopScreens(): Promise<{ screens: DesktopScreen[]; profiles: Record<string, string> }>;
+  desktopScreens(): Promise<{ screens: DesktopScreen[]; profiles: Record<string, string>; users?: Record<string, DesktopScreenUser[]> }>;
 
   saveDesktop(body: { revision: number; url: string; enabled: boolean; token?: string }): Promise<DesktopView>;
   testDesktop(): Promise<DesktopTestResult>;
@@ -231,17 +247,74 @@ export interface HobApi {
   loreImport(): Promise<LoreImportView>;
   importLore(): Promise<MemoryConfig>;
   items(assistantId: string, before?: string): Promise<ItemsPage>;
+  exportAssistant(assistantId: string, topicId?: string): Promise<ExportedMarkdown>;
   profile(assistantId: string): Promise<Profile>;
   sendMessage(assistantId: string, body: SendMessageBody): Promise<{ item: Item }>;
   stopAssistant(assistantId: string): Promise<void>;
   markRead(assistantId: string): Promise<void>;
-  patchAssistant(assistantId: string, patch: Partial<Assistant> & { rule?: { id?: string; text?: string; mode?: "ask" | "allow" } }): Promise<{ rule?: Rule } | void>;
+  assistantTopics(assistantId: string): Promise<AssistantTopicSummary[]>;
+  createAssistantTopic(
+    assistantId: string,
+    body: { title?: string; cwd?: string; text?: string; quote?: SendMessageBody["quote"]; files?: string[] },
+  ): Promise<{ topic: AssistantTopicSummary; item?: Item }>;
+  renameAssistantTopic(assistantId: string, topicId: string, title: string): Promise<AssistantTopicSummary>;
+  closeAssistantTopic(assistantId: string, topicId: string, body?: { note?: string }): Promise<AssistantTopicSummary>;
+  reopenAssistantTopic(assistantId: string, topicId: string): Promise<AssistantTopicSummary>;
+  assistantTopicItems(assistantId: string, topicId: string, before?: string): Promise<ItemsPage>;
+  sendAssistantTopicMessage(assistantId: string, topicId: string, body: SendMessageBody): Promise<{ item: Item }>;
+  readAssistantTopic(assistantId: string, topicId: string): Promise<void>;
+  stopAssistantTopic(assistantId: string, topicId: string): Promise<void>;
+  enableAssistantTopics(assistantId: string): Promise<AssistantSummary>;
+  assistantTopicConfig(assistantId: string, topicId: string): Promise<TopicConfigView>;
+  patchAssistantTopicConfig(
+    assistantId: string,
+    topicId: string,
+    patch: { models?: { conversation?: ModelPick | null; work?: ModelPick | null } },
+  ): Promise<TopicConfigView>;
+  addAssistantTopicRule(
+    assistantId: string,
+    topicId: string,
+    body: { text: string },
+  ): Promise<{ ok: true; rule: Rule }>;
+  updateAssistantTopicRule(
+    assistantId: string,
+    topicId: string,
+    ruleId: string,
+    patch: { text: string },
+  ): Promise<{ ok: true; rule: Rule }>;
+  deleteAssistantTopicRule(assistantId: string, topicId: string, ruleId: string): Promise<void>;
+  resetAssistantTopicRule(assistantId: string, topicId: string, ruleId: string): Promise<void>;
+  patchAssistant(assistantId: string, patch: Partial<Assistant> & { rule?: { id?: string; text: string }; look?: LookPatch }): Promise<{ rule?: Rule } | void>;
+  /** 让模型写标志物：只填空着的项；rewrite 整份重写。写失败时 error 是原因（也记在 assistant.faceError） */
+  writeAssistantLook(assistantId: string, rewrite?: boolean): Promise<{ assistant: AssistantSummary; written: boolean; error?: string }>;
+  /** 删掉一个自己做的头像：没人在用的才删得掉，失败时给原因 */
+  deleteFace(faceId: string): Promise<{ ok: true; faces: Face[] }>;
+  /** 挑头像的面板最后一格「＋」：新建一个自定义头像、指过去、开始画；画图没开始就带回原因 */
+  createAvatarFace(assistantId: string): Promise<{ faces: Face[]; assistant: AssistantSummary; error?: string }>;
+  /** 头像生成：重试一个 run */
+  avatarGenRetry(runId: string): Promise<{ run: AvatarGenRun }>;
+  /** 「退回火苗」的说明看过了 */
+  avatarNoticeDismiss(): Promise<{ ok: true }>;
+  avatarDesignStart(input: AvatarDesignInput): Promise<AvatarGenView>;
+  avatarDesignRoles(id: string, roles: AvatarDesignRole[]): Promise<AvatarGenView>;
+  avatarDesignCast(id: string): Promise<AvatarGenView>;
+  avatarDesignRecast(id: string): Promise<AvatarGenView>;
+  avatarDesignBase(id: string): Promise<AvatarGenView>;
+  avatarDesignConfirmBase(id: string): Promise<AvatarGenView>;
+  avatarDesignRedraw(id: string, target: { face: string; role?: Partial<AvatarDesignRole> }): Promise<AvatarGenView>;
+  /** regenerate：详情页的「重画」「重试」，标志物是模型写的会先重写再选角、出图 */
+  avatarDesignGenerate(id: string, face: string, regenerate?: boolean): Promise<AvatarGenView>;
+  avatarDesignGenerateAll(id: string): Promise<AvatarGenView>;
+  avatarDesignFinish(id: string): Promise<AvatarGenView>;
+  deleteAvatarSeries(id: string): Promise<AvatarGenView>;
+  exportAvatarSeries(id: string): Promise<{ filename: string; blob: Blob }>;
+  installPluginZip(file: File): Promise<PluginView>;
   archiveAssistant(assistantId: string): Promise<void>;
   deleteRule(assistantId: string, ruleId: string): Promise<void>;
   retryDelegation(id: string): Promise<void>;
   answerApproval(approvalId: string, answer: AnswerApprovalBody): Promise<void>;
   answerCard(cardId: string, action: import("../../shared/cards.ts").CardActionRequest): Promise<{ card?: import("../../shared/cards.ts").CardRecord }>;
-  createDraft(draftId: string): Promise<void>;
+  createDraft(draftId: string, options?: { topics?: boolean }): Promise<void>;
   dismissDraft(draftId: string): Promise<void>;
   createRoutine(body: Omit<Routine, "id" | "createdAt" | "runs">): Promise<{ routine: Routine }>;
   patchRoutine(routineId: string, patch: Partial<Routine>): Promise<void>;
@@ -250,7 +323,7 @@ export interface HobApi {
   replyJob(jobId: string, text: string): Promise<void>;
   stopJob(jobId: string): Promise<void>;
   transcript(jobId: string): Promise<JobTranscript>;
-  jobs(query?: { assistantId?: string; groupId?: string; status?: JobStatus; before?: string; limit?: number }): Promise<JobsPage>;
+  jobs(query?: { assistantId?: string; groupId?: string; topicId?: string; exact?: boolean; status?: JobStatus; before?: string; limit?: number }): Promise<JobsPage>;
   upload(file: File, target: { assistantId?: string; groupId?: string }): Promise<string>;
   groupProfile(groupId: string): Promise<GroupProfile>;
   groupSkills(groupId: string): Promise<AssistantSkill[]>;
@@ -258,10 +331,11 @@ export interface HobApi {
   rollbackGroupSkill(groupId: string, name: string): Promise<AssistantSkill>;
   deleteGroupSkill(groupId: string, name: string): Promise<{ ok: true }>;
   deleteGroupRule(groupId: string, ruleId: string): Promise<void>;
+  resetGroupRule(groupId: string, ruleId: string): Promise<void>;
   groups(): Promise<GroupSummary[]>;
   createGroup(body: { name: string; purpose: string; ownerId: string; members: string[]; replyMode?: import("../../shared/types.ts").GroupReplyMode; cwd?: string }): Promise<Group>;
-  patchGroup(groupId: string, patch: { rule?: { id?: string; text?: string; mode?: "ask" | "allow" }; name?: string; purpose?: string; replyMode?: import("../../shared/types.ts").GroupReplyMode; listOrder?: number; models?: { conversation?: import("../../shared/types.ts").ModelPick | null; work?: import("../../shared/types.ts").ModelPick | null }; ownerId?: string; members?: string[] }): Promise<Group>;
-  patchGroupMemberModels(groupId: string, assistantId: string, patch: { conversation?: import("../../shared/types.ts").ModelPick | null; work?: import("../../shared/types.ts").ModelPick | null }): Promise<Group>;
+  patchGroup(groupId: string, patch: { rule?: { id?: string; text: string }; name?: string; purpose?: string; replyMode?: import("../../shared/types.ts").GroupReplyMode | null; listOrder?: number; pinned?: boolean; models?: { conversation?: import("../../shared/types.ts").ModelPick | null; work?: import("../../shared/types.ts").ModelPick | null }; ownerId?: string; members?: string[] }): Promise<Group>;
+  patchGroupMemberModels(groupId: string, assistantId: string, patch: { work?: import("../../shared/types.ts").ModelPick | null }): Promise<Group>;
   archiveGroup(groupId: string): Promise<void>;
   /** 在群里开一个话题 */
   createTopic(groupId: string, body: { title: string; cwd?: string }): Promise<Group>;
@@ -269,6 +343,7 @@ export interface HobApi {
   closeTopic(topicId: string, body?: { note?: string }): Promise<Group>;
   reopenTopic(topicId: string): Promise<Group>;
   groupItems(groupId: string, before?: string): Promise<GroupItemsPage>;
+  exportGroup(groupId: string): Promise<ExportedMarkdown>;
   sendGroupMessage(groupId: string, body: SendMessageBody): Promise<{ item: GroupItem }>;
   markGroupRead(groupId: string): Promise<void>;
   stopGroup(groupId: string): Promise<void>;
@@ -280,40 +355,17 @@ export interface HobApi {
   subscribePush(subscription: PushSubscriptionJson, label: string): Promise<PushView>;
   unsubscribePush(endpoint: string): Promise<PushView>;
   testPush(endpoint?: string): Promise<{ sent: number; removed: number; error?: string }>;
-  visibility(clientId: string, visible: boolean): Promise<void>;
+  visibility(clientId: string, visible: boolean, target: string | null, opts?: { keepalive?: boolean }): Promise<void>;
   events(handlers: EventHandlers, clientId?: string): () => void;
 }
 
-const EVENT_TYPES: HobEvent["type"][] = [
-  "rules",
-  "assistant",
-  "assistant_removed",
-  "item",
-  "delta",
-  "job",
-  "delegation",
-  "job_step",
-  "activity",
-  "approval",
-  "card",
-  "draft",
-  "routine",
-  "routine_removed",
-  "profile",
-  "knowledge",
-  "skills",
-  "group",
-  "group_removed",
-  "group-item",
-  "group-delta",
-  "group-activity",
-  "plugin-install",
-  "plugin-providers",
-];
 export const realApi: HobApi = {
   knowledge: (query = {}) => {
     const params = new URLSearchParams();
-    for (const [key, value] of Object.entries(query)) if (value !== undefined && value !== "") params.set(key, String(value));
+    for (const [key, value] of Object.entries(query)) {
+      if (value === undefined || value === "" || value === false) continue;
+      params.set(key, value === true ? "1" : String(value));
+    }
     return req<KnowledgePage>(`/api/knowledge?${params}`);
   },
   knowledgeEntry: (id, chunk) => req<KnowledgeEntryView>(`/api/knowledge/entries/${encodeURIComponent(id)}${chunk !== undefined ? `?chunk=${chunk}` : ""}`),
@@ -365,7 +417,7 @@ export const realApi: HobApi = {
   deleteSkill: (id) => req<void>(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" }),
   rollbackGeneralSkill: (name) => req<AssistantSkill>(`/api/skills/${encodeURIComponent(name)}/rollback`, { method: "POST" }),
   desktop: () => req<DesktopView>("/api/desktop"),
-  desktopScreens: () => req<{ screens: DesktopScreen[]; profiles: Record<string, string> }>("/api/desktop/screens"),
+  desktopScreens: () => req<{ screens: DesktopScreen[]; profiles: Record<string, string>; users?: Record<string, DesktopScreenUser[]> }>("/api/desktop/screens"),
   saveDesktop: (body) => req<DesktopView>("/api/desktop", json(body, "PUT")),
   testDesktop: () => req<DesktopTestResult>("/api/desktop/test", json({})),
   plugins: () => req<PluginsView>("/api/plugins"),
@@ -440,6 +492,12 @@ export const realApi: HobApi = {
         before ? `&before=${encodeURIComponent(before)}` : ""
       }`,
     ),
+  exportAssistant: (assistantId, topicId) =>
+    req<ExportedMarkdown>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/export${
+        topicId ? `?topicId=${encodeURIComponent(topicId)}` : ""
+      }`,
+    ),
   profile: (assistantId) => req<Profile>(`/api/assistants/${encodeURIComponent(assistantId)}/profile`),
   sendMessage: (assistantId, body) =>
     req<{ item: Item }>(`/api/assistants/${encodeURIComponent(assistantId)}/messages`, json(body)),
@@ -447,6 +505,80 @@ export const realApi: HobApi = {
     req<void>(`/api/assistants/${encodeURIComponent(assistantId)}/stop`, { method: "POST" }),
   markRead: (assistantId) =>
     req<void>(`/api/assistants/${encodeURIComponent(assistantId)}/read`, { method: "POST" }),
+  assistantTopics: (assistantId) =>
+    req<AssistantTopicSummary[]>(`/api/assistants/${encodeURIComponent(assistantId)}/topics`),
+  createAssistantTopic: (assistantId, body) =>
+    req<{ topic: AssistantTopicSummary; item?: Item }>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics`,
+      json(body),
+    ),
+  renameAssistantTopic: (assistantId, topicId, title) =>
+    req<AssistantTopicSummary>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}`,
+      json({ title }, "PATCH"),
+    ),
+  closeAssistantTopic: (assistantId, topicId, body) =>
+    req<AssistantTopicSummary>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/close`,
+      json(body ?? {}),
+    ),
+  reopenAssistantTopic: (assistantId, topicId) =>
+    req<AssistantTopicSummary>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/reopen`,
+      { method: "POST" },
+    ),
+  assistantTopicItems: (assistantId, topicId, before) =>
+    req<ItemsPage>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/items?limit=60${
+        before ? `&before=${encodeURIComponent(before)}` : ""
+      }`,
+    ),
+  sendAssistantTopicMessage: (assistantId, topicId, body) =>
+    req<{ item: Item }>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/messages`,
+      json(body),
+    ),
+  readAssistantTopic: (assistantId, topicId) =>
+    req<void>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/read`,
+      { method: "POST" },
+    ),
+  stopAssistantTopic: (assistantId, topicId) =>
+    req<void>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/stop`,
+      { method: "POST" },
+    ),
+  enableAssistantTopics: (assistantId) =>
+    req<AssistantSummary>(`/api/assistants/${encodeURIComponent(assistantId)}/topic-mode`, { method: "POST" }),
+  assistantTopicConfig: (assistantId, topicId) =>
+    req<TopicConfigView>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/config`,
+    ),
+  patchAssistantTopicConfig: (assistantId, topicId, patch) =>
+    req<TopicConfigView>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/config`,
+      json(patch, "PATCH"),
+    ),
+  addAssistantTopicRule: (assistantId, topicId, body) =>
+    req<{ ok: true; rule: Rule }>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/rules`,
+      json(body),
+    ),
+  updateAssistantTopicRule: (assistantId, topicId, ruleId, patch) =>
+    req<{ ok: true; rule: Rule }>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/rules/${encodeURIComponent(ruleId)}`,
+      json(patch, "PUT"),
+    ),
+  deleteAssistantTopicRule: (assistantId, topicId, ruleId) =>
+    req<void>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/rules/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE" },
+    ),
+  resetAssistantTopicRule: (assistantId, topicId, ruleId) =>
+    req<void>(
+      `/api/assistants/${encodeURIComponent(assistantId)}/topics/${encodeURIComponent(topicId)}/rules/${encodeURIComponent(ruleId)}/reset`,
+      { method: "POST" },
+    ),
   patchAssistant: (assistantId, patch) =>
     req<{ rule?: Rule }>(`/api/assistants/${encodeURIComponent(assistantId)}`, {
       method: "PATCH",
@@ -455,6 +587,40 @@ export const realApi: HobApi = {
     }),
   archiveAssistant: (assistantId) =>
     req<void>(`/api/assistants/${encodeURIComponent(assistantId)}/archive`, { method: "POST" }),
+  writeAssistantLook: (assistantId, rewrite) =>
+    req<{ assistant: AssistantSummary; written: boolean; error?: string }>(`/api/assistants/${encodeURIComponent(assistantId)}/look`, json({ rewrite })),
+  deleteFace: (faceId) => req<{ ok: true; faces: Face[] }>(`/api/faces/${encodeURIComponent(faceId)}`, { method: "DELETE" }),
+  createAvatarFace: (assistantId) => req<{ faces: Face[]; assistant: AssistantSummary; error?: string }>("/api/faces", json({ assistantId })),
+  avatarGenRetry: (runId) => req<{ run: AvatarGenRun }>(`/api/avatar-gen/${encodeURIComponent(runId)}/retry`, json({})),
+  avatarNoticeDismiss: () => req<{ ok: true }>("/api/avatar-series/notice", json({})),
+  /** 自己设计一整套系列：开始 / 存选角表 / 重新选角 / 定基准 / 重画 / 画其余的 / 启用；删掉整套。都返回整份头像视图。 */
+  avatarDesignStart: (input: AvatarDesignInput) => req<AvatarGenView>("/api/avatar-series/design", json(input)),
+  avatarDesignRoles: (id, roles) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/roles`, json({ roles })),
+  avatarDesignCast: (id) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/cast`, json({})),
+  avatarDesignRecast: (id) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/recast`, json({})),
+  avatarDesignBase: (id) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/base`, json({})),
+  avatarDesignConfirmBase: (id) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/base/confirm`, json({})),
+  avatarDesignRedraw: (id, target) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/redraw`, json(target)),
+  avatarDesignGenerate: (id, face, regenerate) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/generate`, json({ face, ...(regenerate ? { regenerate: true } : {}) })),
+  avatarDesignGenerateAll: (id) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/generate-all`, json({})),
+  avatarDesignFinish: (id) => req<AvatarGenView>(`/api/avatar-series/design/${encodeURIComponent(id)}/finish`, json({})),
+  deleteAvatarSeries: (id) => req<AvatarGenView>(`/api/avatar-series/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** 自己设计的系列导出成插件 zip */
+  exportAvatarSeries: async (id) => {
+    const response = await fetch(`/api/avatar-series/${encodeURIComponent(id)}/export`, { credentials: "same-origin" });
+    if (!response.ok) {
+      const body = (await response.json().catch(() => ({}))) as { error?: string };
+      throw new ApiError(response.status, body.error ?? t("导出失败"));
+    }
+    const filename = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get("content-disposition") ?? "")?.[1] ?? "avatar-series.zip";
+    return { filename: decodeURIComponent(filename), blob: await response.blob() };
+  },
+  /** 本地安装一个插件 zip（比如别人导出的头像系列） */
+  installPluginZip: (file) => {
+    const form = new FormData();
+    form.append("file", file);
+    return req<PluginView>("/api/plugins/upload", { method: "POST", body: form });
+  },
   deleteRule: (assistantId, ruleId) =>
     req<void>(`/api/assistants/${encodeURIComponent(assistantId)}/rules/${encodeURIComponent(ruleId)}`, {
       method: "DELETE",
@@ -464,8 +630,8 @@ export const realApi: HobApi = {
     req<void>(`/api/approvals/${encodeURIComponent(approvalId)}`, json(answer)),
   answerCard: (cardId, action) =>
     req<{ card?: import("../../shared/cards.ts").CardRecord }>(`/api/cards/${encodeURIComponent(cardId)}`, json(action)),
-  createDraft: (draftId) =>
-    req<void>(`/api/drafts/${encodeURIComponent(draftId)}/create`, { method: "POST" }),
+  createDraft: (draftId, options) =>
+    req<void>(`/api/drafts/${encodeURIComponent(draftId)}/create`, options ? json(options) : { method: "POST" }),
   dismissDraft: (draftId) =>
     req<void>(`/api/drafts/${encodeURIComponent(draftId)}/dismiss`, { method: "POST" }),
   createRoutine: (body) => req<{ routine: Routine }>("/api/routines", json(body)),
@@ -486,6 +652,8 @@ export const realApi: HobApi = {
     const params = new URLSearchParams();
     if (query.assistantId) params.set("assistantId", query.assistantId);
     if (query.groupId) params.set("groupId", query.groupId);
+    if (query.topicId) params.set("topicId", query.topicId);
+    if (query.exact) params.set("exact", "1");
     if (query.status) params.set("status", query.status);
     if (query.before) params.set("before", query.before);
     if (query.limit) params.set("limit", String(query.limit));
@@ -506,6 +674,7 @@ export const realApi: HobApi = {
   rollbackGroupSkill: (id, name) => req<AssistantSkill>(`/api/groups/${encodeURIComponent(id)}/skills/${encodeURIComponent(name)}/rollback`, { method: "POST" }),
   deleteGroupSkill: (id, name) => req<{ ok: true }>(`/api/groups/${encodeURIComponent(id)}/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
   deleteGroupRule: (id, ruleId) => req<void>(`/api/groups/${encodeURIComponent(id)}/rules/${encodeURIComponent(ruleId)}`, { method: "DELETE" }),
+  resetGroupRule: (id, ruleId) => req<void>(`/api/groups/${encodeURIComponent(id)}/rules/${encodeURIComponent(ruleId)}/reset`, { method: "POST" }),
   groups: () => req<GroupSummary[]>("/api/groups"),
   createGroup: (body) => req<Group>("/api/groups", json(body)),
   patchGroup: (groupId, patch) => req<Group>(`/api/groups/${encodeURIComponent(groupId)}`, json(patch, "PATCH")),
@@ -518,6 +687,7 @@ export const realApi: HobApi = {
     req<GroupItemsPage>(
       `/api/groups/${encodeURIComponent(groupId)}/items?limit=60${before ? `&before=${encodeURIComponent(before)}` : ""}`,
     ),
+  exportGroup: (groupId) => req<ExportedMarkdown>(`/api/groups/${encodeURIComponent(groupId)}/export`),
   sendGroupMessage: (groupId, body) =>
     req<{ item: GroupItem }>(`/api/groups/${encodeURIComponent(groupId)}/messages`, json(body)),
   markGroupRead: (groupId) => req<void>(`/api/groups/${encodeURIComponent(groupId)}/read`, { method: "POST" }),
@@ -538,29 +708,119 @@ export const realApi: HobApi = {
     }),
   testPush: (endpoint) =>
     req<{ sent: number; removed: number; error?: string }>("/api/push/test", json(endpoint ? { endpoint } : {})),
-  visibility: (clientId, visible) => req<void>("/api/visibility", json({ clientId, visible })),
-  events: ({ onEvent, onReconnect, onDown }, clientId) => {
-    const es = new EventSource(`/api/events${clientId ? `?clientId=${encodeURIComponent(clientId)}` : ""}`);
+  visibility: (clientId, visible, target, opts) =>
+    req<void>("/api/visibility", {
+      ...json({ clientId, visible, target }),
+      ...(opts?.keepalive ? { keepalive: true } : {}),
+    }),
+  events: ({ onEvent, onOpen, onReconnect, onDown }, clientId) => {
+    const query = clientId ? `?clientId=${encodeURIComponent(clientId)}` : "";
+    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${protocol}//${location.host}/api/events/ws${query}`;
+    let closed = false;
     let wasDown = false;
-    const handle = (e: MessageEvent) => {
+    let opened = false;
+    let delay = 1000;
+    let socket: WebSocket | null = null;
+    let sse: EventSource | null = null;
+    let useSse = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const connected = () => {
+      const first = !opened;
+      opened = true;
+      delay = 1000;
+      if (wasDown) {
+        wasDown = false;
+        onReconnect();
+      } else if (first) onOpen?.();
+    };
+
+    const deliver = (data: unknown) => {
+      if (typeof data !== "string") return;
       try {
-        onEvent(JSON.parse(e.data) as HobEvent);
+        onEvent(JSON.parse(data) as HobEvent);
       } catch {
         /* 坏事件丢弃，不影响其他事件 */
       }
     };
-    es.onmessage = handle;
-    for (const type of EVENT_TYPES) es.addEventListener(type, handle as EventListener);
-    es.onerror = () => {
+
+    const retry = (again: () => void) => {
       wasDown = true;
-      onDown(es.readyState === EventSource.CLOSED ? t("实时连接已断开") : t("实时连接中断，正在重连"));
+      onDown(t("实时连接中断，正在重连"));
+      timer = setTimeout(again, delay);
+      delay = Math.min(delay * 2, 15_000);
     };
-    es.onopen = () => {
-      if (wasDown) {
-        wasDown = false;
-        onReconnect();
-      }
+
+    // 反向代理没配 WebSocket 升级时，握手一次都成功不了：退回这一条 SSE，页面仍只占一条连接。
+    // 断网时 EventSource 自己重连；服务重启时代理回 502，它就关掉不再连，这时按退避重新建一条
+    const connectSse = () => {
+      if (closed) return;
+      useSse = true;
+      const es = new EventSource(`/api/events${query}`);
+      sse = es;
+      es.onmessage = (e) => {
+        if (!closed && sse === es) deliver(e.data);
+      };
+      es.onerror = () => {
+        if (closed || sse !== es) return;
+        if (es.readyState !== EventSource.CLOSED) {
+          wasDown = true;
+          onDown(t("实时连接中断，正在重连"));
+          return;
+        }
+        es.close();
+        sse = null;
+        retry(connectSse);
+      };
+      es.onopen = () => {
+        if (!closed && sse === es) connected();
+      };
     };
-    return () => es.close();
+
+    const connect = () => {
+      if (closed) return;
+      const ws = new WebSocket(url);
+      socket = ws;
+      ws.onopen = () => {
+        if (!closed && socket === ws) connected();
+      };
+      ws.onmessage = (e) => {
+        if (!closed && socket === ws) deliver(e.data);
+      };
+      ws.onclose = () => {
+        if (closed || socket !== ws) return;
+        socket = null;
+        if (!opened) {
+          connectSse();
+          return;
+        }
+        retry(connect);
+      };
+      ws.onerror = () => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
+      };
+    };
+
+    const onOnline = () => {
+      if (closed || socket || sse) return;
+      clearTimeout(timer);
+      delay = 1000;
+      if (useSse) connectSse();
+      else connect();
+    };
+    globalThis.addEventListener?.("online", onOnline);
+    connect();
+
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      globalThis.removeEventListener?.("online", onOnline);
+      const current = socket;
+      socket = null;
+      current?.close();
+      sse?.close();
+      sse = null;
+    };
   },
 };

@@ -3,7 +3,7 @@ import { setLocale } from "../../shared/i18n.ts";
 import type { Approval } from "../../shared/types.ts";
 import { buildRouterTools } from "../src/router-tools.ts";
 import { activityLabel } from "../src/router-activity.ts";
-import { pushApproval, type PushPayload } from "../src/push.ts";
+import { pushApproval, pushInteractiveCard, type PushPayload } from "../src/push.ts";
 import { createApp } from "../src/http.ts";
 import { makeHob, call, text } from "./helpers.ts";
 
@@ -89,6 +89,29 @@ describe("server user-facing translations", () => {
     } finally { hob.close(); }
   });
 
+  it("translates member conversation-model error when locale is English", async () => {
+    const hob = makeHob({}, { settings: { general: { locale: "en" } } });
+    try {
+      const group = hob.runtime.groups.create({ name: "Ops", purpose: "Operations", ownerId: "hob", members: ["hob"] });
+      const app = createApp(hob.runtime, { home: hob.home });
+      const login = await app.request("/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "test" }),
+      });
+      const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+      const response = await app.request(`/api/groups/${group.id}/members/hob/models`, {
+        method: "PATCH",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ conversation: { ref: "faux/smart", thinking: "low" } }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Members can only have their own job model. Change the chat model in group settings." });
+    } finally {
+      hob.close();
+    }
+  });
+
   it("translates push notification text", async () => {
     const sent: PushPayload[] = [];
     const hob = makeHob({}, { settings: { general: { locale: "en" } } });
@@ -103,8 +126,10 @@ describe("server user-facing translations", () => {
         createdAt: new Date().toISOString(),
       };
       pushApproval({ push: { send: async (payload) => { sent.push(payload); return { sent: 1, removed: 0 }; } }, store: hob.runtime.store }, approval);
+      pushInteractiveCard({ push: { send: async (payload) => { sent.push(payload); return { sent: 1, removed: 0 }; } }, store: hob.runtime.store }, { assistantId: "hob", title: "Confirm settings" });
       await new Promise((resolve) => setImmediate(resolve));
       expect(sent[0]).toMatchObject({ title: "Publish it?", body: "Hob · Waiting for your answer" });
+      expect(sent[1]).toMatchObject({ title: "Confirm settings", body: "Hob · Waiting for your action" });
     } finally {
       hob.close();
     }

@@ -2,19 +2,30 @@
 import type {
   Approval,
   ApprovalQuestion,
+  Assistant,
   AssistantSummary,
+  AssistantTopicSummary,
   Bootstrap,
+  AvatarGenAttempt,
+  AvatarGenCheck,
+  AvatarGenRun,
+  AvatarGenView,
+  PixelAvatarResult,
   Delegation,
   DesktopView,
   Draft,
+  EffectiveRule,
+  Face,
   Group,
   GroupItem,
   GroupItemsPage,
+  GroupMemberModel,
   GroupSummary,
   HobEvent,
   ImageKeyView,
   ImageSettings,
   ImageTestResult,
+  InheritedGroupModel,
   Item,
   Job,
   JobFilesView,
@@ -24,10 +35,14 @@ import type {
   LoreTestResult,
   MemoryConfig,
   MemoryProvider,
+  ModelPick,
   Profile,
   Routine,
   RoutineRun,
   Rule,
+  RuleOverrides,
+  TopicConfigView,
+  TopicOverrides,
   ThinkingLevelMapSetting,
   ModelsView,
   ModelThinkingView,
@@ -58,25 +73,90 @@ import agyCliIcon from "./mock-plugins/agy-cli.svg?url";
 import emailManifest from "./mock-plugins/email.json";
 import { defaultSearch } from "../../shared/search.ts";
 import { knowledgeGroup, type KnowledgeCollection, type KnowledgeEntry } from "../../shared/knowledge.ts";
-import type { PluginLoginView, PluginView } from "../../shared/types.ts";
+import type { PluginLoginView, PluginUpdate, PluginView } from "../../shared/types.ts";
 import type { AssistantSkill } from "../../shared/skills.ts";
 import { ApiError, type HobApi } from "./api.ts";
 import { currentLocale } from "../../shared/i18n.ts";
+import { allowAlwaysRuleText, matchesRememberRule } from "../../shared/rules.ts";
+import { formatConversationMarkdown, itemsToExportMessages, safeExportFilename } from "../../shared/export-markdown.ts";
 import { normalizeThinkingMap, thinkingPlan } from "../../shared/thinking.ts";
-import { GALLERY, galleryRecords } from "./mock-cards-gallery.ts";
+import { newerPluginVersion } from "../../shared/plugin-version.ts";
+import { ANIMALS_PIXEL_SERIES, contrastRatio, eyeBackgroundOf, eyeReach, isAvatarSeriesId, type AvatarCastDesign, type AvatarSeries, type GeneratedAvatarCharacter, type ImageAvatarCharacter, type PixelAvatarCharacter } from "../../shared/avatar-series.ts";
+import { MOCK_GEN_ART } from "./mock-avatar-gen-art.ts";
+import { MOCK_MONSTER_CHARACTERS, MOCK_MONSTER_SERIES, MOCK_ROBOT_CHARACTERS, MOCK_ROBOT_SERIES } from "./mock-design-297.ts";
+import { ANIMALS_CAST } from "../../shared/avatar-cast.ts";
+import { avatarStyleById } from "../../shared/avatar-styles.ts";
+import { faceById } from "../../shared/faces.ts";
+import { parseSprite } from "../../shared/sprites.ts";
+import type { AvatarRole } from "../../shared/avatar-roles.ts";
+import { DOC_REPORT_CARD, GALLERY, galleryRecords } from "./mock-cards-gallery.ts";
 
-const mockUpdate: UpdateCheck = { status: "available", latest: "1.19.0" };
+const mockUpdate: UpdateCheck = { status: "available", latest: "1.23.0" };
 
-export type SceneId = "cards-demo" | "cards-gallery" | "cards-gallery-dark" | "ask-cards-single" | "ask-cards-multi" | "ask-cards-multi-answered" | "ask-cards-job" | "ask-cards-mobile" | "ask-cards-dark" | "login-cards" | "plugin-demo" | "tool-login-signed-out" | "tool-login-device" | "tool-login-signed-in" | "tool-login-optional" | "provider-demo" | "provider-install-progress" | "provider-install-done" | "provider-errors" | "provider-login-device" | "provider-login-web" | "provider-login-paste" | "provider-login-apikey" | "provider-login-cli" | "provider-update-confirm" | "vault" | "vault-empty" | "g-owns" | "g-owns-dark" | "readme-chat" | "readme-cards" | "readme-interactive-cards" | "readme-plugins" | "readme-desktop" | "readme-knowledge" | "readme-profile" | "readme-group-now" | "readme-mobile-list" | "readme-mobile-chat" | "readme-mobile-todos" | "image" | "act-demo" | "act-think" | "act-tool" | "act-dark" | "act-home" | "boot" | "bubbles" | "bubbles-dark" | "card-130" | "card-130-dark" | "job-after" | "job-after-dark" | "routine-check-dark" | "routine-once" | "routine-once-dark" | "routine-once-list" | "ask-rounds" | "ask-rounds-answered" | "ask-rounds-group" | "ask-rounds-dark" | "ask-rounds-mobile" | "s1" | "home-attention" | "s2" | "s3" | "s4" | "s6" | "mlist" | "mchat" | "d-running" | "d-waiting" | "d-done" | "d-dark" | "d-source" | "d-mobile" | "h-hob" | "h-dark" | "h-source" | "h-settings" | "h-mobile" | "g-chat" | "g-mention" | "g-mobile" | "g-dark" | "g-team" | "todo-chat" | "todo-topic" | "todo-job" | "topics" | "topics-plain" | "read-receipt" | "read-receipt-hub" | "read-receipt-chat" | "workspace-cwd" | "workspace-cwd-dark" | "group-reply-all" | "group-reply-all-dark";
+/** 演示里「让模型写」会给每个助手选的标志物（现编，换不同领域）；主助手没有标志物，不走这里。 */
+const MOCK_LOOKS: Record<string, string> = {
+  default: "小徽章",
+  page: "一页纸",
+  house: "小相框",
+  server: "小螺丝刀",
+  bird: "小望远镜",
+  coin: "小算盘",
+};
+
+/**
+ * 自己做的演示头像（现编）：一个举着小望远镜的（两个助手共用一个），一个手里拿着小照片的。
+ * 预设头像是火苗里那三十个，在前端代码里（shared/faces.ts），不在演示数据里。
+ */
+const MOCK_FACES: Face[] = [
+  { id: "f-scope1", name: "小望远镜", preset: false, emblem: "小望远镜", emblemBy: "user", flame: "bird", createdBy: "bird" },
+  {
+    id: "f-photo1",
+    name: "小照片",
+    preset: false,
+    createdBy: "house",
+    flame: {
+      art: [
+        "................", "................", "................", "................", "................",
+        "................", "................", "................", "................",
+        "..........kkkkk.", "..........kwwwk.", "..........kwrwk.", "..........kwrwk.", "..........kwwwk.", "..........kkkkk.",
+        "................",
+      ],
+      pal: { w: "#fff3d6", r: "#ff8a00" },
+      dx: 0,
+    },
+  },
+  // 没人在用的一个：演示头像格子上的删除入口
+  { id: "f-flag01", name: "小旗子", preset: false, flame: "rocket", createdBy: "hob" },
+];
+
+/**
+ * 302 演示用的一套选角：原创世界「旧收音机里的小机器人」，角色、动作都是现编的，不写用户自己的环境。
+ * 图用现有的扁平动物图标代替，页面上标「演示」。
+ */
+const CAST_WORLD = "一群住在旧收音机里的小机器人，各有各的岗位";
+const CAST_ROLES: AvatarRole[] = [
+  { face: "hob", name: "铁皮队长", subject: "a rounded tin robot captain with a dented chest plate and one antenna", action: "standing straight with both hands behind its back", emblem: false },
+  { face: "page", name: "纸卷打字机", subject: "a cream typewriter robot with a paper roll curling out of its back", action: "typing on tiny brass keys with a paper roll in its mouth", emblem: true },
+  { face: "server", name: "机柜看门人", subject: "a tall slate server-rack robot with blinking status lights", action: "dragging a wrench that is far too big for it", emblem: true },
+  { face: "f-scope1", name: "天线小哨兵", subject: "a small teal robot with a dish antenna for a head", action: "turning its dish toward a tiny floating radio wave", emblem: true },
+];
+
+export type SceneId = "cards-demo" | "cards-gallery" | "cards-gallery-dark" | "cards-doc" | "cards-doc-dark" | "ask-cards-single" | "ask-cards-multi" | "ask-cards-multi-answered" | "ask-cards-job" | "ask-cards-mobile" | "ask-cards-dark" | "login-cards" | "plugin-demo" | "tool-login-signed-out" | "tool-login-device" | "tool-login-signed-in" | "tool-login-optional" | "provider-demo" | "provider-install-progress" | "provider-install-done" | "provider-errors" | "provider-login-device" | "provider-login-web" | "provider-login-paste" | "provider-login-apikey" | "provider-login-cli" | "provider-update-confirm" | "vault" | "vault-empty" | "g-owns" | "g-owns-dark" | "topic-panel" | "readme-chat" | "readme-cards" | "readme-interactive-cards" | "readme-plugins" | "readme-desktop" | "readme-knowledge" | "readme-profile" | "readme-group-now" | "readme-mobile-list" | "readme-mobile-chat" | "readme-mobile-todos" | "image" | "act-demo" | "act-think" | "act-tool" | "act-dark" | "act-home" | "boot" | "bubbles" | "bubbles-dark" | "code-highlight" | "code-highlight-dark" | "card-130" | "card-130-dark" | "job-after" | "job-after-dark" | "routine-check-dark" | "routine-once" | "routine-once-dark" | "routine-once-list" | "ask-rounds" | "ask-rounds-answered" | "ask-rounds-group" | "ask-rounds-dark" | "ask-rounds-mobile" | "s1" | "home-attention" | "s2" | "s3" | "s4" | "s6" | "mlist" | "mchat" | "d-running" | "d-waiting" | "d-done" | "d-dark" | "d-source" | "d-mobile" | "h-hob" | "h-dark" | "h-source" | "h-settings" | "h-mobile" | "g-chat" | "g-mention" | "g-mobile" | "g-dark" | "g-team" | "todo-chat" | "todo-topic" | "todo-job" | "topics" | "topics-plain" | "read-receipt" | "read-receipt-hub" | "read-receipt-chat" | "workspace-cwd" | "workspace-cwd-dark" | "group-reply-all" | "group-reply-all-dark" | "assistant-topics" | "assistant-topics-dark" | "assistant-topics-main" | "assistant-topics-new" | "assistant-topics-closed" | "assistant-topics-home" | "assistant-topics-rules" | "assistant-topics-models" | "assistant-topics-settings" | "assistant-topics-single-settings" | "assistant-topics-draft" | "avatar-gallery" | "avatar-gallery-dark" | "avatar-home" | "avatar-home-dark" | "avatar-group" | "avatar-group-dark" | "avatar-mobile" | "avatar-clay" | "avatar-pixel" | "avatar-nogen"
+  // 302：新的头像设计流程，停在第一步、看选角、定基准、全家福
+  // 321：主动联系（主对话里一条主动消息、定时列表里的跟进标记）
+  | "cast-new" | "cast-review" | "cast-base" | "cast-lineup"
+  | "proactive" | "proactive-mobile" | "proactive-routines";
 
 /** 每个截图场景对应的界面状态（选中哪个助手或群、右栏开什么）。 */
 export const SCENE_UI: Record<
   SceneId,
-  { sel: string | null; gsel?: string | null; panel: string; collapsed: boolean; dark: boolean; mobile: "list" | "chat"; text?: string }
+  { sel: string | null; gsel?: string | null; tsel?: string | null; newTopic?: boolean; sideHome?: boolean; panel: string; collapsed: boolean; dark: boolean; mobile: "list" | "topics" | "chat"; text?: string }
 > = {
   "cards-demo": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "cards-gallery": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
   "cards-gallery-dark": { sel: "hob", panel: "now", collapsed: true, dark: true, mobile: "chat" },
+  "cards-doc": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-doc-dark": { sel: "hob", panel: "now", collapsed: true, dark: true, mobile: "chat" },
   "ask-cards-single": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "ask-cards-multi": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "ask-cards-multi-answered": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
@@ -121,6 +201,8 @@ export const SCENE_UI: Record<
   boot: { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "list" },
   bubbles: { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "bubbles-dark": { sel: "hob", panel: "now", collapsed: false, dark: true, mobile: "chat" },
+  "code-highlight": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "code-highlight-dark": { sel: "hob", panel: "now", collapsed: false, dark: true, mobile: "chat" },
   "card-130": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "card-130-dark": { sel: "hob", panel: "now", collapsed: false, dark: true, mobile: "chat" },
   "job-after": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
@@ -129,6 +211,9 @@ export const SCENE_UI: Record<
   "routine-once": { sel: "hob", panel: "routine:r-pay-rent", collapsed: false, dark: false, mobile: "chat" },
   "routine-once-dark": { sel: "hob", panel: "routine:r-watch-files", collapsed: false, dark: true, mobile: "chat" },
   "routine-once-list": { sel: "hob", panel: "routines", collapsed: false, dark: false, mobile: "chat" },
+  "proactive": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "proactive-mobile": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "proactive-routines": { sel: "hob", panel: "routines", collapsed: false, dark: false, mobile: "chat" },
   "ask-rounds": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "ask-rounds-answered": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "ask-rounds-group": { sel: null, gsel: "g-home", panel: "now", collapsed: false, dark: false, mobile: "chat" },
@@ -160,6 +245,7 @@ export const SCENE_UI: Record<
   "g-dark": { sel: null, gsel: "g-home", panel: "now", collapsed: false, dark: true, mobile: "chat" },
   "g-owns-dark": { sel: null, gsel: "g-dev", panel: "now", collapsed: false, dark: true, mobile: "chat" },
   "g-owns": { sel: null, gsel: "g-dev", panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "topic-panel": { sel: null, gsel: "t-p3-a", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "g-team": { sel: null, gsel: "g-dev", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   // 待办：单聊里一份在做、话题里一份在做、一张带进度的任务卡
   "todo-chat": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
@@ -177,6 +263,36 @@ export const SCENE_UI: Record<
   // 全员回应群演示（票 266）：用户没点名提问，群主回了，一个成员补充，另一个成员只挂 👀
   "group-reply-all": { sel: null, gsel: "g-advisors", panel: "now", collapsed: false, dark: false, mobile: "chat" },
   "group-reply-all-dark": { sel: null, gsel: "g-advisors", panel: "now", collapsed: false, dark: true, mobile: "chat" },
+  // 助手多话题（票 G / 票 H）：二级页 + 话题对话 / 主对话 / 新话题空白页 / 已关闭话题 / 首页汇总 / 右栏规则与模型 / 设置与草稿卡
+  "assistant-topics": { sel: "planner", tsel: "tp-move", sideHome: false, panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-dark": { sel: "planner", tsel: "tp-move", sideHome: false, panel: "now", collapsed: false, dark: true, mobile: "chat" },
+  "assistant-topics-main": { sel: "planner", tsel: null, sideHome: false, panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-new": { sel: "planner", tsel: null, newTopic: true, sideHome: false, panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-closed": { sel: "planner", tsel: "tp-reno", sideHome: false, panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-home": { sel: null, sideHome: true, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  "assistant-topics-rules": { sel: "planner", tsel: "tp-move", sideHome: false, panel: "topicRules", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-models": { sel: "planner", tsel: "tp-move", sideHome: false, panel: "topicModels", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-settings": { sel: "planner", tsel: null, sideHome: false, panel: "assistant", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-single-settings": { sel: "house", tsel: null, sideHome: true, panel: "assistant", collapsed: false, dark: false, mobile: "chat" },
+  "assistant-topics-draft": { sel: "hob", tsel: null, sideHome: true, panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  // 票 293：动物系列下的画廊、首页、群对话和手机首页
+  "avatar-gallery": { sel: "hob", panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "avatar-gallery-dark": { sel: "hob", panel: "now", collapsed: false, dark: true, mobile: "chat" },
+  "avatar-home": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  "avatar-home-dark": { sel: null, panel: "now", collapsed: false, dark: true, mobile: "list" },
+  "avatar-group": { sel: null, gsel: "g-home", panel: "now", collapsed: false, dark: false, mobile: "chat" },
+  "avatar-group-dark": { sel: null, gsel: "g-home", panel: "now", collapsed: false, dark: true, mobile: "chat" },
+  "avatar-mobile": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  // 同一个主题的另外两种画风，用来看切换后的效果
+  "avatar-clay": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  "avatar-pixel": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  // 头像系列详情页：图像生成没配置时按钮换成说明
+  "avatar-nogen": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  // 302：新的头像设计流程（表单、看选角、定基准、全家福）；手机版另截第一步和看选角
+  "cast-new": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  "cast-review": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  "cast-base": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  "cast-lineup": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
 };
 
 const uid = (() => {
@@ -270,7 +386,7 @@ export function desktopMockScene(): DesktopScene {
 }
 
 const DESKTOP_HEALTH = {
-  version: "1.18.0",
+  version: "1.22.0",
   display: { width: 1280, height: 800 },
   screens: [{ id: "hob", running: true, browserRunning: true, viewers: 0, lastActiveAt: null }],
 };
@@ -284,6 +400,7 @@ const DESKTOP_VIEWS: Record<DesktopScene, DesktopView> = {
 
 interface Db {
   assistants: AssistantSummary[];
+  assistantTopics: AssistantTopicSummary[];
   groups: GroupSummary[];
   groupItems: Record<string, GroupItem[]>;
   items: Record<string, Item[]>;
@@ -297,6 +414,10 @@ interface Db {
   worklog: Record<string, WorklogEntry[]>;
   settings: Bootstrap["settings"];
   cards: Record<string, CardRecord>;
+  /** 头像系列详情页的演示数据：一个生成的角色，三张进度卡（正在检查、重画一次后完成、三次都失败） */
+  avatars: AvatarGenView;
+  /** 自己做的头像（预设头像在前端代码里）；演示里有一个两个助手共用 */
+  faces: Face[];
 }
 
 /**
@@ -323,11 +444,310 @@ function hobTaskActivity(L: Say): Job["activity"] {
   ];
 }
 
+/**
+ * 头像系列详情页的演示数据：像素动物系列下两个生成好的角色和四张进度卡。
+ * 原图是真实评测出的图（web/public/mock/avatar-gen/，透明背景），主体和短名照那时的写；
+ * 规整后的网格在 mock-avatar-gen-art.ts（用同一套规整脚本从这些图算出来的）。
+ */
+function mockAvatarGen(current: string, scene: SceneId, assistants: AssistantSummary[]): AvatarGenView {
+  const img = (file: string) => ({ path: `/mock/avatar-gen/${file}.png`, width: 1024, height: 1024 });
+  /** 一个助手在这一套里指向的头像：演示数据里的生成图都按它带上 face。 */
+  const faceOf = (assistantId: string) => parseSprite(assistants.find((entry) => entry.id === assistantId)?.sprite ?? "")?.face ?? assistantId;
+  /** 演示用的选角行：长什么样、动作、带不带标志物。 */
+  const roleOf = (face: string, name: string, subject: string): AvatarRole => ({ face, name, subject, action: "", emblem: false });
+  const passChecks = (eyeRows: string, reach: string, colors: number, box: string, ratio: string): AvatarGenCheck[] => [
+    { key: "eyes", ok: true, text: `找到一对 2×2 眼睛（第 ${eyeRows} 行，深色眼睛）` },
+    { key: "eyeReach", ok: true, text: `眼睛四个方向能动：${reach}` },
+    { key: "colors", ok: true, text: `颜色 ${colors} 种（含描边，上限 9）` },
+    { key: "frame", ok: true, text: `头的外框 ${box} 格，在圆框里` },
+    { key: "contrast", ok: true, text: `浅色底、深色底上都看得清，眼睛和眼睛底色对比 ${ratio}:1` },
+    { key: "format", ok: true, text: "通过系列格式校验" },
+  ];
+  const eyeBlocked = (dirs: string): AvatarGenCheck[] => [
+    { key: "eyes", ok: true, text: "找到一对 2×2 眼睛（第 18、19 行，深色眼睛）" },
+    { key: "eyeReach", ok: false, text: `眼睛能动的地方太少：${dirs}。眼睛四周要留出空白的脸，鼻子、嘴离眼睛下面至少 3 行，眼睛离描边至少 3 格` },
+    { key: "colors", ok: true, text: "颜色 7 种（含描边，上限 9）" },
+    { key: "frame", ok: true, text: "头的外框 33×33 格，在圆框里" },
+    { key: "contrast", ok: true, text: "浅色底、深色底上都看得清，眼睛和眼睛底色对比 7.2:1" },
+    { key: "format", ok: false, text: "系列格式校验不通过：眼睛能动的地方太少：只有 1 个方向能挪（至少 2 个），往左、往右、往下都不行，眼睛动画会贴到鼻子、嘴或描边；把眼睛挪到脸中间的空地，或给眼睛四周多留几格" },
+  ];
+  const passed = (n: number, file: string, art: PixelAvatarResult, eyeRows: string, reach: string, colors: number, box: string, ratio: string): AvatarGenAttempt => ({ n, image: img(file), result: art, checks: passChecks(eyeRows, reach, colors, box, ratio) });
+  const now = Date.now();
+  const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+  const BULL = "A muscular brown bull in a tiny whistle, pixel animal avatar";
+  const BEAVER = "A small brown beaver with a tiny tool belt and wrench";
+  const OWL = "A small brown owl wearing tiny round glasses, holding a little open book";
+  const runs: AvatarGenRun[] = [
+    // 正在生成：停在检查这一步
+    {
+      id: "gen-runing",
+      seriesId: "animals-pixel",
+      face: faceOf("house"),
+      assistantId: "house",
+      assistantName: "家里 NAS",
+      status: "running",
+      step: "check",
+      role: roleOf(faceOf("house"), "灰雀", "A small gray songbird wearing tiny headphones, pixel animal avatar"),
+      attempts: [{ n: 1, image: img("music-1-pass"), result: MOCK_GEN_ART.songbird }],
+      startedAt: at(1),
+    },
+    // 第一次头贴边，第二次通过
+    {
+      id: "gen-done01",
+      seriesId: "animals-pixel",
+      face: faceOf("leaf"),
+      assistantId: "leaf",
+      assistantName: "健身",
+      status: "done",
+      role: roleOf(faceOf("leaf"), "壮牛", BULL),
+      attempts: [
+        { n: 1, image: img("fitness-2-pass"), result: MOCK_GEN_ART.bull, checks: passChecks("18、19", "左右 2.1/2.1 格，上下 1.24/1.24 格", 5, "32×35", "7.2").map((check) => check.key === "frame" ? { key: "frame", ok: false, text: "头贴到了图片边缘，可能被裁掉了：主体四周要留出空白的背景，头只占格子宽度的 85% 左右" } : check) },
+        passed(2, "fitness-2-pass", MOCK_GEN_ART.bull, "18、19", "左右 2.1/2.1 格，上下 1.24/1.24 格", 5, "32×35", "7.2"),
+      ],
+      characterId: "gen-done01",
+      startedAt: at(9),
+      endedAt: at(6),
+    },
+    // 前两次眼睛被帽檐围住，第三次换了这个外观
+    {
+      id: "gen-switch1",
+      seriesId: "animals-pixel",
+      face: faceOf("coin"),
+      assistantId: "coin",
+      assistantName: "记账",
+      status: "done",
+      role: roleOf(faceOf("coin"), "工具海狸", BEAVER),
+      attempts: [
+        { n: 1, image: img("taxes-1-fail"), result: MOCK_GEN_ART.visorBeaver, checks: eyeBlocked("往左只能挪 0 格，往右只能挪 0 格，往下只能挪 0 格") },
+        { n: 2, image: img("taxes-1-fail"), result: MOCK_GEN_ART.visorBeaver, checks: eyeBlocked("往左只能挪 0 格，往右只能挪 0 格，往下只能挪 0 格") },
+        passed(3, "repair-2-pass", MOCK_GEN_ART.beaver, "18、19", "左右 1.9/1.9 格，上下 1.1/1.1 格", 6, "31×30", "6.8"),
+      ],
+      characterId: "gen-switch1",
+      startedAt: at(22),
+      endedAt: at(15),
+    },
+    // 前两次眼镜挡住眼睛，第三次还是戴眼镜、还画得太满
+    {
+      id: "gen-fail01",
+      seriesId: "animals-pixel",
+      face: faceOf("book"),
+      assistantId: "book",
+      assistantName: "读书",
+      status: "failed",
+      role: roleOf(faceOf("book"), "眼镜鸮", OWL),
+      attempts: [
+        { n: 1, image: img("translator-1-fail"), result: MOCK_GEN_ART.glassesParrot, checks: eyeBlocked("往左只能挪 0 格，往右只能挪 0 格，往上只能挪 0 格") },
+        { n: 2, image: img("translator-1-fail"), result: MOCK_GEN_ART.glassesParrot, checks: eyeBlocked("往左只能挪 0 格，往右只能挪 0 格，往上只能挪 0 格") },
+        { n: 3, image: img("reading-1-fail"), error: "规整后的网格 36×37 超过了 36×36：格子量错了，或者主体画得太满", checks: [{ key: "eyes", ok: false, text: "规整后的网格 36×37 超过了 36×36：格子量错了，或者主体画得太满" }] },
+      ],
+      error: "3 次都没通过检查：规整后的网格 36×37 超过了 36×36：格子量错了，或者主体画得太满",
+      startedAt: at(40),
+      endedAt: at(31),
+    },
+  ];
+  const character = (id: string, name: string, art: PixelAvatarResult, defaultColor: PixelAvatarCharacter["defaultColor"]): PixelAvatarCharacter => ({ id, name, keywords: [], defaultColor, art: art.art, pal: art.pal, eyeBg: art.eyeBg, ...(art.eyeColor ? { eyeColor: art.eyeColor } : {}) });
+
+  // 297：真实模型 + 真实生图跑出来的两套「自己设计」的系列（数据在 mock-design-297.ts），加一套插件装的。
+  // 像素「圆脸机器人」是设计中的那套：Hob 第三次才过（前两次网格超出 36×36），健身第一次贴边、第二次通过；
+  // 读书点了一次重画（正在检查），旅行重画三次没过（失败）——四个角色都是真图，名字、过程照当时的写。
+  const ROBOTS: AvatarSeries = { ...MOCK_ROBOT_SERIES, characters: [] };
+  const MONSTERS: AvatarSeries = { ...MOCK_MONSTER_SERIES, characters: [] };
+  const forest: AvatarSeries = { ...ANIMALS_PIXEL_SERIES, id: "forest-pack/forest", name: "森林小队", style: undefined, characters: ANIMALS_PIXEL_SERIES.characters.filter((c) => ["lion", "cat", "owl", "fox", "rabbit", "bear"].includes(c.id)), origin: { source: "plugin", pluginId: "forest-pack", pluginName: "森林头像包" } };
+  // 评测时是四个临时建的助手（hob / fitness / reading / travel），演示数据里对应 Hob、健身、读书、旅行助手
+  const OWNER: Record<string, string> = { hob: "hob", fitness: "leaf", reading: "book", travel: "travel" };
+  const robotCharacters = MOCK_ROBOT_CHARACTERS.map((entry) => ({ ...entry, face: faceOf(OWNER[(entry as { owner?: string }).owner ?? ""] ?? (entry as { owner?: string }).owner ?? "") }));
+  const monsterCharacters = MOCK_MONSTER_CHARACTERS.map((entry) => ({ ...entry, face: faceOf(OWNER[(entry as { owner?: string }).owner ?? ""] ?? (entry as { owner?: string }).owner ?? "") }));
+  const robotById = (owner: string) => robotCharacters.find((entry) => entry.face === faceOf(owner))!;
+
+  /** 像素角色的出图预览（放大 12 倍的 png，演示目录里就是真实跑出来的那张）。 */
+  const robotImage = (id: string) => ({ path: `/mock/design-297/robot/${id}.png`, width: 432, height: 432 });
+  /** 规整后的结果：直接从真实网格数据算。 */
+  const robotResult = (entry: GeneratedAvatarCharacter): PixelAvatarResult => {
+    const c = entry.character as PixelAvatarCharacter;
+    return { kind: "pixel", art: c.art, pal: c.pal, ...(c.eyeBg ? { eyeBg: c.eyeBg } : {}), ...(c.eyeColor ? { eyeColor: c.eyeColor } : {}), ink: (ROBOTS as { ink: string }).ink };
+  };
+  /** 通过的检查：眼睛、四个方向能挪多少、颜色数、外框、对比度、系列校验，都从真实网格算。 */
+  const robotChecks = (entry: GeneratedAvatarCharacter): AvatarGenCheck[] => {
+    const c = entry.character as PixelAvatarCharacter;
+    const eyeBg = eyeBackgroundOf(c.art, c.eyeBg);
+    const reach = eyeReach(c.art, eyeBg, c.art.length / 16);
+    const eyeRows = c.art.map((row, y) => (row.includes("e") ? y + 1 : 0)).filter((y) => y > 0);
+    const fmt = (v: number) => (Math.round(v * 100) / 100).toString();
+    let x0 = c.art.length, y0 = c.art.length, x1 = 0, y1 = 0;
+    c.art.forEach((row, y) => [...row].forEach((ch, x) => { if (ch !== ".") { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1); } }));
+    const ink = (ROBOTS as { ink: string }).ink;
+    const ratio = contrastRatio(c.eyeColor ?? ink, c.pal[eyeBg] ?? ink);
+    return [
+      { key: "eyes", ok: true, text: `找到一对 2×2 眼睛（第 ${eyeRows.join("、")} 行，深色眼睛）` },
+      { key: "eyeReach", ok: true, text: `眼睛四个方向能动：左右 ${fmt(reach.l)}/${fmt(reach.r)} 格，上下 ${fmt(reach.u)}/${fmt(reach.d)} 格` },
+      { key: "colors", ok: true, text: `颜色 ${Object.keys(c.pal).length + 1} 种（含描边，上限 9）` },
+      { key: "frame", ok: true, text: `头的外框 ${x1 - x0}×${y1 - y0} 格，在圆框里` },
+      { key: "contrast", ok: true, text: `浅色底、深色底上都看得清，眼睛和眼睛底色对比 ${ratio.toFixed(1)}:1` },
+      { key: "format", ok: true, text: "通过系列格式校验" },
+    ];
+  };
+  const gridFail = (n: number, entry: GeneratedAvatarCharacter, grid: string): AvatarGenAttempt => ({
+    n,
+    image: robotImage(entry.id),
+    error: `规整后的网格 ${grid} 超过了 36×36：格子量错了，或者主体画得太满`,
+    checks: [{ key: "eyes", ok: false, text: `规整后的网格 ${grid} 超过了 36×36：格子量错了，或者主体画得太满` }],
+  });
+  const robotPassed = (n: number, entry: GeneratedAvatarCharacter): AvatarGenAttempt => ({ n, image: robotImage(entry.id), result: robotResult(entry), checks: robotChecks(entry) });
+  /** 规整出来了，但头贴到了图片边缘（真实跑的时候健身第一次就是这样）：结果有，检查里 frame 没过。 */
+  const frameFail = (n: number, entry: GeneratedAvatarCharacter): AvatarGenAttempt => ({
+    n,
+    image: robotImage(entry.id),
+    result: robotResult(entry),
+    checks: robotChecks(entry).map((check) => check.key === "frame" ? { key: "frame", ok: false, text: "头贴到了图片边缘，可能被裁掉了：主体四周要留出空白的背景，头只占格子宽度的 85% 左右" } : check),
+  });
+  const hobRobot = robotById("hob");
+  const fitnessRobot = robotById("leaf");
+  const readingRobot = robotById("book");
+  const travelRobot = robotById("travel");
+  const designRuns: AvatarGenRun[] = [
+    // Hob：前两次网格超出 36×36，第三次才过
+    { id: hobRobot.id, seriesId: ROBOTS.id, face: hobRobot.face, assistantId: "hob", assistantName: "Hob", status: "done", role: roleOf(hobRobot.face, hobRobot.character.name, hobRobot.subject), attempts: [gridFail(1, hobRobot, "34×37"), gridFail(2, hobRobot, "38×41"), robotPassed(3, hobRobot)], characterId: hobRobot.id, auto: true, startedAt: at(26), endedAt: at(22) },
+    // 健身：第一次头贴边，第二次通过
+    { id: fitnessRobot.id, seriesId: ROBOTS.id, face: fitnessRobot.face, assistantId: "leaf", assistantName: "健身", status: "done", role: roleOf(fitnessRobot.face, fitnessRobot.character.name, fitnessRobot.subject), attempts: [frameFail(1, fitnessRobot), robotPassed(2, fitnessRobot)], characterId: fitnessRobot.id, auto: true, startedAt: at(20), endedAt: at(16) },
+    // 读书：第一次网格超出，第二次通过（图已经生成）
+    { id: readingRobot.id, seriesId: ROBOTS.id, face: readingRobot.face, assistantId: "book", assistantName: "读书", status: "done", role: roleOf(readingRobot.face, readingRobot.character.name, readingRobot.subject), attempts: [gridFail(1, readingRobot, "37×39"), robotPassed(2, readingRobot)], characterId: readingRobot.id, auto: true, startedAt: at(14), endedAt: at(11) },
+    // 旅行：一次就过了
+    { id: travelRobot.id, seriesId: ROBOTS.id, face: travelRobot.face, assistantId: "travel", assistantName: "旅行助手", status: "done", role: roleOf(travelRobot.face, travelRobot.character.name, travelRobot.subject), attempts: [robotPassed(1, travelRobot)], characterId: travelRobot.id, auto: true, startedAt: at(9), endedAt: at(7) },
+    // 读书点了一次重画：停在检查这一步（上一次的图还在）
+    { id: "gen-redraw1", seriesId: ROBOTS.id, face: readingRobot.face, assistantId: "book", assistantName: "读书", status: "running", step: "check", role: roleOf(readingRobot.face, readingRobot.character.name, readingRobot.subject), attempts: [{ n: 1, image: robotImage(readingRobot.id), result: robotResult(readingRobot) }], auto: true, startedAt: at(2) },
+    // 旅行重画了三次都没过（第一次网格超出，第三次头贴边）
+    { id: "gen-redraw2", seriesId: ROBOTS.id, face: travelRobot.face, assistantId: "travel", assistantName: "旅行助手", status: "failed", role: roleOf(travelRobot.face, travelRobot.character.name, travelRobot.subject), attempts: [gridFail(1, travelRobot, "34×37"), gridFail(2, travelRobot, "38×41"), frameFail(3, travelRobot)], error: "3 次都没通过检查：头贴到了图片边缘，可能被裁掉了：主体四周要留出空白的背景，头只占格子宽度的 85% 左右", auto: true, startedAt: at(1), endedAt: at(0) },
+  ];
+
+  // 298：用「沿用动物」做出来的两套（演示：图先用扁平插画那套的，不是真的水彩 / 水墨）。
+  // 「水彩动物（演示）」已经画完整套进了画廊；「水墨动物」停在看样图：狮子、猫画好，狗在画，狐狸三次没过。
+  const castCharacter = (id: string, src: string) => {
+    const c = ANIMALS_CAST.characters.find((entry) => entry.id === id)!;
+    return { id: c.id, name: c.name, nameEn: c.nameEn, keywords: c.keywords, src };
+  };
+  const flat = (id: string) => `/avatars/animals-flat/${id}.webp`;
+  const WATERCOLOR: AvatarSeries = {
+    id: "user-wca012", name: "水彩动物（演示）", kind: "image", hob: ANIMALS_CAST.hob, supportsProps: false, cast: ANIMALS_CAST.id, origin: { source: "user" },
+    design: { status: "ready", description: "水彩绘本的感觉，柔和一点，纸张纹理", refs: [], createdAt: at(60 * 24 * 3) },
+    characters: ANIMALS_CAST.characters.map((c) => castCharacter(c.id, flat(c.id))),
+    background: "#ff00ff",
+    castDesign: { world: "一群可爱的动物，每个助手是其中一种动物，按职责挑一种最贴切的。", style: "Soft watercolor washes, faint pencil outlines, paper texture, gentle warm light.", base: ANIMALS_CAST.hob, emblem: true },
+  };
+  const INK: AvatarSeries = {
+    ...WATERCOLOR,
+    id: "user-ink034",
+    name: "水墨动物",
+    design: { status: "draft", description: "水墨淡彩，留白多一点，淡淡的", refs: [], createdAt: at(40) },
+    characters: ["lion", "cat"].map((c) => castCharacter(c, flat(c))),
+    castDesign: { ...(WATERCOLOR.castDesign as AvatarCastDesign), style: "Light ink outlines, lots of white space, a touch of pale color." },
+  };
+  const castOfRun = (id: string) => ANIMALS_CAST.characters.find((c) => c.id === id)!;
+  /** 角色表里这个角色对应哪个预设头像（顺序和职责位一致：主助手的狮子是 hob，猫是 page，狗是 calendar，狐狸是 rocket）。 */
+  const castFaceOfRun = (id: string) => ({ lion: "hob", cat: "page", dog: "calendar", fox: "rocket" })[id] as string;
+  const inkImage = (id: string) => ({ path: flat(id), width: 1024, height: 1024 });
+  const inkChecks: AvatarGenCheck[] = [{ key: "frame", ok: true, text: "主体居中缩放进 256×256 的圆" }, { key: "format", ok: true, text: "通过系列格式校验" }];
+  const inkRun = (characterId: string, status: "done" | "running" | "failed", attempts: AvatarGenAttempt[], extra: Partial<AvatarGenRun> = {}): AvatarGenRun => ({
+    id: `gen-ink${characterId}`, seriesId: INK.id, face: castFaceOfRun(characterId), assistantId: "", assistantName: castOfRun(characterId).name, role: roleOf(castFaceOfRun(characterId), castOfRun(characterId).name, castOfRun(characterId).subject),
+    status, attempts, auto: true, startedAt: at(0), ...extra,
+  });
+  const castRuns: AvatarGenRun[] = [
+    inkRun("lion", "done", [{ n: 1, image: inkImage("lion"), result: { kind: "image", src: flat("lion") }, checks: inkChecks }], { characterId: "lion", step: undefined, startedAt: at(38), endedAt: at(37) }),
+    inkRun("cat", "done", [{ n: 1, image: inkImage("cat"), result: { kind: "image", src: flat("cat") }, checks: inkChecks }], { characterId: "cat", step: undefined, startedAt: at(36), endedAt: at(35) }),
+    // 狗：正在出图
+    inkRun("dog", "running", [{ n: 1 }], { step: "image", startedAt: at(1) }),
+    // 狐狸：三次主体都太小
+    inkRun("fox", "failed", [1, 2, 3].map((n) => ({ n, image: inkImage("fox"), result: { kind: "image", src: flat("fox") }, checks: [{ key: "frame", ok: false, text: "主体太小（原图里只占 312 像素）：头画大一点，占满画面的 80% 左右" }, inkChecks[1]!] })), { error: "3 次都没通过检查：主体太小（原图里只占 312 像素）：头画大一点，占满画面的 80% 左右", startedAt: at(34), endedAt: at(30) }),
+  ];
+  // 302：新的设计流程演示（300 行）——角色、动作现编，图用现有的扁平动物图标代替（演示）。
+  // 三个场景分别停在看选角、定基准、全家福。
+  const castScene = scene === "cast-new" || scene === "cast-review" || scene === "cast-base" || scene === "cast-lineup";
+  // 每个角色一张演示图（现有的扁平动物），character 是图片系列的角色
+  const castArt = (role: AvatarRole, animal: string, id: string): ImageAvatarCharacter => ({ id, name: role.name, keywords: [], src: `/avatars/animals-flat/${animal}.webp` });
+  const castStyle = avatarStyleById("flat")!;
+  const castSeriesId = "user-cast302";
+  const castEntries = CAST_ROLES.map((role, index) => ({ id: `gen-cast${index + 1}`, seriesId: castSeriesId, face: role.face, createdAt: at(20), subject: role.subject, character: castArt(role, ["lion", "dog", "bear", "owl"][index]!, `gen-cast${index + 1}`) }));
+  const castEntry = (characterId: string) => castEntries.find((entry) => entry.id === characterId);
+  const castRunFor = (role: AvatarRole, characterId: string, status: AvatarGenRun["status"], startedAgo: number): AvatarGenRun => ({
+    id: `gen-cast-${role.face}`,
+    seriesId: castSeriesId,
+    face: role.face,
+    assistantId: assistants.find((assistant) => parseSprite(assistant.sprite)?.face === role.face)?.id ?? "",
+    assistantName: role.name,
+    status,
+    step: status === "running" ? "image" : undefined,
+    role,
+    attempts: [{ n: 1, image: { path: "/mock/avatar-gen/fitness-2-pass.png", width: 1024, height: 1024 }, result: { kind: "image", src: castEntry(characterId)?.character.src ?? "/avatars/animals-flat/lion.webp" } }],
+    ...(status === "done" ? { characterId } : {}),
+    auto: true,
+    startedAt: at(startedAgo),
+    ...(status === "done" ? { endedAt: at(Math.max(0, startedAgo - 1)) } : {}),
+  });
+  const CAST_LINEUP: AvatarSeries = {
+    id: castSeriesId,
+    name: "旧收音机（演示）",
+    kind: "image",
+    style: castStyle.id,
+    hob: castEntries[0]!.id,
+    supportsProps: false,
+    origin: { source: "user" },
+    background: "#ff00ff",
+    characters: [],
+    design: {
+      status: "draft",
+      description: CAST_WORLD,
+      refs: [],
+      style: castStyle.id,
+      styleText: castStyle.prompt,
+      roles: CAST_ROLES,
+      step: "cast",
+      createdAt: at(40),
+    },
+  };
+  const CAST_SERIES: AvatarSeries[] = !castScene || scene === "cast-new"
+    ? []
+    : scene === "cast-review"
+      ? [CAST_LINEUP]
+      : scene === "cast-base"
+        ? [{ ...CAST_LINEUP, design: { ...CAST_LINEUP.design!, step: "base" } }]
+        : [{ ...CAST_LINEUP, design: { ...CAST_LINEUP.design!, step: "drawing", base: castEntries[0]!.id } }];
+  const CAST_CHARACTERS = scene === "cast-lineup" ? castEntries : scene === "cast-base" ? [castEntries[0]!] : [];
+  const castRuns302: AvatarGenRun[] = scene === "cast-lineup"
+    ? CAST_ROLES.map((role, index) => castRunFor(role, castEntries[index]!.id, "done", 18 - index * 2))
+    : scene === "cast-base"
+      ? [castRunFor(CAST_ROLES[0]!, castEntries[0]!.id, "done", 6)]
+      : [];
+  const CAST_GENERATED: GeneratedAvatarCharacter[] = CAST_CHARACTERS;
+  const seriesList = [
+    ...(scene === "cast-new" ? [] : [INK]),
+    WATERCOLOR, MONSTERS, forest,
+    ...(scene === "cast-new" ? [] : [ROBOTS]),
+    ...CAST_SERIES,
+  ];
+  return {
+    generated: [
+      { id: "gen-done01", seriesId: "animals-pixel", face: faceOf("leaf"), createdAt: at(6), subject: BULL, character: character("gen-done01", "壮牛", MOCK_GEN_ART.bull, "green") },
+      { id: "gen-switch1", seriesId: "animals-pixel", face: faceOf("coin"), createdAt: at(15), subject: BEAVER, character: character("gen-switch1", "工具海狸", MOCK_GEN_ART.beaver, "orange") },
+      ...robotCharacters,
+      ...monsterCharacters,
+      ...CAST_GENERATED,
+    ],
+    // 一个新建的助手正在自动生成（当前系列下，auto）
+    runs: [{ id: "gen-auto01", seriesId: current, face: faceOf("bird"), assistantId: "bird", assistantName: "资讯", status: "running", step: "image", role: roleOf(faceOf("bird"), "灰雀", "A small gray songbird wearing tiny headphones"), attempts: [{ n: 1 }], auto: true, startedAt: at(1) }, ...castRuns, ...runs, ...designRuns, ...castRuns302],
+    series: seriesList,
+    seriesErrors: [],
+  };
+}
+
 function buildDb(scene: SceneId): Db {
   const s1 = scene === "s1" || scene === "s6";
   const en = englishDemo(scene);
   const L: Say = (zh, english) => (en ? english : zh);
   const draftPending = scene === "s4";
+  // 演示时可以用 ?series=<系列 id> 直接看某一套头像，不用为每种组合单开一个场景
+  const seriesParam = typeof location !== "undefined" ? new URLSearchParams(location.search).get("series") : null;
+  const avatarSeries = seriesParam && isAvatarSeriesId(seriesParam)
+    ? seriesParam
+    : scene === "avatar-clay" ? "animals-clay" : scene === "avatar-pixel" ? "animals-pixel" : scene.startsWith("avatar-") ? "animals-flat" : "flame";
   // 需要演示“待确认”的场景：桌面的 s1 和手机列表的 mlist（两边截图看同一套内容）
   const pending = s1 || scene === "mlist";
   const publishAnswered = !pending && scene !== "mchat";
@@ -372,6 +792,7 @@ function buildDb(scene: SceneId): Db {
       name: L("服务器", "Ops"),
       duty: L("线上和机器", "Servers and machines"),
       sprite: "server",
+      // 形象定义没写：标志物从火苗的道具推（小机箱）
       primary: false,
       pinned: true,
       hidden: false,
@@ -385,7 +806,7 @@ function buildDb(scene: SceneId): Db {
       id: "bird",
       name: L("行业动态", "Industry news"),
       duty: L("每天 6 条行业动态", "Six industry updates a day"),
-      sprite: "bird",
+      sprite: "f-scope1:blue",
       primary: false,
       pinned: false,
       hidden: false,
@@ -400,7 +821,8 @@ function buildDb(scene: SceneId): Db {
       id: "house",
       name: L("家里 NAS", "Photos"),
       duty: L("相册和备份", "Photos and backups"),
-      sprite: "house",
+      // 手上的小照片是自己做的头像（相册和备份），还没写标志物
+      sprite: "f-photo1:orange",
       primary: false,
       pinned: false,
       hidden: false,
@@ -414,7 +836,8 @@ function buildDb(scene: SceneId): Db {
       id: "coin",
       name: L("记账", "Budget"),
       duty: L("账单和预算", "Bills and budgets"),
-      sprite: "coin",
+      sprite: "f-scope1:green",
+      // 像素动物系列里用的是生成出来的图（第 3 次换了主体才过的那个）
       primary: false,
       pinned: false,
       hidden: false,
@@ -429,6 +852,7 @@ function buildDb(scene: SceneId): Db {
       name: L("读书", "Reading"),
       duty: L("读书笔记", "Reading notes"),
       sprite: "book",
+      // 自己设计的「圆脸机器人」和「水彩小怪兽」里都有它自己的图
       primary: false,
       pinned: false,
       hidden: true,
@@ -449,6 +873,21 @@ function buildDb(scene: SceneId): Db {
       notify: false,
       createdAt: at(18, 9, 0),
       last: { text: L("本周三次训练已记录", "Three sessions recorded this week"), at: at(2, 19, 0) },
+      unread: 0,
+      busy: false,
+    },
+    {
+      id: "travel",
+      name: L("旅行助手", "Travel"),
+      duty: L("行程和订票", "Trips and bookings"),
+      sprite: "bag",
+      // 自己设计的「圆脸机器人」和「水彩小怪兽」里都有它自己的图
+      primary: false,
+      pinned: false,
+      hidden: true,
+      notify: false,
+      createdAt: at(16, 9, 0),
+      last: { text: L("下周三的行程已排好，酒店确认函在文件里", "Next week's trip is planned; the hotel confirmation is attached"), at: at(1, 18, 20) },
       unread: 0,
       busy: false,
     },
@@ -802,6 +1241,21 @@ cp now.txt "$seen"`,
     },
   ];
 
+  if (scene === "proactive-routines") {
+    routines.push({
+      id: "r-followup",
+      assistantId: "hob",
+      name: L("面签结果跟进", "Follow up on the interview"),
+      instruction: L("问一下周四下午面签办得怎么样。", "Ask how Thursday afternoon's interview went."),
+      instructionBy: "hob",
+      schedules: [point(-2, 19)],
+      once: true,
+      active: true,
+      createdAt: at(1, 10, 0),
+      runs: [],
+    });
+  }
+
   const asst = (id: string, time: string, text: string, routine?: { id: string; name: string; jobId?: string }): Item => ({
     kind: "assistant",
     id,
@@ -825,6 +1279,12 @@ cp now.txt "$seen"`,
     { kind: "job", id: "i-round-2", at: minsAgo(25), jobId: "t-rounds", round: 1 },
     { kind: "job", id: "i-round-3", at: minsAgo(5), jobId: "t-rounds", round: 2 },
   ];
+  if (scene === "proactive" || scene === "proactive-mobile") {
+    hobItems.push(asst("i-h-proactive", minsAgo(2), L(
+      "有两件事值得你看一下：\n\n- 「课程报名」那个助手还在等你确认要不要占位，已经一天了\n- 「账单核对」的待办明天截止，三天没动\n\n要我接着跟进吗？",
+      "Two things worth a look:\n\n- The course enrollment assistant is still waiting for you to confirm a place, for a day now\n- The bill check to-do is due tomorrow and hasn't moved in three days\n\nShould I follow up?",
+    )));
+  }
   if (!s1) {
     hobItems.push(
       { kind: "user", id: "i-h7", at: at(0, 10, 16), text: "创建专属助手吧。最多 6 条即可，不要包含融资新闻。" },
@@ -938,7 +1398,20 @@ cp now.txt "$seen"`,
       "哪一类支出较多？",
       "餐饮和打车，比上月增加 800。",
     ),
-    book: small("i-bk", "本周读书笔记已整理完成，共三条。", "发给我看看。", "已放入文件中。"),
+    book: [
+      ...Array.from({ length: 60 }, (_, idx): Item => {
+        const n = idx + 1;
+        const minsOffset = (62 - n) * 60;
+        const when = minsAgo(minsOffset);
+        if (n === 8) {
+          return asst("i-bk-old-1", when, "第 8 期读书笔记：系统设计里的背压与队列控制，重点整理了令牌桶和有界队列的取舍。");
+        }
+        return idx % 2 === 0
+          ? { kind: "user", id: `i-bk-u-${n}`, at: when, text: `整理第 ${n} 篇读书摘录。` }
+          : asst(`i-bk-a-${n}`, when, `第 ${n} 篇摘录已归档，记录了核心论点和延伸阅读清单。`);
+      }),
+      ...small("i-bk", "本周读书笔记已整理完成，共三条。", "发给我看看。", "已放入文件中。"),
+    ],
     leaf: small("i-lf", "本周三次训练已记录。", "下周增加到四次。", "好的，下周安排四次。"),
   };
 
@@ -951,10 +1424,55 @@ cp now.txt "$seen"`,
     ];
   }
 
+  const codeHighlightMsg = [
+    "已定位连接超时原因，配置与验证脚本如下：",
+    "",
+    "```ts",
+    "// 探测健康接口，超时自动取消",
+    "export async function probeHealth(url: string, ms = 3000): Promise<boolean> {",
+    "  const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(ms) });",
+    "  return res.ok;",
+    "}",
+    "```",
+    "",
+    "```json",
+    '{ "service": "gateway", "port": 8080, "timeoutMs": 3000, "retry": true }',
+    "```",
+    "",
+    "```diff",
+    "--- a/config.json",
+    "+++ b/config.json",
+    "@@ -2,2 +2,2 @@",
+    '-  "timeoutMs": 800,',
+    '+  "timeoutMs": 3000,',
+    "```",
+    "",
+    "```bash",
+    "# 重启后检查状态",
+    'curl -fsS http://127.0.0.1:8080/health && echo "ready"',
+    "```",
+    "",
+    "未标语言的输出保持原样：",
+    "",
+    "```",
+    "ready on :8080",
+    "```",
+  ].join("\n");
+
+  if (scene === "code-highlight" || scene === "code-highlight-dark") {
+    const hob = assistants.find((a) => a.id === "hob");
+    if (hob) { hob.busy = false; hob.activity = undefined; }
+    items.hob = [
+      { kind: "user", id: "code-hl-user", at: minsAgo(2), text: "把刚才排查超时的脚本、配置和补丁发我一份。" },
+      asst("code-hl-asst", minsAgo(1), codeHighlightMsg),
+    ];
+  }
+
   if (scene === "bubbles" || scene === "bubbles-dark") {
     items.hob = [
       { kind: "user", id: "bubble-user", at: minsAgo(3), text: "给我看看公式、代码和媒体。" },
       asst("bubble-text", minsAgo(2), "行内公式 $E=mc^2$，整行公式：\n\n$$\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}$$\n\n```js\nconst answer = 42;\n```\n\n```sh\necho hello\n```\n\n价格是 $5 和 $10。"),
+      asst("bubble-code-hl", minsAgo(2), codeHighlightMsg),
       asst("bubble-md", minsAgo(2), "我把刚才的示意图整理成 `.md` 文件，图用 Mermaid 写，方便你看源码或直接预览。"),
       { kind: "job", id: "bubble-job", at: minsAgo(2), jobId: "t-0927" },
       { kind: "file", id: "bubble-file", at: minsAgo(2), path: "/mock/火星日落示意图.md", name: "火星日落示意图.md", meta: "349 字" },
@@ -1256,6 +1774,7 @@ cp now.txt "$seen"`,
       last: { at: at(0, 9, 27), speaker: "server", text: L("开始检查下载目录", "Started checking the downloads folder") },
       unread: 0,
       busy: ["server"],
+      activity: { server: { state: "tool", label: L("正在读取：downloads", "Reading: downloads") } },
       ...(scene === "g-chat" || scene === "g-mobile" || scene === "g-dark" ? { suggestions: [L("先把下载目录的清理清单发我", "Send me the cleanup list for the downloads folder first"), L("让服务器继续检查剩下的旧快照", "Have Ops check the remaining old snapshots")] } : {}),
     },
     {
@@ -1941,6 +2460,30 @@ cp now.txt "$seen"`,
     ]);
   }
 
+  if (scene === "cards-doc" || scene === "cards-doc-dark") {
+    const now = new Date().toISOString();
+    const cardId = "doc-report-card";
+    cards[cardId] = {
+      id: cardId,
+      owner: { type: "assistant", assistantId: "hob" },
+      card: DOC_REPORT_CARD,
+      status: "open",
+      createdAt: now,
+    };
+    const hob = assistants.find((item) => item.id === "hob");
+    if (hob) hob.busy = false;
+    items.hob = [
+      { kind: "user", id: "doc-u1", at: minsAgo(4), text: "帮我评估一下图表渲染库升到 v4.0 的兼容性，顺便发一份简短对照。" },
+      {
+        kind: "assistant",
+        id: "doc-a1",
+        at: minsAgo(3),
+        text: "普通回复对照：这里先用一段话说明升级范围。\n\n测试覆盖了三个业务页面，主要变更集中在初始化参数格式，参考 [变更清单](https://example.org/changelog)。\n\n详细评估整理在下面这张卡片里：",
+      },
+      { kind: "card", id: "doc-card-item", at: minsAgo(2), cardId },
+    ];
+  }
+
   if (scene === "readme-interactive-cards") {
     const hob = assistants.find((item) => item.id === "hob")!;
     hob.busy = false;
@@ -2043,6 +2586,8 @@ cp now.txt "$seen"`,
     delegations,
     approvals,
     drafts: { "d-bird": draft },
+    avatars: mockAvatarGen(avatarSeries, scene, assistants),
+    faces: clone(MOCK_FACES),
     routines: scene.startsWith("readme-") ? routines.filter((r) => r.id === "r-weekly-draft" || r.id === "r-daily") : routines,
     assistantSkills: { bird: [
       { name: "daily-brief", title: "每日行业简报", description: "整理值得关注的行业动态。", path: "/mock/assistants/bird/skills/daily-brief/SKILL.md", version: 2, createdAt: at(7, 9), updatedAt: at(1, 9), uses: 3, lastUsedAt: at(0, 9), enabled: true },
@@ -2050,16 +2595,16 @@ cp now.txt "$seen"`,
     ] },
     rules: {
       hob: [
-        { id: "rule-1", text: L("花钱", "Spending money"), mode: "ask", changedAt: at(10, 9, 0) },
-        { id: "rule-2", text: L("改线上服务", "Changing live services"), mode: "ask", changedAt: at(10, 9, 0) },
-        { id: "rule-3", text: L("清理我的文件", "Deleting my files"), mode: "ask", changedAt: at(3, 9, 0) },
+        { id: "rule-1", text: L("涉及付款、订阅或改计费的操作前先问我", "Ask before paying, subscribing, or changing billing"), changedAt: at(10, 9, 0) },
+        { id: "rule-2", text: L("改动线上服务配置前先说明影响并征求确认", "Explain the impact and ask before changing live service settings"), changedAt: at(10, 9, 0) },
+        { id: "rule-3", text: L("清理或删除工作目录以外的文件前先问我", "Ask before deleting files outside the workspace"), changedAt: at(3, 9, 0) },
       ],
-      page: scene.startsWith("readme-") ? [{ id: "readme-rule", text: L("向团队群发送周报", "Send the weekly report to the team group"), mode: "ask", changedAt: at(9, 9) }] : [
-        { id: "rule-4", text: "删除草稿", mode: "ask", changedAt: at(9, 9, 0) },
-        { id: "rule-5", text: "花钱", mode: "ask", changedAt: at(9, 9, 0) },
-        { id: "rule-6", text: "发公众号", mode: "allow", changedAt: minsAgo(120) },
+      page: scene.startsWith("readme-") ? [{ id: "readme-rule", text: L("向团队群发送周报前先给我看一眼", "Show me the weekly report before sending it to the team group"), changedAt: at(9, 9) }] : [
+        { id: "rule-4", text: "删除未发布的草稿前先问我", changedAt: at(9, 9, 0) },
+        { id: "rule-5", text: "购买付费图片或订阅素材库前先确认", changedAt: at(9, 9, 0) },
+        { id: "rule-6", text: "校对通过的公众号文章直接发布，不用再问", changedAt: minsAgo(120) },
       ],
-      bird: [{ id: "rule-7", text: "花钱订阅", mode: "ask", changedAt: at(7, 9, 0) }],
+      bird: [{ id: "rule-7", text: "需要付费订阅的信息源先问我再开通", changedAt: at(7, 9, 0) }],
     },
     worklog: {
       hob: [
@@ -2083,12 +2628,244 @@ cp now.txt "$seen"`,
       book: [],
       leaf: [],
     },
+    assistantTopics: (() => {
+      if (!scene.startsWith("assistant-topics")) return [];
+      const planner: AssistantSummary = {
+        id: "planner",
+        name: L("日程统筹", "Schedule planner"),
+        duty: L("搬家、预约与日常事务", "Moving, bookings and errands"),
+        sprite: "page",
+        primary: false,
+        pinned: true,
+        hidden: false,
+        notify: true,
+        cwd: "/workspace/life-planner",
+        models: { conversation: { ref: "anthropic/claude-sonnet-4-5", thinking: "medium" }, work: { ref: "openai/gpt-5", thinking: "high" } },
+        topics: { enabledAt: at(10, 9, 0) },
+        createdAt: at(12, 9, 0),
+        last: { text: L("已开启多话题，这里是主对话", "Topics are on. This is the main conversation."), at: at(0, 9, 15) },
+        unread: 0,
+        busy: false,
+      };
+      const reading: AssistantSummary = {
+        id: "reading",
+        name: L("读书笔记", "Reading notes"),
+        duty: L("书籍摘录、章节梳理与书单", "Book excerpts, chapter notes, and reading lists"),
+        sprite: "book:teal",
+        primary: false,
+        pinned: false,
+        hidden: false,
+        notify: true,
+        topics: { enabledAt: at(7, 14, 0) },
+        createdAt: at(14, 10, 0),
+        last: { text: L("已整理完本月书单。", "Finished organizing this month's reading list."), at: at(1, 16, 0) },
+        unread: 0,
+        busy: false,
+      };
+      const travel: AssistantSummary = {
+        id: "travel",
+        name: L("旅行规划", "Trip planner"),
+        duty: L("行程安排与交通衔接", "Itineraries and transit plans"),
+        sprite: "rocket:amber",
+        primary: false,
+        pinned: false,
+        hidden: false,
+        notify: true,
+        topics: { enabledAt: at(2, 11, 0) },
+        createdAt: at(8, 10, 0),
+        last: { text: L("已开启多话题，这里是主对话", "Topics are on. This is the main conversation."), at: at(2, 11, 0) },
+        unread: 0,
+        busy: false,
+      };
+      assistants.splice(1, 0, planner, reading, travel);
+      items.planner = [
+        { kind: "user", id: "pm-1", at: at(0, 9, 10), text: L("下个月初要从城西搬到城东，帮我排一下搬家筹备和比价。", "I'm moving across town early next month. Help me plan and compare movers.") },
+        { kind: "assistant", id: "pm-2", at: at(0, 9, 11), text: L("收到，这件事要来回确认几轮，我单独开了一个话题来跟进。", "Got it. Since this needs several rounds of follow-up, I opened a separate topic for it.") },
+        { kind: "topic", id: "pm-3", at: at(0, 9, 12), topicId: "tp-move" },
+        { kind: "note", id: "pm-4", at: at(0, 9, 15), icon: "info", text: L("已开启多话题，这里是主对话", "Topics are on. This is the main conversation.") },
+        { kind: "topic", id: "pm-5", at: at(0, 9, 20), topicId: "tp-checkup" },
+        { kind: "topic", id: "pm-6", at: at(2, 16, 0), topicId: "tp-reno" },
+      ];
+      items.reading = [
+        { kind: "note", id: "rm-1", at: at(7, 14, 0), icon: "info", text: L("已开启多话题，这里是主对话", "Topics are on. This is the main conversation.") },
+        { kind: "topic", id: "rm-2", at: at(0, 9, 25), topicId: "tp-notes" },
+      ];
+      items["reading@tp-notes"] = [
+        { kind: "user", id: "rn-1", at: at(0, 9, 25), text: L("整理一下第三章关于模块化设计的批注。", "Organize the chapter 3 notes on modular design.") },
+        { kind: "assistant", id: "rn-2", at: minsAgo(2), text: L("第三章的批注已经按接口边界和隐藏细节分成两组清单。", "Sorted the chapter 3 notes into interface boundaries and hidden details.") },
+      ];
+      items["planner@tp-move"] = [
+        { kind: "user", id: "tm-1", at: at(0, 9, 12), text: L("下个月初要从城西搬到城东，帮我排一下搬家筹备和比价。", "I'm moving across town early next month. Help me plan and compare movers."), forwardedFrom: { assistantId: "planner", itemId: "pm-1" } },
+        { kind: "assistant", id: "tm-2", at: at(0, 9, 14), text: L("我已经整理好三家常驻搬家团队的报价和车辆规格：\n\n1. **安居厢货**：4.2 米厢车含 2 位师傅，起步价 680 元，楼层费另计。\n2. **顺心搬运**：一口价 950 元含拆装衣柜。\n3. **城际快搬**：按件计费，预估 820 元。\n\n周六上午 10 点目前前两家都可以上门看货，你倾向先约哪一家？", "I compared three local movers:\n\n1. **Anju Van**: 4.2m box truck + 2 movers, from 680.\n2. **Shunxin Moving**: 950 flat rate including wardrobe disassembly.\n3. **Metro Express**: itemized quote around 820.\n\nBoth #1 and #2 are free this Saturday at 10 AM for an on-site estimate. Which one would you like to book?") },
+        { kind: "job", id: "tm-3", at: at(0, 9, 13), jobId: "t-tp-move-1" },
+      ];
+      items["planner@tp-checkup"] = [
+        { kind: "user", id: "tc-1", at: at(0, 9, 18), text: L("帮我看下周末上午哪家体检中心还能约基础加项。", "Check which clinic has Saturday morning slots for the standard checkup plus add-ons.") },
+        { kind: "assistant", id: "tc-2", at: at(0, 9, 20), text: L("正在核对市一院和瑞和体检中心的周六号源。", "Checking Saturday availability at City First and Ruihe clinics.") },
+        { kind: "job", id: "tc-3", at: minsAgo(3), jobId: "t-tp-checkup-1" },
+      ];
+      items["planner@tp-tax"] = [
+        { kind: "user", id: "tt-1", at: at(0, 8, 50), text: L("今年专项附加扣除需要提前核对哪些凭证？", "Which receipts should I check ahead of time for this year's deductions?") },
+        { kind: "assistant", id: "tt-2", at: at(0, 9, 5), text: L("整理好了房贷与子女教育两项凭证清单，有两项材料需要你确认金额。", "I listed the mortgage and education documents; two amounts need your confirmation.") },
+      ];
+      items["planner@tp-reno"] = [
+        { kind: "user", id: "tr-1", at: at(3, 14, 0), text: L("阳台渗水想重新做防水，帮我对比两家报价。", "Compare two quotes for redoing the balcony waterproofing.") },
+        { kind: "assistant", id: "tr-2", at: at(1, 18, 0), text: L("两家施工方案和质保都核对过了：聚氨酯整刷报价 2,800 元、质保五年，性价比更稳妥。", "Compared both quotes: polyurethane coating at 2,800 with a 5-year warranty is the better value.") },
+      ];
+      jobs["t-tp-move-1"] = {
+        id: "t-tp-move-1",
+        assistantId: "planner",
+        topicId: "tp-move",
+        title: L("核对三家搬家报价与车型", "Compare three moving quotes"),
+        instruction: L("整理三家搬家公司的起步价、楼层费与档期。", "Collect base rates, stair fees, and availability."),
+        status: "done",
+        createdAt: at(0, 9, 12),
+        startedAt: at(0, 9, 12),
+        endedAt: at(0, 9, 14),
+        durationMs: 95_000,
+        summary: L("三家报价已整理完毕，前两家周六上午均可上门看货。", "Compared all three quotes; #1 and #2 are available Saturday morning."),
+        stats: { reads: 2, commands: 1, edits: 1 },
+        activity: [],
+      };
+      jobs["t-tp-checkup-1"] = {
+        id: "t-tp-checkup-1",
+        assistantId: "planner",
+        topicId: "tp-checkup",
+        title: L("查询周末体检中心号源", "Check weekend clinic slots"),
+        instruction: L("核对两家体检中心周六上午的可约名额。", "Check Saturday morning slots at both clinics."),
+        status: "running",
+        createdAt: minsAgo(3),
+        startedAt: minsAgo(3),
+        stats: { reads: 2, commands: 1, edits: 0 },
+        activity: [
+          { at: minsAgo(2), verb: "搜", text: "市一院 周六 体检 加项 号源" },
+          { at: minsAgo(1), verb: "读", text: "/workspace/life-planner/checkup-clinics.md" },
+        ],
+      };
+      routines.push(
+        {
+          id: "r-planner-main",
+          assistantId: "planner",
+          name: L("每周日程梳理", "Weekly schedule digest"),
+          instruction: L("汇总下周重要预约和待确认事项。", "Summarize next week's appointments and pending items."),
+          schedules: ["0 9 * * 1"],
+          active: true,
+          createdAt: at(8, 9, 0),
+          runs: [{ at: at(1, 9, 0), status: "done", jobId: "t-tp-move-1" }],
+        },
+        {
+          id: "r-tp-move",
+          assistantId: "planner",
+          topicId: "tp-move",
+          name: L("跟进搬家报价确认", "Follow up on mover quote"),
+          instruction: L("检查预约回执并确认上门时间。", "Check booking confirmation and arrival window."),
+          schedules: ["0 10 * * *"],
+          active: true,
+          createdAt: at(0, 9, 13),
+          runs: [],
+        },
+        {
+          id: "r-tp-checkup",
+          assistantId: "planner",
+          topicId: "tp-checkup",
+          name: L("刷新周末体检退号", "Watch weekend clinic cancellations"),
+          instruction: L("检查两家医院周六上午是否有新放出号源。", "Check if Saturday morning slots opened up."),
+          schedules: ["0 */2 * * *"],
+          active: true,
+          createdAt: at(0, 9, 19),
+          runs: [],
+        },
+      );
+      if (scene === "assistant-topics-draft") {
+        Object.assign(draft, {
+          status: "pending",
+          createdAssistantId: undefined,
+          name: L("行程助理", "Itinerary assistant"),
+          duty: L("拆解出差行程、票务比对与行前准备", "Business travel itineraries and prep"),
+          dutyLong: L("负责出差与出行行程安排，对比车次航班并整理行前确认清单。", "Plans trips, compares transit options, and tracks pre-trip checklists."),
+          instructions: L("先确认出发日期与预算范围。\n关键节点保留原链接。", "Confirm travel dates and budget first.\nKeep source links for key options."),
+          cwd: "/workspace/trips",
+          topics: false,
+          routinesText: L("出行前一天提醒核对证件", "Remind to check documents the day before"),
+          askFirst: [L("下单购票", "Purchase tickets"), L("改签或退票", "Change or cancel bookings")],
+        });
+        items.hob = [
+          { kind: "user", id: "hd-1", at: minsAgo(4), text: L("帮我新建一个专门管出差和旅行行程的助手，可以按每次出行开话题。", "Create an assistant for trips that can use a topic per trip.") },
+          { kind: "assistant", id: "hd-2", at: minsAgo(3), text: L("草稿已准备好。你可以先选好对话方式，再点创建。", "The draft is ready. Pick the conversation mode below and click Create.") },
+          { kind: "draft", id: "hd-3", at: minsAgo(2), draftId: draft.id },
+        ];
+      }
+      return [
+        {
+          id: "tp-move",
+          assistantId: "planner",
+          name: L("下月搬家筹备", "Next month's move"),
+          overrides: { models: { work: { ref: "deepseek/deepseek-chat", thinking: "high" } } },
+          createdAt: at(0, 9, 12),
+          createdBy: "planner",
+          unread: 2,
+          busy: false,
+          last: { at: at(0, 9, 14), text: L("周六上午 10 点目前前两家都可以上门看货，你倾向先约哪一家？", "Both #1 and #2 are free Saturday at 10 AM. Which should I book?") },
+          todos: [
+            { text: L("比价三家搬家团队", "Compare three moving quotes"), status: "done" },
+            { text: L("预约周六上午上门看货", "Book Saturday morning estimate"), status: "doing" },
+            { text: L("整理打包物品清单", "Prepare packing checklist"), status: "todo" },
+          ],
+          suggestions: [L("先约安居厢货周六上午 10 点", "Book Anju Van for Saturday 10 AM"), L("列出打包需要的纸箱尺寸", "List box sizes needed for packing")],
+        },
+        {
+          id: "tp-checkup",
+          assistantId: "planner",
+          name: L("年度体检预约", "Annual checkup booking"),
+          createdAt: at(0, 9, 18),
+          createdBy: "user",
+          unread: 0,
+          busy: true,
+          activity: { state: "tool", label: L("正在筛选周末可约时段…", "Checking weekend slots…") },
+          last: { at: at(0, 9, 20), text: L("正在核对市一院和瑞和体检中心的周六号源。", "Checking Saturday availability at City First and Ruihe clinics.") },
+        },
+        {
+          id: "tp-tax",
+          assistantId: "planner",
+          name: L("年度抵扣凭证核对", "Annual deduction checklist"),
+          createdAt: at(0, 8, 50),
+          createdBy: "user",
+          unread: 2,
+          busy: false,
+          last: { at: at(0, 9, 5), text: L("整理好了两项凭证清单，有两项材料需要你确认金额。", "Listed two deduction checklists; two items need your confirmation.") },
+        },
+        {
+          id: "tp-reno",
+          assistantId: "planner",
+          name: L("阳台防水报价对比", "Balcony waterproofing quotes"),
+          createdAt: at(3, 14, 0),
+          createdBy: "user",
+          closedAt: at(1, 18, 0),
+          closeNote: L("已选定聚氨酯方案，总价 2,800 元，下周施工", "Selected polyurethane option at 2,800; scheduled next week"),
+          unread: 0,
+          busy: false,
+          last: { at: at(1, 18, 0), text: L("已选定聚氨酯方案，总价 2,800 元，下周施工", "Selected polyurethane option at 2,800; scheduled next week") },
+        },
+        {
+          id: "tp-notes",
+          assistantId: "reading",
+          name: L("第三章读书笔记", "Chapter 3 reading notes"),
+          createdAt: at(0, 9, 25),
+          createdBy: "user",
+          unread: 3,
+          busy: false,
+          last: { at: minsAgo(2), text: L("第三章的批注已经按接口边界和隐藏细节分成两组清单。", "Sorted the chapter 3 notes into interface boundaries and hidden details.") },
+        },
+      ];
+    })(),
     settings: {
       revision: 1,
       settings: {
         general: {
           theme: scene.endsWith("-dark") || (typeof location !== "undefined" && new URLSearchParams(location.search).get("dark") === "1") ? "dark" : "system",
           timezone: "Asia/Tokyo",
+          proactive: { enabled: true, intervalMinutes: 60, dailyLimit: 3, quietStart: "22:00", quietEnd: "08:00" },
+          avatarSeries,
           proxy: scene === "s1" || scene === "h-settings" ? "http://demo-user:demo-pass@proxy.example.test:8080" : "",
           noProxy: "localhost,127.0.0.1,::1",
           aboutYou: { name: L("小林", "Sam"), language: L("中文", "English"), notes: "" },
@@ -2121,7 +2898,7 @@ cp now.txt "$seen"`,
           conversation: { ref: "faux/fast", thinking: "low" },
           work: { ref: "faux/smart", thinking: "high" },
         },
-        image: { source: "off" },
+        image: (scene.startsWith("avatar-") || scene.startsWith("cast-") || Boolean(seriesParam)) && scene !== "avatar-nogen" ? { source: "openai", baseUrl: "http://127.0.0.1:8080/v1", model: "gpt-image-1" } : { source: "off" },
         search: [
           { name: "searxng", enabled: true, baseUrl: "http://127.0.0.1:8888" },
           { name: "exa", enabled: true },
@@ -2326,13 +3103,36 @@ export function createMock(scene: SceneId = "s1"): HobApi {
   const pluginViews: PluginView[] = [];
   const pluginSources: import("../../shared/types.ts").PluginSourceView[] = [{ id: "official", name: "Hob 官方", url: "https://github.com/FFatTiger/hob-plugins" }];
   const pluginCatalog: import("../../shared/types.ts").PluginCatalogView["plugins"] = [
-    { id: "github", version: "1.0.0", manifest: { name: "GitHub", description: "查看和管理代码仓库、议题与拉取请求。", mockIcon: githubIcon, extensions: { "com.hob.plugins": { publisher: "GitHub", categories: ["development"] } } }, installed: false },
+    { id: "github", version: scene === "plugin-demo" ? "1.0.0" : "1.2.0", manifest: { name: "GitHub", description: "查看和管理代码仓库、议题与拉取请求。", mockIcon: githubIcon, extensions: { "com.hob.plugins": { publisher: "GitHub", categories: ["development"] } } }, installed: false },
     { id: "gmail", version: "1.0.0", manifest: { name: "Gmail", description: "查找邮件、创建草稿并管理邮件。", mockIcon: gmailIcon, extensions: { "com.hob.plugins": { publisher: "Google", categories: ["communication"] } } }, installed: false },
     { id: "email", version: "1.0.0", manifest: { ...emailManifest, mockIcon: emailIcon }, installed: false },
     { id: "vault", version: "1.0.0", source: "builtin", sourceName: "Hob 自带", manifest: { name: "密码库", description: "Saves the usernames and passwords for your websites on this machine, encrypted. Assistants can see which logins you have and ask you to save new ones on a card, but never the passwords: when a site needs a login, Hob fills it into the page itself after you approve. The key is stored next to the vault in Hob's data folder, so anyone who can read that folder can read the vault.", extensions: { "com.hob.plugins": { publisher: "Hob", categories: ["productivity"] } } }, installed: false },
     { id: "calendar", version: "1.0.0", manifest: { name: "日历", description: "查看和安排日程。", extensions: { "com.hob.plugins": { categories: ["productivity"] } } }, installed: false },
   ];
   const mockPluginModelOriginals = new Map<string, import("../../shared/types.ts").PluginProviderModelView>();
+  /** 302 演示：给这套系列的一个头像画一张（直接算完成），定基准那一步不自动确认。 */
+  const mockCastDraw = (series: AvatarSeries, face: string): void => {
+    const role = series.design?.roles?.find((entry) => entry.face === face);
+    if (!role) return;
+    const id = uid("gen-cast");
+    const users = db.assistants.filter((entry) => parseSprite(entry.sprite)?.face === face);
+    const animals = ["lion", "dog", "bear", "owl", "cat", "fox"];
+    const animal = animals[db.avatars.generated.filter((entry) => entry.seriesId === series.id).length % animals.length]!;
+    const character: ImageAvatarCharacter = { id, name: role.name, keywords: [], face, src: `/avatars/animals-flat/${animal}.webp` };
+    db.avatars.generated = [...db.avatars.generated.filter((entry) => entry.seriesId !== series.id || entry.face !== face), { id, seriesId: series.id, face, createdAt: new Date().toISOString(), subject: role.subject, character }];
+    db.avatars.runs = [{ id, seriesId: series.id, face, assistantId: users[0]?.id ?? "", assistantName: users.map((entry) => entry.name).join("、") || role.name, status: "done", role, characterId: id, attempts: [{ n: 1 }], auto: true, startedAt: new Date().toISOString(), endedAt: new Date().toISOString() }, ...db.avatars.runs];
+  };
+  const mockPluginUpdates = (): PluginUpdate[] => {
+    const out: PluginUpdate[] = [];
+    for (const view of pluginViews) {
+      if (view.plugin.source === "builtin" || view.plugin.source === "custom") continue;
+      const entry = pluginCatalog.find((item) => item.id === view.plugin.id && (item.source ?? "official") === view.plugin.source && !item.error);
+      if (entry && newerPluginVersion(entry.version, view.plugin.version)) {
+        out.push({ id: view.plugin.id, source: view.plugin.source, current: view.plugin.version, latest: entry.version });
+      }
+    }
+    return out;
+  };
   const mockPlugin = (id: string): PluginView => {
     const found = pluginViews.find(p => p.plugin.id === id);
     if (!found) throw new Error(`插件 ${id} 未安装`);
@@ -3012,6 +3812,17 @@ export function createMock(scene: SceneId = "s1"): HobApi {
   } else {
     pluginViews.push(github, gmail, email, vault, custom);
   }
+  // 297：本地装的头像系列插件（画廊里有它的「森林小队」，插件详情里列出来）
+  if (scene.startsWith("avatar-")) {
+    pluginViews.push({
+      plugin: { id: "forest-pack", version: "1.0.0", source: "local", sourceName: "本地安装", enabled: true, tools: {}, config: {} },
+      manifest: { name: "forest-pack", displayName: "森林头像包", version: "1.0.0", description: "一套像素动物头像：狮子、猫、猫头鹰、狐狸、兔子、熊。只带数据，装上以后在 设置 → 外观 的画廊里。", extensions: { "com.hob.plugins": { avatarSeries: [{ path: "avatars/forest/series.json" }] } } },
+      config: {},
+      missing: [],
+      services: [],
+      avatarSeries: [{ id: "forest-pack/forest", name: "森林小队", errors: [] }],
+    });
+  }
   const mockPluginProviderSummaries: import("../../shared/types.ts").PluginProviderSummary[] = isProviderScene
     ? [
         { id: "plugin-copilot", pluginId: "copilot", pluginName: "Copilot", providerId: "github-copilot", name: "Copilot", enabled: true, loggedIn: true, activeAccount: "lin@example.com", modelCount: 6 },
@@ -3051,13 +3862,30 @@ export function createMock(scene: SceneId = "s1"): HobApi {
   const mockProfileMissing = (profile: NonNullable<PluginView["profiles"]>[number]) => profile.missing;
 
   const groupRules: Record<string, Rule[]> = {};
+  const groupRuleOverrides: Record<string, RuleOverrides> = {};
+  const ruleOverridesOf = (id: string): RuleOverrides => (groupRuleOverrides[id] ??= { own: [], changed: {}, hidden: {} });
+  const assistantRuleOverrides: Record<string, RuleOverrides> = {};
+  const assistantRuleOverridesOf = (aid: string, tid: string): RuleOverrides => (assistantRuleOverrides[`${aid}@${tid}`] ??= { own: [], changed: {}, hidden: {} });
+  if (scene.startsWith("assistant-topics")) {
+    db.rules.planner = [
+      { id: "pl-r1", text: L("预约或付款前先问我确认", "Ask before booking or paying"), changedAt: at(10, 9) },
+      { id: "pl-r2", text: L("对比报价时保留原始链接，方便核对", "Keep original quote links when comparing"), changedAt: at(10, 9) },
+      { id: "pl-r3", text: L("中间草稿直接写进工作目录，不用另存", "Write intermediate drafts straight into the workspace"), changedAt: at(10, 9) },
+    ];
+    assistantRuleOverrides["planner@tp-move"] = {
+      own: [{ id: "tp-r1", text: L("搬家时间只约周六上午，其余时段先问我", "Only book Saturday morning slots; ask for other times"), changedAt: at(0, 9, 13) }],
+      changed: { "pl-r2": { text: L("对比报价时附带楼层与拆装明细", "Include stair and disassembly fees in comparisons"), changedAt: at(0, 9, 13) } },
+      hidden: { "pl-r3": at(0, 9, 13) },
+    };
+  }
+  let extraMockModels: ModelsView["models"] = [];
   if (scene === "g-owns" || scene === "g-owns-dark") {
     const group = db.groups.find((item) => item.id === "g-dev")!;
     
     const topic: GroupSummary = { ...group, id: "g-owns-topic", parentId: group.id, name: "监听项目动态", busy: [], unread: 0 };
     db.groups.push(topic);
     db.groupItems[topic.id] = [];
-    groupRules[group.id] = ["发布前先确认", "删除数据前先确认"].map((text, i) => ({ id: `owns-rule-${i}`, text, mode: "ask", changedAt: at(0, 9) }));
+    groupRules[group.id] = ["发布新版本前先在群里确认", "删除数据库表或归档记录前先问我"].map((text, i) => ({ id: `owns-rule-${i}`, text, changedAt: at(0, 9) }));
     db.assistantSkills[group.id] = ["问清要做什么", "代码审查", "发布前确认"].map((title, i) => ({ name: `team-${i}`, title, description: `团队${title}的做法`, path: `/mock/groups/${group.id}/skills/team-${i}/SKILL.md`, version: 1, createdAt: at(3, 9), updatedAt: at(1, 9), uses: 0, enabled: true }));
     for (let i = 0; i < 2; i++) db.routines.push({ id: `owns-routine-${i}`, assistantId: group.ownerId, groupId: i ? topic.id : group.id, name: i ? "监听项目动态" : "每日进度汇总", instruction: "检查进展并汇报", schedules: [i ? "*/15 * * * *" : "0 9 * * *"], active: true, createdAt: at(2, 9), runs: [{ at: at(0, 9), status: "handed" }] });
     (db.groupItems[group.id] ??= []).push({ id: "owns-routine-note", kind: "note", icon: "routine", speaker: group.ownerId, at: at(0, 9), text: "定时任务「监听项目动态」已到执行时间，检查到：\n问题一：登录异常\n问题二：保存失败\n问题三：加载缓慢\n问题四：显示错位\n问题五：链接失效\n问题六：通知延迟\n问题七：搜索错误" });
@@ -3066,10 +3894,123 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     group.busy = ["dev"];
     for (let i = 0; i < 5; i++) { const id = `owns-job-${i}`; db.jobs[id] = { ...example, id, groupId: i % 2 ? topic.id : group.id, assistantId: i === 0 ? "dev" : group.members[i % group.members.length]!, title: ["整理资料", "确定实现方案", "完成开发", "跑测试", "确认发布准备"][i]!, status: i === 0 ? "running" : "done", createdAt: at(0, 9, i * 5), startedAt: at(0, 9, i * 5), endedAt: i === 0 ? undefined : at(0, 9, i * 5 + 4), durationMs: i === 0 ? undefined : 240000, activity: [] }; }
   }
-  let globalRules: Rule[] = scene.startsWith("readme-") ? [
-    ...["删除或覆盖文件、数据和备份", "对外发送（消息、邮件、发布）、付费、充值、改计费", "停止或重启别人正在使用的服务和设备", "修改可能让你失去远程访问的设置（网络、防火墙、登录方式）"].map((text, i) => ({ id: `ask-${i}`, text, mode: "ask" as const, changedAt: at(10, 9) })),
-    ...["过去的记录是线索不是现状：动手前先核实实际状态。", "改配置、改数据前先留好退路（备份或记下原值）；改完用实际效果验证，不只看命令返回。", "凭据（密码、密钥、令牌、Cookie）只在用的时候读取，不回显，不写进文件和报告，也不存起来。"].map((text, i) => ({ id: `allow-${i}`, text, mode: "allow" as const, changedAt: at(10, 9) })),
-  ] : [];
+  if (scene === "topic-panel") {
+    const longClaude = "anthropic/claude-sonnet-4-6-20260901-enterprise-preview";
+    const longCodex = "openai/gpt-5.3-codex-high-throughput-20261015";
+    const longGemini = "google/gemini-3-pro-experimental-20261101";
+    extraMockModels = [
+      { ref: longClaude, provider: "anthropic", id: "claude-sonnet-4-6-20260901-enterprise-preview", name: "Claude Sonnet 4.6 · 20260901 Enterprise Preview", reasoning: true, thinkingLevels: ["off", "low", "medium", "high"], input: ["text", "image"], contextWindow: 200_000, maxTokens: 8_192, cost: { input: 3, output: 15 } },
+      { ref: longCodex, provider: "openai", id: "gpt-5.3-codex-high-throughput-20261015", name: "GPT-5.3 Codex High-Throughput (2026-10-15)", reasoning: true, thinkingLevels: ["off", "low", "medium", "high", "xhigh"], input: ["text", "image"], contextWindow: 256_000, maxTokens: 16_384, cost: { input: 5, output: 20 } },
+      { ref: longGemini, provider: "google", id: "gemini-3-pro-experimental-20261101", name: "Gemini 3 Pro Experimental Build 2026-11-01", reasoning: true, thinkingLevels: ["off", "low", "medium", "high"], input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 8_192, cost: { input: 2, output: 12 } },
+    ];
+    db.settings.settings.models = {
+      ...db.settings.settings.models,
+      conversation: { ref: longClaude, thinking: "medium" },
+      work: { ref: longCodex, thinking: "high" },
+      roster: [
+        { ref: longClaude, note: "长文本与复杂评审", thinking: "medium" },
+        { ref: longCodex, note: "工程实现与调试", thinking: "high" },
+        { ref: longGemini, note: "长上下文检索", thinking: "high" },
+      ],
+    };
+    const longLead = db.assistants.find((item) => item.id === "po")!;
+    longLead.name = "产品需求分析与迭代统筹首席顾问";
+    longLead.duty = "拆解复杂产品目标、协调多方进度并把关发布节奏";
+    const longDev = db.assistants.find((item) => item.id === "dev")!;
+    longDev.name = "全栈工程与自动化运维首席助手";
+    longDev.duty = "负责前后端架构改造、测试覆盖与容器部署";
+    const longQa = db.assistants.find((item) => item.id === "qa")!;
+    longQa.name = "端到端质量保障与回归验证专员";
+    longQa.duty = "编写自动化组件测试与跨端浏览器验收";
+    longQa.models = { work: { ref: longGemini, thinking: "high" } };
+
+    const parentGroup = db.groups.find((item) => item.id === "g-dev")!;
+    parentGroup.members = ["po", "dev", "qa", "arch"];
+    parentGroup.models = { conversation: { ref: longClaude, thinking: "medium" }, work: { ref: longCodex, thinking: "high" } };
+    parentGroup.memberModels = { dev: { work: { ref: longGemini, thinking: "high" } } };
+    parentGroup.replyMode = "owner";
+    parentGroup.busy = ["qa"];
+
+    const topicA: GroupSummary = {
+      ...parentGroup,
+      id: "t-p3-a",
+      parentId: parentGroup.id,
+      name: "订单导出性能优化与分页重构方案",
+      replyMode: "all",
+      overrides: {
+        replyMode: "all",
+        models: { conversation: { ref: longGemini, thinking: "high" } },
+        memberModels: { po: { work: { ref: longClaude, thinking: "high" } } },
+      },
+      memberModels: {
+        ...parentGroup.memberModels,
+        po: { work: { ref: longClaude, thinking: "high" } },
+      },
+      busy: ["dev"],
+      unread: 0,
+    };
+    const topicB: GroupSummary = {
+      ...parentGroup,
+      id: "t-p3-b",
+      parentId: parentGroup.id,
+      name: "夜间日志归档脚本排查",
+      replyMode: "owner",
+      overrides: {},
+      busy: ["qa"],
+      unread: 0,
+    };
+    db.groups.push(topicA, topicB);
+    db.groupItems[topicA.id] = [
+      { kind: "user", id: "p3-u1", at: at(0, 9, 10), text: "先把订单导出接口的分页慢查询定位清楚，再定改造方案。", speaker: "user" },
+      { kind: "assistant", id: "p3-a1", at: at(0, 9, 11), text: "好，我让全栈工程与自动化运维首席助手跑一遍慢查询剖析，输出索引建议。", speaker: "po" },
+    ];
+    db.groupItems[topicB.id] = [
+      { kind: "user", id: "p3-u2", at: at(0, 8, 30), text: "看看昨晚的日志归档为什么超时。", speaker: "user" },
+    ];
+
+    groupRules[parentGroup.id] = [
+      { id: "p3-r1", text: "对外发布新版本或发公告前先问我", changedAt: at(2, 9) },
+      { id: "p3-r2", text: "修改生产数据库索引前先给出备份方案并确认", changedAt: at(2, 9) },
+      { id: "p3-r3", text: "日常排查直接运行只读诊断命令，不用每次问", changedAt: at(2, 9) },
+    ];
+    groupRuleOverrides[topicA.id] = {
+      own: [{ id: "p3-own-1", text: "导出超过十万行数据时自动拆成异步任务", changedAt: at(0, 9) }],
+      changed: { "p3-r2": { text: "修改索引前先在预发库压测验证，通过后再问我上线", changedAt: at(0, 9) } },
+      hidden: { "p3-r3": at(0, 9) },
+    };
+
+    db.assistantSkills[parentGroup.id] = [
+      { name: "sql-tuning", title: "慢查询定位流程", description: "先看执行计划再加联合索引", path: `/mock/groups/${parentGroup.id}/skills/sql-tuning/SKILL.md`, version: 1, createdAt: at(3, 9), updatedAt: at(1, 9), uses: 2, enabled: true },
+      { name: "release-check", title: "发版前回归核对", description: "核对类型检查、单测与端到端验证", path: `/mock/groups/${parentGroup.id}/skills/release-check/SKILL.md`, version: 1, createdAt: at(3, 9), updatedAt: at(1, 9), uses: 1, enabled: true },
+    ];
+
+    db.routines.push(
+      { id: "p3-rt-topicA", assistantId: parentGroup.ownerId, groupId: topicA.id, name: "导出慢查询巡检", instruction: "统计超过 2 秒的导出接口请求", schedules: ["0 9 * * *"], active: true, createdAt: at(1, 9), runs: [{ at: at(0, 9), status: "done" }] },
+      { id: "p3-rt-topicB", assistantId: parentGroup.ownerId, groupId: topicB.id, name: "归档脚本超时告警", instruction: "检查夜间归档脚本耗时", schedules: ["*/30 * * * *"], active: true, createdAt: at(1, 9), runs: [{ at: at(0, 8), status: "done" }] },
+    );
+
+    const example = Object.values(db.jobs)[0]!;
+    delete db.jobs["t-g-dev"];
+    db.jobs["p3-job-a1"] = { ...example, id: "p3-job-a1", groupId: topicA.id, assistantId: "dev", title: "剖析导出 SQL 执行计划", status: "running", createdAt: at(0, 9, 12), startedAt: at(0, 9, 12), activity: [{ at: at(0, 9, 13), verb: "跑", text: "EXPLAIN ANALYZE SELECT * FROM orders" }] };
+    db.jobs["p3-job-a2"] = { ...example, id: "p3-job-a2", groupId: topicA.id, assistantId: "po", title: "整理分批导出方案文档", status: "done", createdAt: at(0, 8, 50), startedAt: at(0, 8, 50), endedAt: at(0, 8, 55), durationMs: 300_000, activity: [] };
+    db.jobs["p3-job-b1"] = { ...example, id: "p3-job-b1", groupId: topicB.id, assistantId: "qa", title: "复现夜间归档脚本卡顿", status: "running", createdAt: at(0, 8, 35), startedAt: at(0, 8, 35), activity: [] };
+  }
+  let globalRules: Rule[] = [
+    ...[
+      L("删除或覆盖文件、数据和备份之前，先问我。", "Ask me before deleting or overwriting files, data or backups."),
+      L("对外发消息、发邮件、发布内容，或者付费、充值、改计费之前，先问我。", "Ask me before sending messages or emails, publishing content, or paying, topping up or changing billing."),
+      L("停止或重启别人正在用的服务和设备之前，先问我。", "Ask me before stopping or restarting services or devices that others are using."),
+      L("改网络、防火墙、登录方式这类可能让我连不上的设置之前，先问我。", "Ask me before changing network, firewall or sign-in settings that could cut off my access."),
+      L("过去的记录是线索不是现状：动手前先核实实际状态。", "Past records are leads, not the current state: check the actual state before acting."),
+      L("改配置、改数据前先留好退路（备份或记下原值）；改完用实际效果验证，不只看命令返回。", "Before changing configuration or data, keep a way back (a backup or the original values); afterwards, verify the actual effect, not just the command's output."),
+      L("凭据（密码、密钥、令牌、Cookie）只在用的时候读取，不回显，不写进文件和报告，也不存起来。", "Read credentials (passwords, keys, tokens, cookies) only when you use them; don't echo them, write them into files or reports, or store them."),
+    ].map((text, i) => ({ id: `global-${i}`, text, changedAt: i === 6 && !scene.startsWith("readme-") ? minsAgo(90) : at(10, 9) })),
+  ];
+  groupRules["g-dev"] ??= [
+    { id: "dev-r1", text: L("合并到主分支并触发部署前先问我", "Ask before merging to main and triggering deployment"), changedAt: at(3, 9) },
+    { id: "dev-r2", text: L("日常修小问题先跑单测和类型检查，全部通过后直接提交", "Run unit tests and typecheck before committing routine fixes directly"), changedAt: at(2, 9) },
+    { id: "dev-r3", text: L("新增第三方依赖前先说明原因和替代方案", "Explain the reason and alternatives before adding a new dependency"), changedAt: minsAgo(45) },
+  ];
   if (new URLSearchParams(globalThis.location?.search ?? "").has("citation")) (db.items.hob ??= []).push({ kind: "assistant", id: "mock-citation", at: new Date().toISOString(), text: "这里是资料里的结论：[工作记录.md](#k/k-2/0)。" });
   let collections: KnowledgeCollection[] = [{ id: "kc-1", name: L("工作资料", "Work docs"), createdAt: minsAgo(1000), count: 0 }, { id: "kc-2", name: L("灵感收藏", "Ideas"), createdAt: minsAgo(900), count: 0 }];
   let entries: KnowledgeEntry[] = [
@@ -3113,10 +4054,65 @@ export function createMock(scene: SceneId = "s1"): HobApi {
   }
   const hob = db.assistants.find((a) => a.id === "hob");
   if (hob) hob.knowledge = ["kc-1"];
+  if (scene.startsWith("assistant-topics")) {
+    entries.unshift(
+      {
+        id: "k-tp-move-1",
+        origin: "output",
+        name: L("搬家团队报价对比.md", "moving-quotes.md"),
+        description: L("三家搬家公司车型与报价明细", "Quotes and vehicle comparison for three movers"),
+        kind: "markdown",
+        path: "/mock/knowledge/搬家团队报价对比.md",
+        hash: "hash-tp-move-1",
+        size: 3840,
+        createdAt: minsAgo(25),
+        updatedAt: minsAgo(25),
+        source: { assistantId: "planner", jobId: "t-tp-move-1", topicId: "tp-move" },
+        collections: [],
+      },
+      {
+        id: "k-tp-checkup-1",
+        origin: "output",
+        name: L("体检中心周末号源.csv", "weekend-checkup-slots.csv"),
+        description: L("两家体检中心周六上午名额清单", "Saturday morning slot inventory"),
+        kind: "csv",
+        path: "/mock/knowledge/体检中心周末号源.csv",
+        hash: "hash-tp-checkup-1",
+        size: 2150,
+        createdAt: minsAgo(15),
+        updatedAt: minsAgo(15),
+        source: { assistantId: "planner", jobId: "t-tp-checkup-1", topicId: "tp-checkup" },
+        collections: [],
+      },
+    );
+  }
   let embeddingKeyConfigured = false;
   const listeners = new Set<(ev: HobEvent) => void>();
   const emit = (ev: HobEvent) => listeners.forEach((l) => l(ev));
   const assistant = (id: string) => db.assistants.find((a) => a.id === id);
+  /** 把标志物写在头像上（演示）：自定义头像原地改，预设头像新建一个自定义头像再指过去。改了返回 true。 */
+  const writeEmblem = (a: AssistantSummary, emblem: string | undefined, by: "user" | "model" = "user"): boolean => {
+    const parsed = parseSprite(a.sprite);
+    // 改的是 db 里那一份；共享登记表里的是克隆，只拿来查预设头像的画法
+    const stored = db.faces.find((item) => item.id === parsed?.face);
+    const preset = faceById(parsed?.face);
+    if (!emblem) {
+      if (!stored) return false;
+      delete stored.emblem;
+      delete stored.emblemBy;
+      return true;
+    }
+    if (stored) {
+      stored.emblem = emblem;
+      stored.emblemBy = by;
+      return true;
+    }
+    const id = `f-${Math.random().toString(36).slice(2, 8).padEnd(6, "0")}`;
+    const created: Face = { id, name: emblem, preset: false, emblem, emblemBy: by, ...(preset?.flame ? { flame: preset.flame } : {}), createdBy: a.id };
+    db.faces = [...db.faces, created];
+    a.sprite = `${id}:${parsed?.color ?? "orange"}`;
+    return true;
+  };
   /** 模拟模式里的记忆设置：没配 Lore 时缺省本地记忆。 */
   const keys = new Set<string>(["anthropic", "my-proxy"]);
   let desktop = clone(DESKTOP_VIEWS[desktopMockScene()]);
@@ -3204,8 +4200,9 @@ export function createMock(scene: SceneId = "s1"): HobApi {
 
   const assistantName = (id: string) => db.assistants.find((a) => a.id === id)?.name ?? id;
 
-  function matchesGroup(actual: string | undefined, requested: string): boolean {
+  function matchesGroup(actual: string | undefined, requested: string, exact = false): boolean {
     if (requested === "none") return !actual;
+    if (exact) return actual === requested;
     const selected = db.groups.find((group) => group.id === requested);
     const root = selected?.parentId ?? requested;
     return actual === root || db.groups.some((group) => group.id === actual && group.parentId === root);
@@ -3240,6 +4237,44 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     const item = db.items.hob.find((row) => row.id === id)! as Extract<Item, { kind: "assistant" }>;
     return { conversation: { kind: "assistant" as const, id: "hob" }, itemId: id, speaker: "hob", at: item.at, starredAt: minsAgo(i), text: item.text };
   }) : [];
+  // 头像生成（演示）：开一个 run，每隔一会儿推进一步，最后拿一只现成的像素动物当结果
+  const startAvatarGen = async (seriesId: string, faces: string[]) => {
+    if (scene === "avatar-nogen") throw new ApiError(400, "尚未配置图像生成：请在「设置 → 图像生成」中配置。");
+    const runs = faces.flatMap((face) => {
+      const users = db.assistants.filter((entry) => parseSprite(entry.sprite)?.face === face);
+      if (!faceById(face)) throw new ApiError(404, "没有这个头像。");
+      if (db.avatars.runs.some((run) => run.seriesId === seriesId && run.face === face && run.status === "running")) return [];
+      const run: AvatarGenRun = { id: uid("gen-"), seriesId, face, assistantId: users[0]?.id ?? "", assistantName: users.map((entry) => entry.name).join("、") || faceById(face)!.name, status: "running", step: "image", role: { face, name: faceById(face)!.name, subject: "A single character avatar", action: "", emblem: false }, attempts: [], startedAt: new Date().toISOString() };
+      return [run];
+    });
+    runs.forEach((run, index) => {
+      db.avatars.runs = [run, ...db.avatars.runs];
+      emit({ type: "avatar-gen", run: clone(run) });
+      const art = Object.values(MOCK_GEN_ART)[index % 3]!;
+      const image = { path: "/mock/avatar-gen/fitness-2-pass.png", width: 1024, height: 1024 };
+      const steps: Partial<AvatarGenRun>[] = [
+        { attempts: [{ n: 1, image }], step: "normalize" },
+        { attempts: [{ n: 1, image, result: art }], step: "check" },
+      ];
+      steps.forEach((patch, step) => setTimeout(() => {
+        const latest = db.avatars.runs.find((entry) => entry.id === run.id);
+        if (!latest || latest.status !== "running") return;
+        Object.assign(latest, clone(patch));
+        emit({ type: "avatar-gen", run: clone(latest) });
+      }, 900 * (step + 1)));
+      setTimeout(() => {
+        const latest = db.avatars.runs.find((entry) => entry.id === run.id);
+        if (!latest || latest.status !== "running") return;
+        const subject = latest.role?.subject ?? "";
+        const name = latest.role?.name ?? subject;
+        const character = { id: run.id, name, keywords: [], face: run.face, defaultColor: "blue" as const, art: art.art, pal: art.pal, eyeBg: art.eyeBg };
+        db.avatars.generated = [...db.avatars.generated.filter((entry) => entry.face !== run.face || entry.seriesId !== seriesId), { id: run.id, seriesId, face: run.face, createdAt: new Date().toISOString(), subject, character }];
+        Object.assign(latest, { status: "done", step: undefined, characterId: run.id, endedAt: new Date().toISOString() });
+        emit({ type: "avatar-gen", run: clone(latest), generated: clone(db.avatars.generated) });
+      }, 900 * 4);
+    });
+    return { runs: clone(runs) };
+  };
   return {
     stars: async () => ({ stars: clone(stars) }),
     addStar: async ({ conversation, itemId }) => {
@@ -3254,12 +4289,36 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     },
     deleteStar: async ({ conversation, itemId }) => { stars = stars.filter((star) => star.conversation.kind !== conversation.kind || star.conversation.id !== conversation.id || star.itemId !== itemId); emit({ type: "stars" }); return { ok: true }; },
     searchHistory: async (query) => {
-      const words = query.toLowerCase().trim().split(/\s+/);
-      const rows = [...Object.entries(db.items).flatMap(([id, items]) => items.map((item) => ({ ref: { kind: "assistant" as const, id }, item }))), ...Object.entries(db.groupItems).flatMap(([id, items]) => items.map((item) => ({ ref: { kind: "group" as const, id }, item })))];
-      const results = rows.flatMap(({ ref, item }) => {
+      const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+      const snippetOf = (text: string) => {
+        const lower = text.toLowerCase();
+        const pos = words.length ? Math.min(...words.map((w) => lower.indexOf(w)).filter((i) => i >= 0)) : 0;
+        const start = Math.max(0, pos - 40);
+        const end = Math.min(text.length, pos + 80);
+        return `${start ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ")}${end < text.length ? "…" : ""}`;
+      };
+      const rows: { ref: import("../../shared/types.ts").ConversationRef; ownerId: string; item: Item | GroupItem }[] = [
+        ...Object.entries(db.items).flatMap(([key, items]) => {
+          const at = key.indexOf("@");
+          const ref: import("../../shared/types.ts").ConversationRef = at !== -1
+            ? { kind: "topic", id: key.slice(at + 1) }
+            : { kind: "assistant", id: key };
+          const ownerId = at !== -1 ? key.slice(0, at) : key;
+          return items.map((item) => ({ ref, ownerId, item }));
+        }),
+        ...Object.entries(db.groupItems).flatMap(([id, items]) => items.map((item) => ({ ref: { kind: "group" as const, id }, ownerId: id, item }))),
+      ];
+      const results = rows.flatMap(({ ref, ownerId, item }) => {
         if ((item.kind !== "user" && item.kind !== "assistant") || !words.every((word) => item.text.toLowerCase().includes(word))) return [];
-        const speaker = "speaker" in item ? String(item.speaker) : item.kind === "user" ? "user" : ref.id;
-        return [{ conversation: ref, conversationName: (ref.kind === "assistant" ? db.assistants.find((a) => a.id === ref.id)?.name : db.groups.find((g) => g.id === ref.id)?.name) ?? ref.id, itemId: item.id, speaker, speakerName: speaker === "user" ? "用户" : db.assistants.find((a) => a.id === speaker)?.name ?? speaker, at: item.at, snippet: item.text.slice(0, 150), starred: stars.some((star) => star.conversation.kind === ref.kind && star.conversation.id === ref.id && star.itemId === item.id) }];
+        const speaker = "speaker" in item ? String(item.speaker) : item.kind === "user" ? "user" : ownerId;
+        const topic = ref.kind === "topic" ? db.assistantTopics.find((t) => t.id === ref.id) : undefined;
+        const assistantName = db.assistants.find((a) => a.id === ownerId)?.name ?? ownerId;
+        const conversationName = ref.kind === "topic"
+          ? (topic ? `${assistantName} · ${topic.name}` : ref.id)
+          : ref.kind === "assistant"
+            ? assistantName
+            : db.groups.find((g) => g.id === ref.id)?.name ?? ref.id;
+        return [{ conversation: ref, conversationName, itemId: item.id, speaker, speakerName: speaker === "user" ? "用户" : db.assistants.find((a) => a.id === speaker)?.name ?? speaker, at: item.at, snippet: snippetOf(item.text), starred: stars.some((star) => star.conversation.kind === ref.kind && star.conversation.id === ref.id && star.itemId === item.id) }];
       }).sort((a, b) => b.at.localeCompare(a.at));
       return { results: results.slice(0, 50), total: results.length };
     },
@@ -3281,7 +4340,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     },
     knowledge: async (query = {}) => {
       const q = query.q?.toLowerCase();
-      const matches = entries.filter((e) => (!query.origin || e.origin === query.origin) && (!query.collection || e.collections.includes(query.collection)) && (!query.kind || knowledgeGroup(e.kind) === query.kind) && (!query.assistantId || e.source?.assistantId === query.assistantId) && (!query.groupId || matchesGroup(e.source?.jobId ? db.jobs[e.source.jobId]?.groupId : undefined, query.groupId)) && (!query.before || e.updatedAt < query.before) && (!q || `${e.name} ${e.description}`.toLowerCase().includes(q)));
+      const matches = entries.filter((e) => (!query.origin || e.origin === query.origin) && (!query.collection || e.collections.includes(query.collection)) && (!query.kind || knowledgeGroup(e.kind) === query.kind) && (!query.assistantId || e.source?.assistantId === query.assistantId) && (!query.groupId || matchesGroup(e.source?.jobId ? db.jobs[e.source.jobId]?.groupId : undefined, query.groupId, query.exact)) && (!query.topicId || (e.origin === "output" && (e.source?.topicId === query.topicId || (!!e.source?.jobId && db.jobs[e.source.jobId]?.topicId === query.topicId)))) && (!query.before || e.updatedAt < query.before) && (!q || `${e.name} ${e.description}`.toLowerCase().includes(q)));
       const limit = query.limit ?? 50;
       return { entries: clone(matches.slice(0, limit).map((e) => q ? { ...e, snippet: e.description ?? e.name } : e)), hasMore: matches.length > limit, collections: clone(collections.map((c) => ({ ...c, count: entries.filter((e) => e.collections.includes(c.id)).length, indexed: entries.filter((e) => e.collections.includes(c.id) && e.index?.state === "ready").length, failed: entries.filter((e) => e.collections.includes(c.id) && e.index?.state === "failed").length, unsupported: entries.filter((e) => e.collections.includes(c.id) && e.index?.state === "unsupported").length }))) };
     },
@@ -3301,27 +4360,34 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     logout: async () => {},
     bootstrap: async () => ({
       assistants: clone(db.assistants),
+      assistantTopics: clone(db.assistantTopics),
       jobs: clone(Object.values(db.jobs)),
       delegations: clone(Object.values(db.delegations)),
       routines: clone(db.routines),
       approvals: clone(Object.values(db.approvals).filter((a) => a.status === "pending")),
       settings: clone(db.settings),
       update: clone(mockUpdate),
+      pluginUpdates: mockPluginUpdates(),
+      avatars: clone(db.avatars),
+      faces: clone(db.faces),
     }),
     settings: async () => clone(db.settings),
     rules: async () => ({ rules: clone(globalRules) }),
     saveRules: async (rules) => {
-      globalRules = rules.map((rule) => ({ ...rule, id: rule.id ?? `rule-${crypto.randomUUID()}`, changedAt: globalRules.find((old) => old.id === rule.id && old.text === rule.text && old.mode === rule.mode)?.changedAt ?? new Date().toISOString() }));
+      globalRules = rules.map((rule) => ({ ...rule, id: rule.id ?? `rule-${crypto.randomUUID()}`, changedAt: globalRules.find((old) => old.id === rule.id && old.text === rule.text)?.changedAt ?? new Date().toISOString() }));
       emit({ type: "rules" });
       return { rules: clone(globalRules) };
     },
     models: async () => ({
       ...clone(MOCK_MODELS),
-      models: mockPluginModels.length
-        ? clone(mockPluginModels)
-        : scene.startsWith("readme-")
-          ? clone(MOCK_MODELS.models.slice(0, 2)).map((model, i) => ({ ...model, ref: i ? "anthropic/claude-sonnet" : "openai/gpt-5", name: i ? "Claude Sonnet" : "GPT-5" }))
-          : clone(MOCK_MODELS.models),
+      models: [
+        ...(mockPluginModels.length
+          ? clone(mockPluginModels)
+          : scene.startsWith("readme-")
+            ? clone(MOCK_MODELS.models.slice(0, 2)).map((model, i) => ({ ...model, ref: i ? "anthropic/claude-sonnet" : "openai/gpt-5", name: i ? "Claude Sonnet" : "GPT-5" }))
+            : clone(MOCK_MODELS.models)),
+        ...clone(extraMockModels),
+      ],
       roster: clone(db.settings.settings.models.roster),
     }),
     providers: async () => providersView(),
@@ -3485,15 +4551,21 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     refreshPluginSources: async () => ({ ok: true }),
     addPluginSource: async url => { const source = { id: `source-${pluginSources.length}`, url, name: url }; pluginSources.push(source); return clone(source); },
     deletePluginSource: async id => { const index = pluginSources.findIndex(source => source.id === id); if (index >= 0) pluginSources.splice(index, 1); return { ok: true as const }; },
-    installPlugin: async id => { const p = makePlugin(id, "official"); pluginViews.push(p); return clone(p); },
-    updatePlugin: async id => clone(mockPlugin(id)),
+    installPlugin: async id => { const p = makePlugin(id, "official"); pluginViews.push(p); emit({ type: "plugin-updates", updates: mockPluginUpdates() }); return clone(p); },
+    updatePlugin: async id => {
+      const p = mockPlugin(id);
+      const entry = pluginCatalog.find((item) => item.id === id && (item.source ?? "official") === p.plugin.source);
+      if (entry && newerPluginVersion(entry.version, p.plugin.version)) p.plugin.version = entry.version;
+      emit({ type: "plugin-updates", updates: mockPluginUpdates() });
+      return clone(p);
+    },
     patchPlugin: async (id, patch) => { const p = mockPlugin(id); if (patch.enabled !== undefined) p.plugin.enabled = patch.enabled; if (patch.assistants !== undefined) p.plugin.assistants = patch.assistants ?? undefined; if (patch.tools) { p.plugin.tools = patch.tools; for (const service of p.services) for (const tool of service.tools) tool.enabled = p.plugin.tools[tool.name]?.enabled !== false; } return clone(p); },
     savePluginConfig: async (id, values) => { const p = mockPlugin(id); for (const [key, value] of Object.entries(values)) { const field = p.config[key]; if (!field) throw new Error(`未声明的配置项 ${key}`); if (field.sensitive) field.configured = value !== null && value !== ""; else { field.value = value; if (value === null) delete p.plugin.config[key]; else p.plugin.config[key] = value; } } p.missing = Object.entries(p.config).filter(([, field]) => field.required && !(field.sensitive ? field.configured : field.value !== undefined && field.value !== null && field.value !== "")).map(([key]) => key); for (const service of p.services) { service.status = p.missing.length ? "pending_config" : service.oauth?.declared && !service.oauth.loggedIn ? "needs_login" : "connected"; service.missing = p.missing; } return clone(p); },
     addPluginProfile: async (id, name) => { const p = mockPlugin(id); if (!name.trim()) throw new Error("名称不能为空"); if ((p.profiles ?? []).some(profile => profile.name === name.trim())) throw new Error(`已经有叫「${name.trim()}」的配置了`); const profile = { id: `email-profile-${Date.now()}`, name: name.trim(), config: Object.fromEntries(Object.entries(p.config).map(([key, field]) => [key, { ...field, ...(field.sensitive ? { configured: false } : {}) }])), missing: Object.entries(p.config).filter(([, field]) => field.required).map(([key]) => key) }; (p.profiles ??= []).push(profile); return clone(p); },
     updatePluginProfile: async (id, profileId, name) => { const p = mockPlugin(id); const profile = p.profiles?.find(item => item.id === profileId); if (!profile) throw new Error("配置不存在"); if (!name.trim()) throw new Error("名称不能为空"); if ((p.profiles ?? []).some(item => item.id !== profileId && item.name === name.trim())) throw new Error(`已经有叫「${name.trim()}」的配置了`); profile.name = name.trim(); return clone(p); },
     deletePluginProfile: async (id, profileId) => { const p = mockPlugin(id); p.profiles = (p.profiles ?? []).filter(profile => profile.id !== profileId); return clone(p); },
     savePluginProfileConfig: async (id, profileId, values) => { const p = mockPlugin(id); const profile = p.profiles?.find(item => item.id === profileId); if (!profile) throw new Error("配置不存在"); for (const [key, value] of Object.entries(values)) { const field = mockProfileFields(p, profile)[key]; if (!field) throw new Error(`未声明的配置项 ${key}`); if (field.sensitive) field.configured = value !== null && value !== ""; else field.value = value; } profile.missing = Object.entries(profile.config).filter(([, field]) => field.required && !(field.sensitive ? field.configured : field.value !== undefined && field.value !== null && field.value !== "")).map(([key]) => key); return clone(p); },
-    deletePlugin: async id => { const index = pluginViews.findIndex(p => p.plugin.id === id); if (index >= 0) pluginViews.splice(index, 1); return { ok: true }; },
+    deletePlugin: async id => { const index = pluginViews.findIndex(p => p.plugin.id === id); if (index >= 0) pluginViews.splice(index, 1); emit({ type: "plugin-updates", updates: mockPluginUpdates() }); return { ok: true }; },
     addCustomPlugin: async id => { const p = makePlugin(id, "custom"); pluginViews.push(p); return clone(p); },
     startPluginOAuth: async (id, name) => { const service = mockPlugin(id).services.find(s => s.name === name); if (service?.oauth) { service.oauth.loggedIn = true; service.status = "connected"; } return { authorized: true, callbackUrl: `${globalThis.location?.origin ?? "http://localhost"}/api/plugins/oauth/callback` }; },
     disconnectPluginOAuth: async (id, name) => { const p = mockPlugin(id); const service = p.services.find(s => s.name === name); if (service?.oauth) { service.oauth.loggedIn = false; service.status = "needs_login"; } return clone(p); },
@@ -3798,15 +4870,51 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       };
       return clone({ ...memory, revision: db.settings.revision });
     },
-    items: async (assistantId) => ({
-      items: clone(db.items[assistantId] ?? []),
-      approvals: clone(Object.values(db.approvals)),
-      jobs: clone(Object.values(db.jobs)),
-      drafts: clone(Object.values(db.drafts)),
-      delegations: clone(Object.values(db.delegations)),
-      cards: clone(Object.values(db.cards)),
-      hasMore: false,
-    }),
+    items: async (assistantId, before, limit = 50) => {
+      const all = db.items[assistantId] ?? [];
+      const found = before ? all.findIndex((item) => item.id === before) : all.length;
+      const end = found === -1 ? all.length : found;
+      const start = Math.max(0, end - limit);
+      return {
+        items: clone(all.slice(start, end)),
+        approvals: clone(Object.values(db.approvals)),
+        jobs: clone(Object.values(db.jobs)),
+        drafts: clone(Object.values(db.drafts)),
+        delegations: clone(Object.values(db.delegations)),
+        cards: clone(Object.values(db.cards)),
+        hasMore: start > 0,
+      };
+    },
+    exportAssistant: async (assistantId, topicId) => {
+      const a = assistant(assistantId);
+      if (!a) throw new ApiError(404, "助手不存在");
+      const topic = topicId ? db.assistantTopics.find((item) => item.id === topicId && item.assistantId === assistantId) : undefined;
+      if (topicId && !topic) throw new ApiError(404, "话题不存在");
+      const key = topic ? `${assistantId}@${topic.id}` : assistantId;
+      const messages = itemsToExportMessages(db.items[key] ?? [], {
+        defaultAssistantName: a.name,
+        assistantName: (id) => db.assistants.find((item) => item.id === id)?.name,
+        formatTime: (iso) => iso.slice(0, 19).replace("T", " "),
+        job: (id) => db.jobs[id],
+        approval: (id) => db.approvals[id],
+        card: (id) => db.cards[id],
+        delegation: (id) => db.delegations[id],
+        draft: (id) => db.drafts[id],
+        topic: (id) => db.groups.find((item) => item.id === id) ?? db.assistantTopics.find((item) => item.id === id),
+      });
+      const title = topic ? `${a.name} · ${topic.name}` : a.name;
+      const subtitle = topic ? (topic.closeNote || a.duty || undefined) : (a.duty || undefined);
+      const now = new Date().toISOString();
+      return {
+        filename: safeExportFilename(title, now.slice(0, 10)),
+        content: formatConversationMarkdown({
+          title,
+          ...(subtitle ? { subtitle } : {}),
+          exportedAt: now.slice(0, 19).replace("T", " "),
+          messages,
+        }),
+      };
+    },
     profile: async (assistantId) => {
       const a = assistant(assistantId);
       if (!a) throw new Error(`没有这个助手：${assistantId}`);
@@ -3857,40 +4965,385 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     },
     stopAssistant: async (assistantId) => setAssistant(assistantId, { busy: false }),
     markRead: async (assistantId) => setAssistant(assistantId, { unread: 0 }),
+    assistantTopics: async (assistantId) => clone(db.assistantTopics.filter((t) => t.assistantId === assistantId)),
+    createAssistantTopic: async (assistantId, body) => {
+      const a = assistant(assistantId);
+      if (!a) throw new ApiError(404, "助手不存在");
+      if (!a.topics) throw new ApiError(400, "这个助手是单会话模式，先在助手设置里改成多话题");
+      const rawTitle = body.title?.trim();
+      if (rawTitle && [...rawTitle].length > 40) throw new ApiError(400, `话题名最多 40 字（现在 ${[...rawTitle].length} 字）`);
+      const cwd = body.cwd?.trim();
+      if (cwd && a.cwd) throw new ApiError(400, `助手绑定了工作目录 ${a.cwd}，话题沿用它，不能另外绑定`);
+      if (cwd && !cwd.startsWith("/") && !cwd.startsWith("~")) throw new ApiError(400, "工作目录必须填写绝对路径（如 /workspace/app）。");
+      const text = body.text?.trim() ?? "";
+      const name = rawTitle || (text ? ([...text].length > 20 ? `${[...text].slice(0, 20).join("")}…` : text) : "新话题");
+      const now = new Date().toISOString();
+      const topic: AssistantTopicSummary = {
+        id: uid("tp-"),
+        assistantId,
+        name,
+        ...(!rawTitle ? { nameAuto: true as const } : {}),
+        ...(cwd ? { cwd } : {}),
+        createdAt: now,
+        createdBy: "user",
+        unread: 0,
+        busy: false,
+        ...(text ? { last: { at: now, text } } : {}),
+      };
+      db.assistantTopics.push(topic);
+      const key = `${assistantId}@${topic.id}`;
+      db.items[key] = [];
+      let item: Item | undefined;
+      if (text || body.files?.length) {
+        item = {
+          kind: "user",
+          id: uid("mock-u"),
+          at: now,
+          text,
+          ...(body.quote ? { quote: body.quote } : {}),
+          ...(body.files?.length ? { files: body.files } : {}),
+        };
+        db.items[key].push(item);
+        topic.busy = true;
+        emit({ type: "assistant_topic", topic: clone(topic) });
+        setTimeout(() => {
+          const reply: Item = { kind: "assistant", id: uid("mock-a"), at: new Date().toISOString(), text: "收到，已在新话题里记下。" };
+          db.items[key].push(reply);
+          emit({ type: "item", assistantId, topicId: topic.id, item: clone(reply) });
+          topic.busy = false;
+          topic.last = { at: reply.at, text: reply.text };
+          emit({ type: "assistant_topic", topic: clone(topic) });
+        }, 320);
+      } else {
+        emit({ type: "assistant_topic", topic: clone(topic) });
+      }
+      return { topic: clone(topic), ...(item ? { item: clone(item) } : {}) };
+    },
+    renameAssistantTopic: async (assistantId, topicId, title) => {
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!topic) throw new ApiError(404, "话题不存在");
+      const trimmed = title.trim();
+      if (!trimmed) throw new ApiError(400, "话题名不能为空");
+      if ([...trimmed].length > 40) throw new ApiError(400, `话题名最多 40 字（现在 ${[...trimmed].length} 字）`);
+      delete topic.nameAuto;
+      topic.name = trimmed;
+      emit({ type: "assistant_topic", topic: clone(topic) });
+      return clone(topic);
+    },
+    closeAssistantTopic: async (assistantId, topicId, body) => {
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!topic) throw new ApiError(404, "话题不存在");
+      topic.closedAt = topic.closedAt ?? new Date().toISOString();
+      if (body?.note?.trim()) topic.closeNote = body.note.trim();
+      else delete topic.closeNote;
+      topic.busy = false;
+      emit({ type: "assistant_topic", topic: clone(topic) });
+      return clone(topic);
+    },
+    reopenAssistantTopic: async (assistantId, topicId) => {
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!topic) throw new ApiError(404, "话题不存在");
+      delete topic.closedAt;
+      delete topic.closeNote;
+      emit({ type: "assistant_topic", topic: clone(topic) });
+      return clone(topic);
+    },
+    assistantTopicItems: async (assistantId, topicId, before, limit = 50) => {
+      const all = db.items[`${assistantId}@${topicId}`] ?? [];
+      const found = before ? all.findIndex((item) => item.id === before) : all.length;
+      const end = found === -1 ? all.length : found;
+      const start = Math.max(0, end - limit);
+      return {
+        items: clone(all.slice(start, end)),
+        approvals: clone(Object.values(db.approvals).filter((a) => a.assistantId === assistantId && a.topicId === topicId)),
+        jobs: clone(Object.values(db.jobs).filter((j) => j.assistantId === assistantId && j.topicId === topicId)),
+        drafts: [],
+        delegations: [],
+        cards: [],
+        hasMore: start > 0,
+      };
+    },
+    sendAssistantTopicMessage: async (assistantId, topicId, body) => {
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!topic) throw new ApiError(404, "话题不存在");
+      if (topic.closedAt) throw new ApiError(400, "这个话题已关闭，重新打开后才能发消息");
+      const time = new Date().toISOString();
+      const key = `${assistantId}@${topicId}`;
+      const item: Item = {
+        kind: "user",
+        id: uid("mock-u"),
+        at: time,
+        text: body.text,
+        ...(body.quote ? { quote: body.quote } : {}),
+        ...(body.files?.length ? { files: body.files } : {}),
+      };
+      (db.items[key] ??= []).push(item);
+      emit({ type: "item", assistantId, topicId, item: clone(item) });
+      topic.last = { at: time, text: body.text };
+      topic.busy = true;
+      emit({ type: "assistant_topic", topic: clone(topic) });
+      setTimeout(() => {
+        const reply: Item = { kind: "assistant", id: uid("mock-a"), at: new Date().toISOString(), text: "收到。" };
+        (db.items[key] ??= []).push(reply);
+        emit({ type: "item", assistantId, topicId, item: clone(reply) });
+        topic.last = { at: reply.at, text: reply.text };
+        topic.busy = false;
+        emit({ type: "assistant_topic", topic: clone(topic) });
+      }, 320);
+      return { item: clone(item) };
+    },
+    readAssistantTopic: async (assistantId, topicId) => {
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!topic || !topic.unread) return;
+      topic.unread = 0;
+      emit({ type: "assistant_topic", topic: clone(topic) });
+    },
+    stopAssistantTopic: async (assistantId, topicId) => {
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!topic) return;
+      topic.busy = false;
+      emit({ type: "assistant_topic", topic: clone(topic) });
+    },
+    enableAssistantTopics: async (assistantId) => {
+      const a = assistant(assistantId);
+      if (!a) throw new ApiError(404, "助手不存在");
+      if (a.primary) throw new ApiError(400, "主助手暂不支持多话题");
+      if (!a.topics) {
+        const now = new Date().toISOString();
+        a.topics = { enabledAt: now };
+        const note: Item = { kind: "note", id: uid("mock-n"), at: now, icon: "info", text: "已开启多话题，这里是主对话" };
+        pushItem(assistantId, note);
+        a.last = { at: now, text: note.text };
+        emit({ type: "assistant", assistant: clone(a) });
+      }
+      return clone(a);
+    },
+    assistantTopicConfig: async (assistantId, topicId): Promise<TopicConfigView> => {
+      const a = assistant(assistantId);
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!a || !topic) throw new ApiError(404, "话题不存在");
+      const parentRules = db.rules[assistantId] ?? [];
+      const rov = assistantRuleOverridesOf(assistantId, topicId);
+      const rules: EffectiveRule[] = [
+        ...parentRules.flatMap((rule): EffectiveRule[] => {
+          if (Object.prototype.hasOwnProperty.call(rov.hidden, rule.id)) return [];
+          const changed = Object.prototype.hasOwnProperty.call(rov.changed, rule.id) ? rov.changed[rule.id] : undefined;
+          if (!changed) return [{ ...rule, from: "parent" }];
+          return [{ id: rule.id, text: changed.text, changedAt: changed.changedAt, from: "parent", changed: true }];
+        }),
+        ...rov.own.map((rule): EffectiveRule => ({ ...rule, from: "topic" })),
+      ];
+      const hiddenRules = parentRules.filter((rule) => Object.prototype.hasOwnProperty.call(rov.hidden, rule.id));
+      const models = db.settings.settings.models;
+      const modelEntry = (key: "conversation" | "work") => {
+        const topicPick = topic.overrides?.models?.[key];
+        const assistantPick = a.models?.[key];
+        const inheritedPick = assistantPick ?? models[key];
+        const inheritedSource = assistantPick ? "assistant" : "global";
+        const pick = topicPick ?? inheritedPick;
+        const source: "topic" | "assistant" | "global" = topicPick ? "topic" : inheritedSource;
+        return { source, pick, inherited: { source: inheritedSource, pick: inheritedPick } };
+      };
+      return clone({
+        rules,
+        hiddenRules,
+        models: { conversation: modelEntry("conversation"), work: modelEntry("work") },
+        ...(a.cwd ? { cwd: { path: a.cwd, source: "assistant" as const } } : topic.cwd ? { cwd: { path: topic.cwd, source: "topic" as const } } : {}),
+      });
+    },
+    patchAssistantTopicConfig: async (assistantId, topicId, patch) => {
+      const a = assistant(assistantId);
+      const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
+      if (!a || !topic) throw new ApiError(404, "话题不存在");
+      if (patch.models) {
+        const nextModels = { ...(topic.overrides?.models ?? {}) };
+        for (const key of ["conversation", "work"] as const) {
+          if (!(key in patch.models)) continue;
+          const val = patch.models[key];
+          if (val === null) delete nextModels[key];
+          else if (val) nextModels[key] = val;
+        }
+        topic.overrides = { ...(topic.overrides ?? {}), models: nextModels };
+        emit({ type: "assistant_topic", topic: clone(topic) });
+      }
+      const parentRules = db.rules[assistantId] ?? [];
+      const rov = assistantRuleOverridesOf(assistantId, topicId);
+      const rules: EffectiveRule[] = [
+        ...parentRules.flatMap((rule): EffectiveRule[] => {
+          if (Object.prototype.hasOwnProperty.call(rov.hidden, rule.id)) return [];
+          const changed = Object.prototype.hasOwnProperty.call(rov.changed, rule.id) ? rov.changed[rule.id] : undefined;
+          if (!changed) return [{ ...rule, from: "parent" }];
+          return [{ id: rule.id, text: changed.text, changedAt: changed.changedAt, from: "parent", changed: true }];
+        }),
+        ...rov.own.map((rule): EffectiveRule => ({ ...rule, from: "topic" })),
+      ];
+      const hiddenRules = parentRules.filter((rule) => Object.prototype.hasOwnProperty.call(rov.hidden, rule.id));
+      const models = db.settings.settings.models;
+      const modelEntry = (key: "conversation" | "work") => {
+        const topicPick = topic.overrides?.models?.[key];
+        const assistantPick = a.models?.[key];
+        const inheritedPick = assistantPick ?? models[key];
+        const inheritedSource = assistantPick ? "assistant" : "global";
+        const pick = topicPick ?? inheritedPick;
+        const source: "topic" | "assistant" | "global" = topicPick ? "topic" : inheritedSource;
+        return { source, pick, inherited: { source: inheritedSource, pick: inheritedPick } };
+      };
+      return clone({
+        rules,
+        hiddenRules,
+        models: { conversation: modelEntry("conversation"), work: modelEntry("work") },
+        ...(a.cwd ? { cwd: { path: a.cwd, source: "assistant" as const } } : topic.cwd ? { cwd: { path: topic.cwd, source: "topic" as const } } : {}),
+      });
+    },
+    addAssistantTopicRule: async (assistantId, topicId, body) => {
+      const rov = assistantRuleOverridesOf(assistantId, topicId);
+      const rule: Rule = { id: uid("tp-r"), text: body.text.trim(), changedAt: new Date().toISOString() };
+      rov.own.push(rule);
+      emit({ type: "profile", assistantId });
+      return { ok: true, rule: clone(rule) };
+    },
+    updateAssistantTopicRule: async (assistantId, topicId, ruleId, patch) => {
+      const rov = assistantRuleOverridesOf(assistantId, topicId);
+      const now = new Date().toISOString();
+      const text = patch.text.trim();
+      const own = rov.own.find((r) => r.id === ruleId);
+      if (own) {
+        Object.assign(own, { text, changedAt: now });
+        emit({ type: "profile", assistantId });
+        return { ok: true, rule: clone(own) };
+      }
+      const parent = (db.rules[assistantId] ?? []).find((r) => r.id === ruleId);
+      if (!parent) throw new ApiError(404, "规则不存在");
+      rov.changed[ruleId] = { text, changedAt: now };
+      emit({ type: "profile", assistantId });
+      return { ok: true, rule: clone({ ...parent, ...rov.changed[ruleId] }) };
+    },
+    deleteAssistantTopicRule: async (assistantId, topicId, ruleId) => {
+      const rov = assistantRuleOverridesOf(assistantId, topicId);
+      if (rov.own.some((r) => r.id === ruleId)) {
+        rov.own = rov.own.filter((r) => r.id !== ruleId);
+      } else {
+        delete rov.changed[ruleId];
+        rov.hidden[ruleId] = new Date().toISOString();
+      }
+      emit({ type: "profile", assistantId });
+    },
+    resetAssistantTopicRule: async (assistantId, topicId, ruleId) => {
+      const rov = assistantRuleOverridesOf(assistantId, topicId);
+      delete rov.changed[ruleId];
+      delete rov.hidden[ruleId];
+      emit({ type: "profile", assistantId });
+    },
     groupProfile: async (id) => {
       const selected = db.groups.find((g) => g.id === id);
       const group = db.groups.find((g) => g.id === (selected?.parentId ?? id));
-      if (!group) throw new ApiError(404, "群不存在。");
+      if (!selected || !group) throw new ApiError(404, "群不存在。");
+      const isTopic = Boolean(selected.parentId);
+      const ov: TopicOverrides = isTopic ? (selected.overrides ?? {}) : {};
       const models = db.settings.settings.models;
+      const defaultModel = (key: "conversation" | "work"): GroupMemberModel => {
+        const topicPick = isTopic ? ov.models?.[key] : undefined;
+        const groupPick = group.models?.[key];
+        const inheritedPick = groupPick ?? models[key];
+        const inheritedSource: InheritedGroupModel["source"] = groupPick ? "group" : "global";
+        const pick = topicPick ?? inheritedPick;
+        const source: GroupMemberModel["source"] = topicPick ? "topic" : inheritedSource;
+        return { source, pick, inherited: isTopic ? { source: inheritedSource, pick: inheritedPick } : { source: "global", pick: models[key] } };
+      };
       const memberModels = Object.fromEntries(group.members.map((aid) => {
         const member = db.assistants.find((a) => a.id === aid);
-        const resolved = (key: "conversation" | "work") => {
-          const override = group.memberModels?.[aid]?.[key];
-          const inheritedPick = group.models?.[key] ?? member?.models?.[key] ?? models[key];
-          const inheritedSource = group.models?.[key] ? "group" as const : member?.models?.[key] ? "assistant" as const : "global" as const;
-          const pick = override ?? inheritedPick;
-          const source = override ? "member" as const : inheritedSource;
-          return { source, pick, inherited: { source: inheritedSource, pick: inheritedPick } };
+        const convCandidates: readonly (readonly [GroupMemberModel["source"], ModelPick | undefined])[] = [
+          ...(isTopic ? ([["topic", ov.models?.conversation]] as const) : []),
+          ["group", group.models?.conversation],
+          ["assistant", member?.models?.conversation],
+          ["global", models.conversation],
+        ];
+        const convHit = convCandidates.find(([, pick]) => Boolean(pick))!;
+        const conversation: GroupMemberModel = {
+          source: convHit[0],
+          pick: convHit[1]!,
+          inherited: { source: convHit[0] as InheritedGroupModel["source"], pick: convHit[1]! },
         };
-        return [aid, { conversation: resolved("conversation"), work: resolved("work") }];
+
+        const workCandidates: readonly (readonly [GroupMemberModel["source"], ModelPick | undefined])[] = [
+          ...(isTopic ? ([["topicMember", ov.memberModels?.[aid]?.work]] as const) : []),
+          ["member", group.memberModels?.[aid]?.work],
+          ...(isTopic ? ([["topic", ov.models?.work]] as const) : []),
+          ["group", group.models?.work],
+          ["assistant", member?.models?.work],
+          ["global", models.work],
+        ];
+        const workHit = workCandidates.find(([, pick]) => Boolean(pick))!;
+        const workInheritedHit = workCandidates.slice(1).find(([, pick]) => Boolean(pick))!;
+        const work: GroupMemberModel = {
+          source: workHit[0],
+          pick: workHit[1]!,
+          inherited: { source: workInheritedHit[0] as InheritedGroupModel["source"], pick: workInheritedHit[1]! },
+        };
+        return [aid, { conversation, work }];
       }));
-      return clone({ group, rules: groupRules[group.id] ?? [], memberModels });
+      const parentRules = groupRules[group.id] ?? [];
+      const rov = isTopic ? ruleOverridesOf(selected.id) : undefined;
+      const rules: EffectiveRule[] = isTopic && rov
+        ? [
+          ...parentRules.flatMap((rule): EffectiveRule[] => {
+            if (Object.prototype.hasOwnProperty.call(rov.hidden, rule.id)) return [];
+            const changed = Object.prototype.hasOwnProperty.call(rov.changed, rule.id) ? rov.changed[rule.id] : undefined;
+            if (!changed) return [{ ...rule, from: "parent" }];
+            return [{ id: rule.id, text: changed.text, changedAt: changed.changedAt, from: "parent", changed: true }];
+          }),
+          ...rov.own.map((rule): EffectiveRule => ({ ...rule, from: "topic" })),
+        ]
+        : parentRules.map((rule) => ({ ...rule, from: "parent" as const }));
+      const hiddenRules = isTopic && rov ? parentRules.filter((rule) => Object.prototype.hasOwnProperty.call(rov.hidden, rule.id)) : [];
+      return clone({
+        group: selected,
+        rules,
+        hiddenRules,
+        replyMode: { value: selected.replyMode ?? "owner", source: isTopic && ov.replyMode !== undefined ? "topic" as const : "group" as const },
+        models: { conversation: defaultModel("conversation"), work: defaultModel("work") },
+        memberModels,
+      });
     },
-    groupSkills: async (id) => clone(db.assistantSkills[id] ?? []),
+    groupSkills: async (id) => clone(db.assistantSkills[db.groups.find((g) => g.id === id)?.parentId ?? id] ?? []),
     patchGroupSkill: async (id, name, enabled) => {
-      const skill = db.assistantSkills[id]?.find((s) => s.name === name);
+      const rootId = db.groups.find((g) => g.id === id)?.parentId ?? id;
+      const skill = db.assistantSkills[rootId]?.find((s) => s.name === name);
       if (!skill) throw new ApiError(404, "技能不存在。");
       skill.enabled = enabled;
       return clone(skill);
     },
     rollbackGroupSkill: async (id, name) => {
-      const skill = db.assistantSkills[id]?.find((s) => s.name === name);
+      const rootId = db.groups.find((g) => g.id === id)?.parentId ?? id;
+      const skill = db.assistantSkills[rootId]?.find((s) => s.name === name);
       if (!skill || skill.version < 2) throw new ApiError(400, "没有可回退的版本。");
       skill.version--;
       return clone(skill);
     },
-    deleteGroupSkill: async (id, name) => { db.assistantSkills[id] = (db.assistantSkills[id] ?? []).filter((s) => s.name !== name); return { ok: true }; },
-    deleteGroupRule: async (id, ruleId) => { groupRules[id] = (groupRules[id] ?? []).filter((rule) => rule.id !== ruleId); },
+    deleteGroupSkill: async (id, name) => {
+      const rootId = db.groups.find((g) => g.id === id)?.parentId ?? id;
+      db.assistantSkills[rootId] = (db.assistantSkills[rootId] ?? []).filter((s) => s.name !== name);
+      return { ok: true };
+    },
+    deleteGroupRule: async (id, ruleId) => {
+      const selected = db.groups.find((g) => g.id === id);
+      if (selected?.parentId) {
+        const rov = ruleOverridesOf(id);
+        if (rov.own.some((rule) => rule.id === ruleId)) {
+          rov.own = rov.own.filter((rule) => rule.id !== ruleId);
+          return;
+        }
+        delete rov.changed[ruleId];
+        rov.hidden[ruleId] = new Date().toISOString();
+        return;
+      }
+      groupRules[id] = (groupRules[id] ?? []).filter((rule) => rule.id !== ruleId);
+    },
+    resetGroupRule: async (id, ruleId) => {
+      const rov = ruleOverridesOf(id);
+      delete rov.changed[ruleId];
+      delete rov.hidden[ruleId];
+    },
     groups: async () => clone(db.groups),
     createGroup: async (body) => {
       const members = [...new Set(body.members)];
@@ -3932,6 +5385,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         purpose: group.purpose,
         ownerId: group.ownerId,
         members: [...group.members],
+        overrides: {},
         ...(group.replyMode ? { replyMode: group.replyMode } : {}),
         ...(cwd ? { cwd } : {}),
         createdAt: now,
@@ -3955,8 +5409,16 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (topic.closedAt) throw new ApiError(400, "这个话题已经关闭了。");
       const now = new Date().toISOString();
       topic.closedAt = now;
+      delete topic.pinnedAt;
       if (body?.note?.trim()) topic.closeNote = body.note.trim();
       topic.busy = [];
+      for (const routine of db.routines) {
+        if (routine.groupId === topicId && routine.active) {
+          routine.active = false;
+          routine.pausedBy = "topicClosed";
+          emit({ type: "routine", routine: clone(routine) });
+        }
+      }
       emitGroup(topicId);
       emitGroup(topic.parentId);
       return clone(topic);
@@ -3966,6 +5428,16 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (!topic?.parentId) throw new ApiError(404, "话题不存在。");
       delete topic.closedAt;
       delete topic.closeNote;
+      delete topic.pinnedAt;
+      for (const routine of db.routines) {
+        if (routine.groupId === topicId && !routine.active && routine.pausedBy === "topicClosed") {
+          routine.active = true;
+          delete routine.pausedBy;
+          delete routine.stoppedAt;
+          delete routine.stopReason;
+          emit({ type: "routine", routine: clone(routine) });
+        }
+      }
       emitGroup(topicId);
       emitGroup(topic.parentId);
       return clone(topic);
@@ -3974,14 +5446,34 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       const group = db.groups.find((g) => g.id === groupId);
       if (!group) throw new ApiError(404, "群不存在。");
       if (patch.rule) {
-        const rules = groupRules[group.id] ??= [];
-        const existing = rules.find((r) => r.id === patch.rule?.id);
-        if (existing) Object.assign(existing, patch.rule, { changedAt: new Date().toISOString() });
-        else if (patch.rule.text && patch.rule.mode) rules.push({ id: `rule-${Date.now()}`, text: patch.rule.text, mode: patch.rule.mode, changedAt: new Date().toISOString() });
+        const text = patch.rule.text.trim();
+        if (group.parentId) {
+          const rov = ruleOverridesOf(group.id);
+          const now = new Date().toISOString();
+          if (patch.rule.id) {
+            const own = rov.own.find((r) => r.id === patch.rule?.id);
+            if (own) Object.assign(own, { text, changedAt: now });
+            else rov.changed[patch.rule.id] = { text, changedAt: now };
+          } else if (text) {
+            rov.own.push({ id: `rule-${Date.now()}`, text, changedAt: now });
+          }
+        } else {
+          const rules = groupRules[group.id] ??= [];
+          const existing = rules.find((r) => r.id === patch.rule?.id);
+          if (existing) Object.assign(existing, { text, changedAt: new Date().toISOString() });
+          else if (text) rules.push({ id: `rule-${Date.now()}`, text, changedAt: new Date().toISOString() });
+        }
       }
-      // 话题只能改名字：成员、群主都取所属的群
+      // 话题只能改名字、回应方式和置顶：成员、群主都取所属的群
       if (group.parentId && (patch.members || patch.ownerId || patch.purpose !== undefined)) {
         throw new ApiError(400, "话题只能改名字。");
+      }
+      if (patch.pinned !== undefined) {
+        if (!group.parentId) throw new ApiError(400, "置顶仅适用于话题。");
+        if (typeof patch.pinned !== "boolean") throw new ApiError(400, "置顶状态无效");
+        if (patch.pinned && group.closedAt) throw new ApiError(400, "已关闭的话题不能置顶，请先重新打开。");
+        if (patch.pinned) group.pinnedAt = group.pinnedAt ?? new Date().toISOString();
+        else delete group.pinnedAt;
       }
       if (patch.members) {
         const members = [...new Set(patch.members)];
@@ -3998,15 +5490,43 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       }
       
       if (patch.models !== undefined) {
-        const models = { ...group.models };
-        for (const key of ["conversation", "work"] as const) {
-          if (patch.models[key] === null) delete models[key];
-          else if (patch.models[key]) models[key] = patch.models[key];
+        if (group.parentId) {
+          const ov: TopicOverrides = { ...group.overrides };
+          const models = { ...ov.models };
+          for (const key of ["conversation", "work"] as const) {
+            if (patch.models[key] === null) delete models[key];
+            else if (patch.models[key]) models[key] = patch.models[key];
+          }
+          if (models.conversation || models.work) ov.models = models;
+          else delete ov.models;
+          group.overrides = ov;
+          const parent = db.groups.find((g) => g.id === group.parentId);
+          group.models = { ...parent?.models, ...ov.models };
+        } else {
+          const models = { ...group.models };
+          for (const key of ["conversation", "work"] as const) {
+            if (patch.models[key] === null) delete models[key];
+            else if (patch.models[key]) models[key] = patch.models[key];
+          }
+          group.models = models;
         }
-        group.models = models;
       }
       if (patch.name !== undefined) group.name = patch.name.trim() || group.name;
-      if (patch.replyMode === "owner" || patch.replyMode === "all") group.replyMode = patch.replyMode;
+      if (patch.replyMode === null && group.parentId) {
+        const ov: TopicOverrides = { ...group.overrides };
+        delete ov.replyMode;
+        group.overrides = ov;
+        const parent = db.groups.find((g) => g.id === group.parentId);
+        group.replyMode = parent?.replyMode;
+      } else if (patch.replyMode === "owner" || patch.replyMode === "all") {
+        if (group.parentId) group.overrides = { ...group.overrides, replyMode: patch.replyMode };
+        group.replyMode = patch.replyMode;
+        if (!group.parentId) {
+          for (const topic of db.groups.filter((g) => g.parentId === group.id)) {
+            if (topic.overrides?.replyMode === undefined) { topic.replyMode = patch.replyMode; emitGroup(topic.id); }
+          }
+        }
+      }
       if (patch.purpose !== undefined) {
         group.purpose = patch.purpose;
         for (const topic of db.groups.filter((g) => g.parentId === groupId)) topic.purpose = patch.purpose;
@@ -4016,17 +5536,35 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       return clone(group);
     },
     patchGroupMemberModels: async (groupId, assistantId, patch) => {
+      if ("conversation" in patch) throw new ApiError(400, "成员只能单设任务模型，对话模型在群设置里改");
       const selected = db.groups.find((g) => g.id === groupId);
-      const group = db.groups.find((g) => g.id === (selected?.parentId ?? groupId));
+      if (!selected) throw new ApiError(404, "群不存在。");
+      const group = selected.parentId ? db.groups.find((g) => g.id === selected.parentId) : selected;
       if (!group) throw new ApiError(404, "群不存在。");
       if (!group.members.includes(assistantId)) throw new ApiError(400, "助手不是这个群的成员。");
-      const models = { ...group.memberModels?.[assistantId] };
-      for (const key of ["conversation", "work"] as const) {
-        if (patch[key] === null) delete models[key];
-        else if (patch[key]) models[key] = patch[key];
+      if (selected.parentId) {
+        const ov: TopicOverrides = { ...selected.overrides };
+        const memberModels = { ...ov.memberModels };
+        if (patch.work === null) delete memberModels[assistantId];
+        else if (patch.work) memberModels[assistantId] = { work: patch.work };
+        if (Object.keys(memberModels).length) ov.memberModels = memberModels;
+        else delete ov.memberModels;
+        selected.overrides = ov;
+        selected.memberModels = { ...group.memberModels, ...ov.memberModels };
+        emitGroup(selected.id);
+        return clone(selected);
       }
-      group.memberModels = { ...group.memberModels, [assistantId]: models };
-      for (const topic of db.groups.filter((g) => g.parentId === group.id)) { topic.memberModels = group.memberModels; emitGroup(topic.id); }
+      const models = { ...group.memberModels?.[assistantId] };
+      if (patch.work === null) delete models.work;
+      else if (patch.work) models.work = patch.work;
+      const memberModels = { ...group.memberModels };
+      if (models.work) memberModels[assistantId] = { work: models.work };
+      else delete memberModels[assistantId];
+      group.memberModels = memberModels;
+      for (const topic of db.groups.filter((g) => g.parentId === group.id)) {
+        topic.memberModels = { ...group.memberModels, ...topic.overrides?.memberModels };
+        emitGroup(topic.id);
+      }
       emitGroup(group.id);
       return clone(group);
     },
@@ -4038,13 +5576,48 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       // 群归档，话题跟着归档：每个话题各发一个 group_removed
       for (const id of topics) emit({ type: "group_removed", id });
     },
-    groupItems: async (groupId): Promise<GroupItemsPage> => ({
-      items: clone(db.groupItems[groupId] ?? []),
-      approvals: clone(Object.values(db.approvals).filter((a) => a.groupId === groupId)),
-      jobs: clone(Object.values(db.jobs).filter((j) => j.groupId === groupId)),
-      cards: clone(Object.values(db.cards).filter((card) => card.groupId === groupId)),
-      hasMore: false,
-    }),
+    groupItems: async (groupId, before, limit = 50): Promise<GroupItemsPage> => {
+      const all = db.groupItems[groupId] ?? [];
+      const found = before ? all.findIndex((item) => item.id === before) : all.length;
+      const end = found === -1 ? all.length : found;
+      const start = Math.max(0, end - limit);
+      return {
+        items: clone(all.slice(start, end)),
+        approvals: clone(Object.values(db.approvals).filter((a) => a.groupId === groupId)),
+        jobs: clone(Object.values(db.jobs).filter((j) => j.groupId === groupId)),
+        cards: clone(Object.values(db.cards).filter((card) => card.groupId === groupId)),
+        hasMore: start > 0,
+      };
+    },
+    exportGroup: async (groupId) => {
+      const g = db.groups.find((item) => item.id === groupId);
+      if (!g) throw new ApiError(404, "群不存在");
+      const parent = g.parentId ? db.groups.find((item) => item.id === g.parentId) : undefined;
+      const ownerName = db.assistants.find((a) => a.id === g.ownerId)?.name ?? g.ownerId;
+      const messages = itemsToExportMessages(db.groupItems[groupId] ?? [], {
+        defaultAssistantName: ownerName,
+        assistantName: (id) => db.assistants.find((item) => item.id === id)?.name,
+        formatTime: (iso) => iso.slice(0, 19).replace("T", " "),
+        job: (id) => db.jobs[id],
+        approval: (id) => db.approvals[id],
+        card: (id) => db.cards[id],
+        delegation: (id) => db.delegations[id],
+        draft: (id) => db.drafts[id],
+        topic: (id) => db.groups.find((item) => item.id === id) ?? db.assistantTopics.find((item) => item.id === id),
+      });
+      const title = parent ? `${parent.name} · ${g.name}` : g.name;
+      const subtitle = parent ? (g.closeNote || parent.purpose || undefined) : (g.purpose || undefined);
+      const now = new Date().toISOString();
+      return {
+        filename: safeExportFilename(title, now.slice(0, 10)),
+        content: formatConversationMarkdown({
+          title,
+          ...(subtitle ? { subtitle } : {}),
+          exportedAt: now.slice(0, 19).replace("T", " "),
+          messages,
+        }),
+      };
+    },
     sendGroupMessage: async (groupId, body) => {
       const group = db.groups.find((g) => g.id === groupId);
       if (!group) throw new ApiError(404, "群不存在。");
@@ -4071,6 +5644,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       const speaker = named ?? group.ownerId;
       group.last = { at: time, speaker: "user", text: body.text };
       group.busy = [speaker];
+      group.activity = { [speaker]: { state: "thinking", label: "正在思考…" } };
       emitGroup(groupId);
       emit({ type: "group-activity", groupId, speaker, activity: { state: "thinking", label: "正在思考…" } });
       setTimeout(() => {
@@ -4079,6 +5653,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         emit({ type: "group-item", groupId, item: clone(reply) });
         group.last = { at: reply.at, speaker, text: reply.text };
         group.busy = [];
+        delete group.activity;
         emitGroup(groupId);
         emit({ type: "group-activity", groupId, speaker, activity: null });
       }, 700);
@@ -4095,6 +5670,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (!group) throw new ApiError(404, "群不存在。");
       const stopped = group.busy;
       group.busy = [];
+      delete group.activity;
       emitGroup(groupId);
       const note: GroupItem = { kind: "note", id: uid("g"), at: new Date().toISOString(), icon: "info", text: "你叫停了群里的发言", speaker: "user" };
       (db.groupItems[groupId] ??= []).push(note);
@@ -4107,19 +5683,185 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         const rules = (db.rules[assistantId] ??= []);
         const existing = patch.rule.id === undefined ? undefined : rules.find((item) => item.id === patch.rule!.id);
         if (patch.rule.id !== undefined && !existing) throw new ApiError(404, "规则不存在。");
-        const text = patch.rule.text === undefined ? existing?.text ?? "" : patch.rule.text.trim();
+        const text = patch.rule.text.trim();
         if (!text || text.length > 1000) throw new ApiError(400, "规则内容不能为空或超过 1000 字。");
         if (rules.some((item) => item.id !== patch.rule!.id && item.text === text)) throw new ApiError(400, "规则内容已存在。");
-        const mode = patch.rule.mode ?? existing?.mode;
-        if (mode !== "ask" && mode !== "allow") throw new ApiError(400, "规则模式无效。");
-        const rule: Rule = { id: existing?.id ?? uid("r-"), text, mode, changedAt: new Date().toISOString() };
+        const rule: Rule = { id: existing?.id ?? uid("r-"), text, changedAt: new Date().toISOString() };
         if (existing) Object.assign(existing, rule);
         else rules.push(rule);
         emit({ type: "profile", assistantId });
         return { rule: clone(rule) };
       }
+      if (patch.look) {
+        const { look, ...rest } = patch;
+        const a = assistant(assistantId)!;
+        const changed = !a.primary && writeEmblem(a, look.emblem);
+        if (changed) emit({ type: "faces", faces: clone(db.faces) });
+        if (Object.keys(rest).length) setAssistant(assistantId, rest);
+        else emit({ type: "assistant", assistant: clone(a) });
+        return;
+      }
       setAssistant(assistantId, patch);
     },
+    // 让模型写形象定义（演示）：假模假样等一下，按 MOCK_LOOKS 把缺的标志物填上（rewrite 换掉原有的）；主助手没有可写的
+    writeAssistantLook: async (assistantId, rewrite) => {
+      const a = assistant(assistantId);
+      if (!a) throw new ApiError(404, "助手不存在。");
+      if (a.primary) return { assistant: clone(a), written: false };
+      emit({ type: "assistant-look", assistantId, writing: true });
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const parsed = parseSprite(a.sprite);
+      const face = faceById(parsed?.face);
+      const emblem = MOCK_LOOKS[assistantId] ?? MOCK_LOOKS.default;
+      const written = Boolean(rewrite) || !face?.emblem;
+      if (written && writeEmblem(a, emblem, "model")) emit({ type: "faces", faces: clone(db.faces) });
+      emit({ type: "assistant-look", assistantId, writing: false });
+      emit({ type: "assistant", assistant: clone(a) });
+      return { assistant: clone(a), written };
+    },
+    // 删掉一个自己做的头像（演示）：还有助手在用就拒，原因和真的接口一样
+    deleteFace: async (faceId) => {
+      const face = db.faces.find((item) => item.id === faceId);
+      if (!face) throw new ApiError(404, "没有这个头像。");
+      const users = db.assistants.filter((item) => parseSprite(item.sprite)?.face === faceId);
+      if (users.length) throw new ApiError(400, `还有 ${users.length} 个助手在用这个头像，先给它们换一个再删。`);
+      db.faces = db.faces.filter((item) => item.id !== faceId);
+      emit({ type: "faces", faces: clone(db.faces) });
+      return { ok: true as const, faces: clone(db.faces) };
+    },
+    // 头像生成的重试（演示）：见上面的 startAvatarGen
+    avatarGenRetry: async (runId) => {
+      const previous = db.avatars.runs.find((run) => run.id === runId);
+      if (!previous) throw new ApiError(404, "生成记录不存在。");
+      const { runs } = await startAvatarGen(previous.seriesId, [previous.face]);
+      if (!runs.length) throw new ApiError(409, "这个头像已经在画了。");
+      return { run: runs[0]! };
+    },
+    // 挑头像的面板最后一格「＋」：新做一个自定义头像、指过去，几秒后画好（演示）
+    createAvatarFace: async (assistantId) => {
+      const target = assistant(assistantId);
+      if (!target) throw new ApiError(404, "助手不存在。");
+      const face: Face = { id: uid("f-").slice(0, 8), name: `${target.name}的头像`, preset: false, createdBy: assistantId };
+      db.faces = [...db.faces, face];
+      setAssistant(assistantId, { sprite: `${face.id}:${parseSprite(target.sprite)?.color ?? "orange"}` });
+      emit({ type: "faces", faces: clone(db.faces) });
+      const seriesId = db.settings.settings.general.avatarSeries ?? "flame";
+      void startAvatarGen(seriesId, [face.id]);
+      return { faces: clone(db.faces), assistant: clone(assistant(assistantId)!) };
+    },
+    avatarNoticeDismiss: async () => ({ ok: true }),
+    // 设计一系列（演示）：建一套设计中的系列，样图按场景准备好的那样摆着
+    // 设计一系列（演示）：新建一套选角表已就绪的系列（图用现有的扁平动物图标代替，标「演示」）
+    avatarDesignStart: async (input) => {
+      const id = uid("user-").replace(/[^a-z0-9-]/g, "").toLowerCase();
+      const style = avatarStyleById(input.style ?? "flat");
+      const created: AvatarSeries = {
+        id,
+        name: input.name || input.description.slice(0, 12),
+        kind: style?.grid ? "pixel" : "image",
+        ...(style ? { style: style.id } : {}),
+        hob: "",
+        supportsProps: false,
+        ...(style?.grid ? { size: 36, ink: "#3a1300", colorSlots: {} } : {}),
+        origin: { source: "user" },
+        background: "#ff00ff",
+        characters: [],
+        design: {
+          status: "draft",
+          description: input.description,
+          refs: input.refs ?? [],
+          ...(style ? { style: style.id, styleText: style.prompt } : {}),
+          ...(!style && input.styleText ? { styleText: input.styleText } : {}),
+          ...(input.source ? { source: input.source } : {}),
+          roles: CAST_ROLES.map((role) => ({ ...role })),
+          step: "cast",
+          createdAt: new Date().toISOString(),
+        },
+      } as unknown as AvatarSeries;
+      db.avatars.series = [...db.avatars.series.filter((series) => series.id !== id), created];
+      return clone(db.avatars);
+    },
+    avatarDesignRoles: async (id, roles) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design) throw new ApiError(400, "这套系列不在设计中。");
+      series.design = { ...series.design, roles };
+      return clone(db.avatars);
+    },
+    avatarDesignCast: async (id) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design) throw new ApiError(400, "这套系列不在设计中。");
+      series.design = { ...series.design, casting: false, error: undefined, roles: series.design.roles ?? CAST_ROLES.map((role) => ({ ...role })) };
+      return clone(db.avatars);
+    },
+    avatarDesignRecast: async (id) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design) throw new ApiError(400, "这套系列不在设计中。");
+      db.avatars.generated = db.avatars.generated.filter((entry) => entry.seriesId !== id);
+      db.avatars.runs = db.avatars.runs.filter((run) => run.seriesId !== id);
+      series.characters = [];
+      series.hob = "";
+      series.design = { ...series.design, roles: CAST_ROLES.map((role) => ({ ...role })), base: undefined, step: "cast", casting: false, error: undefined };
+      return clone(db.avatars);
+    },
+    avatarDesignBase: async (id) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design?.roles?.length) throw new ApiError(400, "先看构思表再开始画。");
+      series.design = { ...series.design, step: "base", error: undefined };
+      const main = db.assistants.find((assistant) => assistant.primary);
+      const mainFace = parseSprite(main?.sprite ?? "")?.face ?? "hob";
+      mockCastDraw(series, mainFace);
+      return clone(db.avatars);
+    },
+    avatarDesignConfirmBase: async (id) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design) throw new ApiError(400, "这套系列不在设计中。");
+      const main = db.assistants.find((assistant) => assistant.primary);
+      const mainFace = parseSprite(main?.sprite ?? "")?.face ?? "hob";
+      const drawn = db.avatars.generated.find((entry) => entry.seriesId === id && entry.face === mainFace);
+      if (!drawn) throw new ApiError(400, "主助手的头像还没画好。");
+      series.hob = drawn.id;
+      series.design = { ...series.design, base: drawn.id, step: "drawing", error: undefined };
+      for (const role of series.design.roles ?? []) if (!db.avatars.generated.some((entry) => entry.seriesId === id && entry.face === role.face)) mockCastDraw(series, role.face);
+      return clone(db.avatars);
+    },
+    avatarDesignRedraw: async (id, target) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design) throw new ApiError(400, "这套系列不在设计中。");
+      if (target.role) series.design = { ...series.design, roles: series.design.roles?.map((role) => role.face === target.face ? { ...role, ...target.role } : role) };
+      mockCastDraw(series, target.face);
+      return clone(db.avatars);
+    },
+    avatarDesignGenerate: async (id, face) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design?.roles) throw new ApiError(400, "这套系列还没有构思表。");
+      if (!series.design.roles.some((role) => role.face === face)) {
+        const role = CAST_ROLES.find((entry) => entry.face === face) ?? { face, name: "新头像", subject: "a small invented mascot", action: "", emblem: false };
+        series.design = { ...series.design, roles: [...series.design.roles, role] };
+      }
+      mockCastDraw(series, face);
+      return clone(db.avatars);
+    },
+    avatarDesignGenerateAll: async (id) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design?.roles) throw new ApiError(400, "这套系列还没有构思表。");
+      for (const role of series.design.roles) if (!db.avatars.generated.some((entry) => entry.seriesId === id && entry.face === role.face)) mockCastDraw(series, role.face);
+      return clone(db.avatars);
+    },
+    avatarDesignFinish: async (id) => {
+      const series = db.avatars.series.find((entry) => entry.id === id);
+      if (!series?.design?.base) throw new ApiError(400, "先定下基准再启用。");
+      series.design = { ...series.design, status: "ready", step: undefined };
+      db.settings.settings.general.avatarSeries = id;
+      return clone(db.avatars);
+    },
+    deleteAvatarSeries: async (id) => {
+      db.avatars.series = db.avatars.series.filter((series) => series.id !== id);
+      db.avatars.generated = db.avatars.generated.filter((entry) => entry.seriesId !== id);
+      db.avatars.runs = db.avatars.runs.filter((run) => run.seriesId !== id);
+      return clone(db.avatars);
+    },
+    exportAvatarSeries: async () => { throw new ApiError(501, "演示模式不能导出。"); },
+    installPluginZip: async () => { throw new ApiError(501, "演示模式不能安装。"); },
     archiveAssistant: async (assistantId) => {
       const target = assistant(assistantId);
       if (!target) throw new ApiError(404, "助手不存在");
@@ -4156,13 +5898,20 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       const option = ap.options.find((o) => o.key === answer.key);
       if (option?.always && ap.ruleText) {
         const rules = (db.rules[ap.assistantId] ??= []);
-        rules.push({ id: uid("rule"), text: ap.ruleText, mode: "allow", changedAt: ap.answeredAt });
+        const ruleText = allowAlwaysRuleText(ap.ruleText);
+        const existing = rules.find((rule) => matchesRememberRule(rule.text, ap.ruleText!));
+        if (existing) {
+          existing.text = ruleText;
+          existing.changedAt = ap.answeredAt;
+        } else {
+          rules.push({ id: uid("rule"), text: ruleText, changedAt: ap.answeredAt });
+        }
         pushItem(ap.assistantId, {
           kind: "note",
           id: uid("mock-n"),
           at: ap.answeredAt,
           icon: "rule",
-          text: `已记入${assistant(ap.assistantId)?.name ?? ""}的规则 · ${ap.ruleText}无需确认`,
+          text: `已记入${assistant(ap.assistantId)?.name ?? ""}的规则 · ${ruleText}`,
         });
         emit({ type: "profile", assistantId: ap.assistantId });
       }
@@ -4197,11 +5946,20 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       emit({ type: "card", card: clone(card) });
       return { card: clone(card) };
     },
-    createDraft: async (draftId) => {
+    createDraft: async (draftId, options) => {
       const d = db.drafts[draftId];
       if (!d) return;
+      const topicsEnabled = options?.topics ?? d.topics === true;
+      d.topics = topicsEnabled;
       d.status = "created";
       d.createdAssistantId = "bird";
+      if (topicsEnabled) {
+        const bird = assistant("bird");
+        if (bird && !bird.topics) {
+          bird.topics = { enabledAt: new Date().toISOString() };
+          emit({ type: "assistant", assistant: clone(bird) });
+        }
+      }
       emit({ type: "draft", draft: clone(d) });
       pushItem(d.assistantId, {
         kind: "note",
@@ -4233,7 +5991,11 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       const r = db.routines.find((x) => x.id === routineId);
       if (!r) return;
       if (r.groupId && patch.assistantId !== undefined) throw new Error("群的定时由群主处理");
+      if (patch.active === true && r.groupId && db.groups.find((g) => g.id === r.groupId)?.closedAt) {
+        throw new ApiError(400, "话题已关闭");
+      }
       Object.assign(r, patch);
+      if (patch.active !== undefined) delete r.pausedBy;
       emit({ type: "routine", routine: clone(r) });
     },
     deleteRoutine: async (routineId) => {
@@ -4247,6 +6009,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (r.groupId) {
         const group = db.groups.find((item) => item.id === r.groupId);
         if (!group) throw new Error("群不存在");
+        if (group.closedAt) throw new ApiError(400, "话题已关闭");
         const item: GroupItem = { kind: "note", icon: "routine", id: uid("g-"), at: time, speaker: group.ownerId, text: `定时任务「${r.name}」已到执行时间` };
         (db.groupItems[group.id] ??= []).push(item);
         r.runs = [{ at: time, status: "handed" as const }, ...r.runs].slice(0, 20);
@@ -4293,7 +6056,8 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     jobs: async (query = {}) => {
       let list = Object.values(db.jobs).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       if (query.assistantId) list = list.filter((job) => job.assistantId === query.assistantId);
-      if (query.groupId) list = list.filter((job) => matchesGroup(job.groupId, query.groupId!));
+      if (query.groupId) list = list.filter((job) => matchesGroup(job.groupId, query.groupId!, query.exact));
+      if (query.topicId) list = list.filter((job) => job.topicId === query.topicId);
       if (query.status) list = list.filter((job) => job.status === query.status);
       if (query.before) {
         const index = list.findIndex((job) => job.id === query.before);

@@ -1,8 +1,14 @@
 // 一个小的外部 store：bootstrap + 当前对话 + jobs/approvals/drafts 按 id 存，SSE 事件合并进来。
 import "./i18n/en/index.ts";
 import { parseRoute, type SettingsSection } from "./route.ts";
+import { clampSideWidth, SIDE_WIDTH_MAX, SIDE_WIDTH_MIN } from "./sidebar-resize.ts";
 import { useRef, useSyncExternalStore } from "react";
+import { setGeneratedAvatarCharacters } from "../../shared/avatar-series.ts";
+import { setCustomFaces } from "../../shared/faces.ts";
+import { parseSprite } from "../../shared/sprites.ts";
+import { allAvatarSeries, avatarName, getAvatarSeries, registeredAvatarSeries, setExtraAvatarSeries, type AvatarSeries } from "../../shared/avatar-series.ts";
 import { currentLocale, localeFromBrowser, setLocale as setSharedLocale, t, type Locale } from "../../shared/i18n.ts";
+import { conversationTarget } from "../../shared/push-target.ts";
 import type {
   PluginModelOverridePatch,
   StarredMessage,
@@ -12,10 +18,16 @@ import type {
   CardRecord,
   Assistant,
   AssistantSummary,
+  AssistantTopicSummary,
+  AvatarGenRun,
+  AvatarGenView,
+  Face,
+  LookPatch,
   Bootstrap,
   ClaudeCodeSettings,
   Delegation,
   Draft,
+  ExportedMarkdown,
   FileMeta,
   Group,
   GroupItem,
@@ -36,9 +48,11 @@ import type {
   ModelsView,
   MemoryConfig,
   MemoryProvider,
+  ModelPick,
   PageLive,
   PluginInstallProgress,
   PluginSignInSessionView,
+  PluginUpdate,
   ModelThinkingView,
   Profile,
   ProviderImportView,
@@ -53,6 +67,7 @@ import type {
   SettingsPatch,
   ThinkingLevelMapSetting,
   TokenPrice,
+  TopicConfigView,
   UpdateCheck,
   UsageModelPrice,
   UsageView,
@@ -60,19 +75,21 @@ import type {
 import type { AssistantSkill } from "../../shared/skills.ts";
 import type { KnowledgeCollection, KnowledgeEntry, KnowledgeGroup } from "../../shared/knowledge.ts";
 import { defaultSearch, type SearchProviderName, type SearchSettings } from "../../shared/search.ts";
-import { ApiError, realApi, type HobApi } from "./api.ts";
+import { ApiError, realApi, type AvatarDesignInput, type AvatarDesignRole, type HobApi } from "./api.ts";
 import { applyDelta, mergeItems } from "./merge.ts";
 import { shouldOpenLive } from "./page-live.ts";
 import { clearFresh, flashItem, markFresh } from "./motion.ts";
 import { isSentAs, localPath, pendingItem, type Attachment, type PendingMessage } from "./outbox.ts";
 import { isImagePath } from "../../shared/media.ts";
+import { newerPluginVersion } from "../../shared/plugin-version.ts";
 import { createMock, SCENE_UI, type SceneId } from "./mock.ts";
 import { currentSubscription, deviceLabel, subscribePush } from "./push.ts";
 import { mergeStep, mergeSteps } from "./steps.ts";
 import { applyPalette, flashThemeSwitch, readStoredPalette, storePalette, type Palette } from "./palette.ts";
+import { applyLayout, readStoredLayout, storeLayout, type Layout } from "./layout.ts";
 import { isNarrow, resolveTheme, updateManifest, updateStatusColor } from "./theme.ts";
-import { popPage, pushPage, removeMissingLivePages, replacePage, selectPanelStack, type PanelPage } from "./panel-stack.ts";
-export type { FilePreviewState, PanelPage } from "./panel-stack.ts";
+import { popPage, pushPage, removeMissingLivePages, replacePage, selectPanelStack, type AssistantField, type AssistantPick, type PanelPage } from "./panel-stack.ts";
+export type { AssistantField, AssistantPick, FilePreviewState, PanelPage } from "./panel-stack.ts";
 
 export type Theme = "system" | "light" | "dark";
 export type PanelState =
@@ -80,7 +97,7 @@ export type PanelState =
   | { kind: "routine"; id: string }
   | { kind: "newRoutine" } // 还没创建的定时任务：填好名称和任务内容才真正创建
   | { kind: "assistant" }
-  | { kind: "routines" | "skills" | "knowledge" | "rules" };
+  | { kind: "routines" | "skills" | "knowledge" | "rules" | "topicRules" | "topicModels" };
 export interface WorklogState {
   jobs: Job[];
   assistantId: string | null;
@@ -101,7 +118,10 @@ export type SettingsSub =
   | { kind: "importProviders"; title: string }
   | { kind: "skill"; key: string; title: string }
   | { kind: "importSkills"; title: string }
-  | { kind: "searchProvider"; name: SearchProviderName; title: string };
+  | { kind: "searchProvider"; name: SearchProviderName; title: string }
+  | { kind: "avatarSeries"; id: string; title: string }
+  /** 设计一套新系列（#/settings/appearance/series/new） */
+  | { kind: "avatarSeriesDesign"; id: string; title: string };
 
 const EMPTY_SETTINGS: Settings = {
   general: { theme: "system", timezone: "UTC", proxy: "", noProxy: "localhost,127.0.0.1,::1", aboutYou: { name: "", language: "", notes: "" } },
@@ -136,6 +156,14 @@ interface ComposerDraft {
 
 const EMPTY_COMPOSER: ComposerDraft = { text: "", quote: null, attachments: [] };
 
+export interface ScrollTarget {
+  key: string;
+  itemId?: string;
+  domId?: string;
+  ready: boolean;
+  nonce: number;
+}
+
 export interface State {
   stars: StarredMessage[];
   starsError: string | null;
@@ -144,6 +172,7 @@ export interface State {
   notice: string | null; // 一次性的操作失败提示
   offline: string | null; // 实时连接断开
   assistants: AssistantSummary[];
+  assistantTopics: AssistantTopicSummary[];
   groups: GroupSummary[];
   groupPrefs: Record<string, GroupPrefs>;
   groupItems: Record<string, GroupItem[]>;
@@ -165,6 +194,11 @@ export interface State {
   pluginInstall: Record<string, PluginInstallProgress>;
   pluginProviderTick: number;
   pluginSignIn: Record<string, PluginSignInSessionView>;
+  pluginUpdates: PluginUpdate[];
+  /** 本机生成的头像角色和生成过程（设置 → 外观 → 头像系列详情页）；角色同时登记进 shared 的表，getAvatarSeries 会合并它们 */
+  avatarGen: AvatarGenView;
+  /** 自己做的头像（预设的在前端代码里）：火苗下挑头像用，同时登记进 shared/faces 的表 */
+  faces: Face[];
   knowledge: { category: string; q: string; kind: KnowledgeGroup | ""; assistantId: string; entries: (KnowledgeEntry & { snippet?: string })[]; collections: KnowledgeCollection[]; collectionsLoaded: boolean; hasMore: boolean; loading: boolean; error: string | null };
   section: SettingsSection | null; // 设置页当前分栏；null = 手机上的列表（桌面当通用看）
   sub: SettingsSub | null; // 分栏里再进一层（模型详情、添加模型）；null = 分栏本身
@@ -172,13 +206,18 @@ export interface State {
   itemGen: Record<string, number>; // 每次重新拉这段对话 +1，聊天区据此判断“整批换了”而不是“新到一条”
   itemPages: Record<string, { hasMore: boolean; loading: boolean; error: string | null }>;
   groupProfiles: Record<string, { value?: GroupProfile; error?: string }>;
+  assistantTopicConfigs: Record<string, { value?: TopicConfigView; error?: string }>;
   profiles: Record<string, Profile>;
   assistantSkills: Record<string, { skills: AssistantSkill[]; loaded: boolean; loading: boolean; error: string | null }>;
   sidebarJobs: Record<string, SidebarPage<Job>>;
   sidebarFiles: Record<string, SidebarPage<KnowledgeEntry>>;
   sel: string | null;
   gsel: string | null; // 选中的群；和 sel 互斥（群和助手分开选中）
-  /** 桌面左栏在首页列表：选中群时左栏换成这个群的二级页，点返回又回到首页 */
+  tsel: string | null; // 选中的助手话题；有值时 sel 为所属助手 id
+  newTopic: { title: string; cwd: string } | null; // 空白新话题页；发出第一句话才创建
+  newTopicBusy: boolean;
+  newTopicError: string | null;
+  /** 桌面左栏在首页列表：选中群或开启多话题助手时左栏换成二级页，点返回又回到首页 */
   sideHome: boolean;
   panelStack: PanelPage[];
   viewer: { path: string; name: string } | null; // 全屏看图
@@ -190,6 +229,7 @@ export interface State {
   nowWide: boolean; // 右栏「正在做」展开成宽栏
   theme: Theme;
   palette: Palette;
+  layout: Layout;
   query: string;
   homeFilter: "all" | "assistants" | "jobs" | "routines";
   homeOrder: "recent" | "custom";
@@ -198,20 +238,19 @@ export interface State {
   nonce: number; // 让输入框重新聚焦／重新量高度
   mobile: MobilePage;
   sheet: boolean; // 手机上右栏内容的全屏页
-  search: boolean; // 手机上的搜索框
   menu: { id: string; x: number; y: number } | null; // 助手右键 / 长按菜单（视口坐标）
   tick: number; // 定时刷新“进行中 · N 分钟”
   update: UpdateCheck | null; // 服务端 npm 版本检查结果
   updateReady: boolean; // 新版本装好了，等用户点「刷新」
   loggingIn: boolean;
   desktopLogin: { approvalId: string; assistantId: string } | null;
+  scrollTarget: ScrollTarget | null;
 }
 
 const params = new URLSearchParams(location.search);
 export const MOCK = params.get("mock") === "1";
-const SCENES: SceneId[] = ["cards-demo", "cards-gallery", "cards-gallery-dark", "ask-cards-single", "ask-cards-multi", "ask-cards-multi-answered", "ask-cards-job", "ask-cards-mobile", "ask-cards-dark", "login-cards", "plugin-demo", "tool-login-signed-out", "tool-login-device", "tool-login-signed-in", "tool-login-optional", "provider-demo", "provider-install-progress", "provider-install-done", "provider-errors", "provider-login-device", "provider-login-web", "provider-login-paste", "provider-login-apikey", "provider-login-cli", "provider-update-confirm", "vault", "vault-empty", "g-owns", "g-owns-dark", "readme-chat", "readme-cards", "readme-interactive-cards", "readme-plugins", "readme-desktop", "readme-knowledge", "readme-profile", "readme-group-now", "readme-mobile-list", "readme-mobile-chat", "readme-mobile-todos", "image", "act-demo", "act-think", "act-tool", "act-dark", "act-home", "boot", "bubbles", "bubbles-dark", "card-130", "card-130-dark", "job-after", "job-after-dark", "routine-check-dark", "routine-once", "routine-once-dark", "routine-once-list", "ask-rounds", "ask-rounds-answered", "ask-rounds-group", "ask-rounds-dark", "ask-rounds-mobile", "s1", "home-attention", "s2", "s3", "s4", "s6", "mlist", "mchat", "d-running", "d-waiting", "d-done", "d-dark", "d-source", "d-mobile", "h-hob", "h-dark", "h-source", "h-settings", "h-mobile", "g-chat", "g-mention", "g-mobile", "g-dark", "g-team", "todo-chat", "todo-topic", "todo-job", "topics", "topics-plain", "read-receipt", "read-receipt-hub", "read-receipt-chat", "workspace-cwd", "workspace-cwd-dark", "group-reply-all", "group-reply-all-dark"];
 const sceneParam = params.get("scene") as SceneId | null;
-const scene: SceneId = sceneParam && SCENES.includes(sceneParam) ? sceneParam : "s1";
+const scene: SceneId = sceneParam && sceneParam in SCENE_UI ? sceneParam : "s1";
 const THEME_KEY = "hob.theme";
 const LOCALE_KEY = "hob.locale";
 const HOME_FILTER_KEY = "hob.home.filter";
@@ -240,12 +279,23 @@ export function loadDesktopWidth(): number | undefined {
 export function saveDesktopWidth(width: number) {
   saveUi({ desktopWidth: Math.round(width) });
 }
+
+export function loadSideWidth(): number | undefined {
+  const width = loadUi().sideWidth;
+  return typeof width === "number" && Number.isFinite(width) && width >= SIDE_WIDTH_MIN && width <= SIDE_WIDTH_MAX
+    ? Math.round(width)
+    : undefined;
+}
+
+export function saveSideWidth(width: number | null) {
+  saveUi({ sideWidth: width === null ? null : clampSideWidth(width) });
+}
 /** 这台页面客户端的标识：上报可见性；SSE 断了服务端就把这台当不可见。 */
 const CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 let watchingVisibility = false;
 
 function parsePanel(raw: string): PanelState {
-  if (raw === "assistant" || raw === "now" || raw === "routines" || raw === "skills" || raw === "knowledge" || raw === "rules" || raw === "newRoutine") return { kind: raw };
+  if (raw === "assistant" || raw === "now" || raw === "routines" || raw === "skills" || raw === "knowledge" || raw === "rules" || raw === "topicRules" || raw === "topicModels" || raw === "newRoutine") return { kind: raw };
   if (raw.startsWith("routine:")) return { kind: "routine", id: raw.slice("routine:".length) };
   return { kind: "now" };
 }
@@ -306,6 +356,20 @@ const themeFromUrl = params.get("dark") === "1";
 /** 打开页面时地址里的 hash；读一次，后面 history 会改写地址。 */
 const bootRoute = parseRoute(location.hash);
 
+/** 地址里的系列 id：自带的、user-…、<插件 id>/<系列 id>（编码后的 / 也认）。 */
+const SERIES_ID_IN_URL = /^[A-Za-z0-9_-]+(?:(?:\/|%2[fF])[a-z0-9-]+)?$/;
+
+/**
+ * 地址里带着头像系列详情（#/settings/appearance/series/<id>）时对应的子页：new 是设计一套新系列；
+ * 其他 id 先照着建（登记表要等 bootstrap 才到，这时候还不知道它认不认得），页面渲染时再按登记表里的数据画。
+ */
+export function settingsSubOf(seriesId: string | null | undefined): SettingsSub | null {
+  if (!seriesId) return null;
+  if (seriesId === "new") return { kind: "avatarSeriesDesign", id: "new", title: t("设计一套新头像") };
+  if (!SERIES_ID_IN_URL.test(seriesId)) return null;
+  return { kind: "avatarSeries", id: seriesId, title: avatarName(getAvatarSeries(seriesId)) };
+}
+
 function initial(): State {
   const ui = SCENE_UI[MOCK ? scene : "s1"];
   const state: State = {
@@ -314,6 +378,7 @@ function initial(): State {
     notice: null,
     offline: null,
     assistants: [],
+    assistantTopics: [],
     groups: [],
     groupPrefs: loadGroupPrefs(),
     groupItems: {},
@@ -337,6 +402,9 @@ function initial(): State {
     pluginInstall: {},
     pluginProviderTick: 0,
     pluginSignIn: {},
+    pluginUpdates: [],
+    avatarGen: { generated: [], runs: [], series: [], seriesErrors: [] },
+    faces: [],
     knowledge: { category: "all", q: "", kind: "", assistantId: "", entries: [], collections: [], collectionsLoaded: false, hasMore: false, loading: false, error: null },
     section: null,
     sub: null,
@@ -345,11 +413,16 @@ function initial(): State {
     itemPages: {},
     profiles: {},
     groupProfiles: {},
+    assistantTopicConfigs: {},
     assistantSkills: {},
     sidebarJobs: {},
     sidebarFiles: {},
     sel: null, // 没选中对话就是首页
     gsel: null,
+    tsel: null,
+    newTopic: null,
+    newTopicBusy: false,
+    newTopicError: null,
     sideHome: true,
     panelStack: [],
     viewer: null,
@@ -361,6 +434,7 @@ function initial(): State {
     nowWide: false,
     theme: storedTheme() ?? "system",
     palette: readStoredPalette() ?? "default",
+    layout: readStoredLayout() ?? "rounded",
     query: "",
     homeFilter: storedHomeFilter(),
     homeOrder: storedHomeOrder(),
@@ -369,18 +443,20 @@ function initial(): State {
     nonce: 0,
     mobile: "list",
     sheet: false,
-    search: false,
     menu: null,
     tick: 0,
     update: null,
     updateReady: false,
     loggingIn: false,
     desktopLogin: null,
+    scrollTarget: null,
   };
   if (MOCK) {
     state.sel = ui.gsel ? null : ui.sel;
     state.gsel = ui.gsel ?? null;
-    state.sideHome = !ui.gsel;
+    state.tsel = ui.tsel ?? null;
+    state.newTopic = ui.newTopic ? { title: "", cwd: "" } : null;
+    state.sideHome = ui.sideHome ?? !ui.gsel;
     const panel = parsePanel(ui.panel);
     state.panelStack = panel.kind === "now" ? [] : [panel];
     state.collapsed = ui.collapsed;
@@ -394,9 +470,15 @@ function initial(): State {
   if (bootRoute.group) {
     state.gsel = bootRoute.group;
     state.sel = null;
+    state.tsel = null;
+    state.newTopic = null;
     state.sideHome = false;
   }
-  if (bootRoute.sel) state.sel = bootRoute.sel;
+  if (bootRoute.sel) {
+    state.sel = bootRoute.sel;
+    state.tsel = bootRoute.topic ?? null;
+    state.newTopic = null;
+  }
   if (bootRoute.panel) state.panelStack = [bootRoute.panel];
   if (bootRoute.plugins) {
     state.page = "plugins";
@@ -408,6 +490,7 @@ function initial(): State {
   if (bootRoute.settings) {
     state.page = "settings";
     state.section = bootRoute.section;
+    state.sub = settingsSubOf(bootRoute.avatarSeries);
   }
   const pParam = params.get("panel");
   if (pParam) { const panel = parsePanel(pParam); state.panelStack = panel.kind === "now" ? [] : [panel]; }
@@ -647,7 +730,7 @@ export async function loadRules() {
   }
 }
 
-export async function saveRules(rules: { id?: string; text: string; mode: Rule["mode"] }[]): Promise<boolean> {
+export async function saveRules(rules: { id?: string; text: string }[]): Promise<boolean> {
   if (state.globalRules.busy) return false;
   set((s) => ({ globalRules: { ...s.globalRules, busy: true, error: null } }));
   try {
@@ -788,7 +871,15 @@ export const installPlugin = (id: string, source?: string) => api.installPlugin(
 export const addPluginSource = (url: string) => api.addPluginSource(url);
 export const deletePluginSource = (id: string) => api.deletePluginSource(id);
 export const refreshPluginSources = () => api.refreshPluginSources();
-export const updatePlugin = (id: string) => api.updatePlugin(id);
+export const updatePlugin = async (id: string) => {
+  const updated = await api.updatePlugin(id);
+  set((s) => ({
+    pluginUpdates: s.pluginUpdates.filter(
+      (u) => !(u.id === updated.plugin.id && u.source === updated.plugin.source && !newerPluginVersion(u.latest, updated.plugin.version)),
+    ),
+  }));
+  return updated;
+};
 export const savePluginConfig = (id: string, values: Record<string, unknown>) => api.savePluginConfig(id, values);
 export const addPluginProfile = (id: string, name: string) => api.addPluginProfile(id, name);
 export const updatePluginProfile = (id: string, profileId: string, name: string) => api.updatePluginProfile(id, profileId, name);
@@ -807,7 +898,11 @@ export const savePluginLogin = (id: string, body: Parameters<typeof api.savePlug
 export const deletePluginLogin = (id: string, loginId: string, service?: string) => api.deletePluginLogin(id, loginId, service);
 export const addCustomPlugin = (id: string, server: Record<string, unknown>) => api.addCustomPlugin(id, server);
 export const patchPlugin = (id: string, patch: import("../../shared/types.ts").PluginPatch) => api.patchPlugin(id, patch);
-export const deletePlugin = (id: string) => api.deletePlugin(id);
+export const deletePlugin = async (id: string) => {
+  const result = await api.deletePlugin(id);
+  set((s) => ({ pluginUpdates: s.pluginUpdates.filter((u) => u.id !== id) }));
+  return result;
+};
 export const loadPluginProviderHost = () => api.pluginProviderHost();
 export const approvePlugin = (id: string) => api.approvePlugin(id);
 export const loadPluginProviders = (id: string, load = false) => api.pluginProviders(id, load);
@@ -1078,10 +1173,55 @@ darkQuery.addEventListener("change", () => {
   applyLook(state.theme, state.palette);
 });
 
+/** 换界面样式只改这台浏览器：圆角画布和平铺的样式都在样式表里，挂属性就换过来了。 */
+export function setLayout(layout: Layout) {
+  if (layout === state.layout) return;
+  applyLayout(layout);
+  set({ layout });
+  storeLayout(layout);
+}
+
 /* ---------------- 启动与事件 ---------------- */
 
 let started = false;
 let stopEvents: (() => void) | null = null;
+
+/** 实时连接状态：open 是这次登录后第一次真正连上，reconnect 是断过之后又连上，down 是断开或退出登录。 */
+export type ConnectionStatus = "open" | "reconnect" | "down";
+const eventListeners = new Set<(ev: HobEvent) => void>();
+const connectionListeners = new Set<(status: ConnectionStatus) => void>();
+let connection: ConnectionStatus = "down";
+
+export function subscribeEvents(listener: (ev: HobEvent) => void): () => void {
+  eventListeners.add(listener);
+  return () => { eventListeners.delete(listener); };
+}
+
+export function subscribeConnection(listener: (status: ConnectionStatus) => void): () => void {
+  connectionListeners.add(listener);
+  return () => { connectionListeners.delete(listener); };
+}
+
+/** 实时连接现在是不是连着：连着才收得到推送，这时拉的快照之后的变化不会漏。 */
+export function liveConnected(): boolean {
+  return connection !== "down";
+}
+
+/** 一个订阅者出错只记下来，不让它拦住其他订阅者和后面的补拉。 */
+function notify<T>(listeners: Set<(value: T) => void>, value: T): void {
+  for (const listener of listeners) {
+    try {
+      listener(value);
+    } catch (error) {
+      console.error("live event subscriber failed:", error);
+    }
+  }
+}
+
+function emitConnection(status: ConnectionStatus): void {
+  connection = status;
+  notify(connectionListeners, status);
+}
 
 export async function start() {
   if (started) return;
@@ -1132,12 +1272,14 @@ export async function login(password: string) {
 export async function logout() {
   stopEvents?.();
   stopEvents = null;
+  lastReportedVisibility = null;
+  emitConnection("down");
   try {
     await api.logout();
   } catch {
     /* 后端没有退出接口时也要能把界面退回登录页 */
   }
-  set({ phase: "login", assistants: [], items: {}, profiles: {}, assistantSkills: {}, jobs: {}, routines: [], approvals: {}, drafts: {}, cards: {}, composerDrafts: new Map() });
+  set({ phase: "login", assistants: [], assistantTopics: [], items: {}, profiles: {}, assistantTopicConfigs: {}, assistantSkills: {}, jobs: {}, routines: [], approvals: {}, drafts: {}, cards: {}, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, composerDrafts: new Map(), scrollTarget: null });
 }
 
 let groupRetry: ReturnType<typeof setTimeout> | undefined;
@@ -1162,6 +1304,7 @@ async function loadBootstrap(reconnect = false) {
       error: null,
       offline: null,
       assistants: mergeAssistantSummaries(boot.assistants),
+      assistantTopics: mergeAssistantTopicSummaries(boot.assistantTopics ?? []),
       jobs: index(boot.jobs),
       delegations: index(boot.delegations ?? []),
       routines: boot.routines,
@@ -1169,6 +1312,11 @@ async function loadBootstrap(reconnect = false) {
       cards: {},
       settings: boot.settings,
       update: boot.update ?? null,
+      pluginUpdates: boot.pluginUpdates ?? [],
+      avatarGen: applyAvatarGenView(boot.avatars ?? { generated: [], runs: [], series: [], seriesErrors: [] }),
+      faces: applyFaces(boot.faces ?? []),
+      // 登记表到了：开着的系列子页按真正的名字重算一遍标题（启动时登记表还没到，可能算成了火苗的名字）
+      ...(state.sub?.kind === "avatarSeries" ? { sub: { ...state.sub, title: avatarName(getAvatarSeries(state.sub.id)) } } : {}),
       ...(boot.settings.settings.general.locale ? { locale: boot.settings.settings.general.locale } : {}),
       theme: boot.settings.settings.general.theme,
     });
@@ -1184,11 +1332,21 @@ async function loadBootstrap(reconnect = false) {
       stopEvents = api.events(
         {
           onEvent: applyEvent,
+          onOpen: () => {
+            emitConnection("open");
+            reportVisibility({ force: true });
+          },
           onReconnect: () => {
             set({ offline: null });
+            emitConnection("reconnect");
+            // 旧连接断开时服务端已把这页记成不可见，重连后强制再报一次，否则开着页面也会收到推送
+            reportVisibility({ force: true });
             void loadBootstrap(true);
           },
-          onDown: (reason) => set({ offline: reason }),
+          onDown: (reason) => {
+            set({ offline: reason });
+            emitConnection("down");
+          },
         },
         CLIENT_ID,
       );
@@ -1203,12 +1361,22 @@ async function loadBootstrap(reconnect = false) {
     // 实时连接断了又连上：只补拉正看着的对话，不换页、不收右栏，正在打字的输入框和引用都留着
     if (reconnect) {
       if (state.gsel) await loadGroupItems(state.gsel);
-      else if (state.sel) await Promise.all([loadItems(state.sel), loadProfile(state.sel)]);
+      else if (state.sel && state.tsel) await Promise.all([loadItems(state.sel, state.tsel), loadProfile(state.sel)]);
+      else if (state.sel && !state.newTopic) await Promise.all([loadItems(state.sel), loadProfile(state.sel)]);
     }
     // 群地址代表综合时间线；手机刷新也应直接回到综合。
     else if (state.gsel && state.groups.some((g) => g.id === state.gsel)) await selectGroup(state.gsel, true, false, Boolean(bootRoute.group));
     // 没指定对话就停在首页
-    else if (state.page === "main" && sel && state.sel) await select(sel, mobileWantsChat());
+    else if (state.page === "main" && sel && state.sel) {
+      const keepPanel = Boolean(bootRoute.panel) || (MOCK && SCENE_UI[scene].panel !== "now");
+      if (state.tsel && state.assistantTopics.some((t) => t.id === state.tsel && t.assistantId === sel)) {
+        await openAssistantTopic(sel, state.tsel, mobileWantsChat(), keepPanel);
+      } else if (state.newTopic) {
+        openNewAssistantTopic(sel);
+      } else {
+        await select(sel, mobileWantsChat(), keepPanel, Boolean(bootRoute.sel) || (MOCK && SCENE_UI[scene].mobile === "chat"));
+      }
+    }
     if (state.page === "knowledge") void loadKnowledge();
     // 刷新前开着的任务页：内容要自己拉
     const top = state.panelStack.at(-1);
@@ -1221,7 +1389,12 @@ async function loadBootstrap(reconnect = false) {
 
 const closedLivePages = new Set<string>();
 export function applyEvent(ev: HobEvent) {
-  if (ev.type === "item" || ev.type === "delta") itemEvents.get(ev.assistantId)?.push(ev);
+  applyEventState(ev);
+  notify(eventListeners, ev);
+}
+
+function applyEventState(ev: HobEvent) {
+  if (ev.type === "item" || ev.type === "delta") itemEvents.get(assistantSessionKey(ev.assistantId, ev.topicId))?.push(ev);
   if (ev.type === "group-item" || ev.type === "group-delta") groupEvents.get(ev.groupId)?.push(ev);
   switch (ev.type) {
     case "stars":
@@ -1234,7 +1407,7 @@ export function applyEvent(ev: HobEvent) {
       const first = !state.livePages[ev.callId];
       set((s) => ({
         livePages: { ...s.livePages, [ev.callId]: ev },
-        ...(shouldOpenLive(ev, { seen: !first, closed: closedLivePages.has(ev.callId), assistantId: s.sel, inChat: s.page === "main" && (s.mobile === "chat" || !isNarrow()) })
+        ...(shouldOpenLive(ev, { seen: !first, closed: closedLivePages.has(ev.callId), assistantId: s.sel, topicId: s.gsel || s.newTopic ? null : s.tsel, inChat: s.page === "main" && !s.gsel && !s.newTopic && (s.mobile === "chat" || !isNarrow()) })
           ? { panelStack: pushPage(s.panelStack, { kind: "file", path: "", full: false, liveId: ev.callId }) } : {}),
       }));
       break;
@@ -1246,7 +1419,10 @@ export function applyEvent(ev: HobEvent) {
       // 已读请求和实时摘要可能交错：旧摘要不能把本地已经清掉的未读重新带回来。
       const assistant = mergeAssistantEvent(current, ev.assistant, read);
       const oldModels = state.assistants.find((a) => a.id === assistant.id)?.models;
-      if (JSON.stringify(oldModels) !== JSON.stringify(assistant.models)) refreshGroupProfiles(assistant.id);
+      if (JSON.stringify(oldModels) !== JSON.stringify(assistant.models)) {
+        refreshGroupProfiles(assistant.id);
+        refreshAssistantTopicConfigs(assistant.id);
+      }
       set((s) => ({
         assistants: upsert(s.assistants, assistant),
         profiles: s.profiles[assistant.id]
@@ -1255,33 +1431,81 @@ export function applyEvent(ev: HobEvent) {
       }));
       break;
     }
+    case "assistant_topic": {
+      const current = state.assistantTopics.find((topic) => topic.id === ev.topic.id);
+      const read = ev.topic.unread > 0 && viewingTopic(ev.topic.assistantId, ev.topic.id);
+      if (read) void api.readAssistantTopic(ev.topic.assistantId, ev.topic.id).catch(() => {});
+      const topic = mergeTopicEvent(current, ev.topic, read);
+      const key = assistantSessionKey(topic.assistantId, topic.id);
+      if (current && JSON.stringify(current.overrides) !== JSON.stringify(topic.overrides) && state.assistantTopicConfigs[key]) {
+        void loadAssistantTopicConfig(topic.assistantId, topic.id);
+      }
+      set((s) => ({ assistantTopics: upsert(s.assistantTopics, topic) }));
+      break;
+    }
     case "router-activity":
-      set((s) => ({ assistants: s.assistants.map((a) => a.id === ev.assistantId ? { ...a, activity: ev.activity } : a) }));
+      if (ev.topicId) {
+        set((s) => ({
+          assistantTopics: s.assistantTopics.map((topic) => (topic.id === ev.topicId ? { ...topic, activity: ev.activity } : topic)),
+        }));
+      } else {
+        set((s) => ({ assistants: s.assistants.map((a) => a.id === ev.assistantId ? { ...a, activity: ev.activity } : a) }));
+      }
       break;
     case "assistant_removed":
-      set((s) => ({
-        assistants: s.assistants.filter((a) => a.id !== ev.id),
-        composerDrafts: updatedDrafts(s, EMPTY_COMPOSER, ev.id),
-        sel: s.sel === ev.id ? (s.assistants.find((a) => a.primary)?.id ?? null) : s.sel,
-      }));
+      for (const key of [...assistantTopicConfigRequests.keys()]) {
+        if (key.startsWith(`${ev.id}@`)) assistantTopicConfigRequests.delete(key);
+      }
+      set((s) => {
+        const removedTopics = s.assistantTopics.filter((topic) => topic.assistantId === ev.id);
+        const drafts = new Map(s.composerDrafts);
+        drafts.delete(ev.id);
+        drafts.delete(`${ev.id}@new`);
+        for (const topic of removedTopics) drafts.delete(assistantSessionKey(ev.id, topic.id));
+        const keepKey = (key: string) => key !== ev.id && !key.startsWith(`${ev.id}@`);
+        const assistantTopicConfigs = Object.fromEntries(
+          Object.entries(s.assistantTopicConfigs).filter(([key]) => !key.startsWith(`${ev.id}@`)),
+        );
+        const pending = Object.fromEntries(Object.entries(s.pending).filter(([key]) => keepKey(key)));
+        const items = Object.fromEntries(Object.entries(s.items).filter(([key]) => keepKey(key)));
+        const itemPages = Object.fromEntries(Object.entries(s.itemPages).filter(([key]) => keepKey(key)));
+        const itemGen = Object.fromEntries(Object.entries(s.itemGen).filter(([key]) => keepKey(key)));
+        const livePages = Object.fromEntries(Object.entries(s.livePages).filter(([, page]) => page.assistantId !== ev.id));
+        const removingCurrent = s.sel === ev.id;
+        return {
+          assistants: s.assistants.filter((a) => a.id !== ev.id),
+          assistantTopics: s.assistantTopics.filter((topic) => topic.assistantId !== ev.id),
+          assistantTopicConfigs,
+          pending,
+          items,
+          itemPages,
+          itemGen,
+          livePages,
+          composerDrafts: drafts,
+          sel: removingCurrent ? (s.assistants.find((a) => a.primary)?.id ?? null) : s.sel,
+          ...(removingCurrent ? { tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true } : {}),
+        };
+      });
       break;
     case "item": {
-      const list = state.items[ev.assistantId];
+      const key = assistantSessionKey(ev.assistantId, ev.topicId);
+      const list = state.items[key];
       if (!list) break;
-      const outbox = state.pending[ev.assistantId] ?? [];
+      const outbox = state.pending[key] ?? [];
       const mine = outbox.find((p) => isSentAs(p, ev.item));
       if (!mine && !list.some((x) => x.id === ev.item.id)) markFresh([ev.item.id]);
       set((s) => ({
-        items: { ...s.items, [ev.assistantId]: mergeItems(list, ev.item) },
-        ...(mine ? { pending: { ...s.pending, [ev.assistantId]: outbox.filter((p) => p !== mine) } } : {}),
+        items: { ...s.items, [key]: mergeItems(list, ev.item) },
+        ...(mine ? { pending: { ...s.pending, [key]: outbox.filter((p) => p !== mine) } } : {}),
       }));
       break;
     }
     case "delta": {
-      const list = state.items[ev.assistantId];
+      const key = assistantSessionKey(ev.assistantId, ev.topicId);
+      const list = state.items[key];
       if (!list) break;
       const next = applyDelta(list, ev.itemId, ev.text);
-      if (next !== list) set((s) => ({ items: { ...s.items, [ev.assistantId]: next } }));
+      if (next !== list) set((s) => ({ items: { ...s.items, [key]: next } }));
       break;
     }
     case "job":
@@ -1344,7 +1568,7 @@ export function applyEvent(ev: HobEvent) {
       if (read) void api.markGroupRead(ev.group.id).catch(() => {});
       const previous = state.groups.find((group) => group.id === ev.group.id);
       set((s) => ({ groups: upsert(s.groups, read ? { ...ev.group, unread: 0 } : ev.group) }));
-      if (previous && JSON.stringify([previous.ownerId, previous.members, previous.models, previous.memberModels]) !== JSON.stringify([ev.group.ownerId, ev.group.members, ev.group.models, ev.group.memberModels])) {
+      if (previous && JSON.stringify([previous.ownerId, previous.members, previous.models, previous.memberModels, previous.replyMode, previous.overrides]) !== JSON.stringify([ev.group.ownerId, ev.group.members, ev.group.models, ev.group.memberModels, ev.group.replyMode, ev.group.overrides])) {
         for (const group of state.groups) if ((group.id === ev.group.id || group.parentId === ev.group.id) && state.groupProfiles[group.id]) void loadGroupProfile(group.id);
       }
       break;
@@ -1401,6 +1625,7 @@ export function applyEvent(ev: HobEvent) {
       break;
     case "profile":
       void loadProfile(ev.assistantId);
+      refreshAssistantTopicConfigs(ev.assistantId);
       break;
     case "plugin-install": {
       const { type: _type, ...progress } = ev;
@@ -1418,7 +1643,45 @@ export function applyEvent(ev: HobEvent) {
     case "update":
       set({ update: ev.update });
       break;
+    case "plugin-updates":
+      set({ pluginUpdates: ev.updates });
+      break;
+    case "faces":
+      set({ faces: applyFaces(ev.faces) });
+      break;
+    case "avatar-gen":
+      set((s) => ({
+        avatarGen: {
+          generated: ev.generated ?? s.avatarGen.generated,
+          runs: ev.run ? [ev.run, ...s.avatarGen.runs.filter((run) => run.id !== ev.run!.id)] : s.avatarGen.runs,
+          // 登记表变了就整份换（自己设计的、插件装的系列）；没带就沿用
+          series: ev.series ?? s.avatarGen.series,
+          seriesErrors: ev.seriesErrors ?? s.avatarGen.seriesErrors,
+          notice: ev.notice !== undefined ? ev.notice : ev.series ? undefined : s.avatarGen.notice,
+        },
+      }));
+      if (ev.generated) setGeneratedAvatarCharacters(ev.generated);
+      if (ev.series) setExtraAvatarSeries(ev.series);
+      break;
   }
+}
+
+/** 登记自己做的头像（AllFaces / faceById 会用到，渲染头像时按 sprite 里的 id 查）。 */
+function applyFaces(faces: Face[]): Face[] {
+  setCustomFaces(faces);
+  return faces;
+}
+
+/** 登记本机生成的图（getAvatarSeries 会合并它们）和登记表里的系列，run 按开始时间新的在前。 */
+function applyAvatarGenView(view: AvatarGenView): AvatarGenView {
+  setGeneratedAvatarCharacters(view.generated);
+  setExtraAvatarSeries(view.series ?? []);
+  return { generated: view.generated, runs: [...view.runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt)), series: view.series ?? [], seriesErrors: view.seriesErrors ?? [], ...(view.notice ? { notice: view.notice } : {}) };
+}
+
+/** 画廊和详情页用的系列列表（并上了本机生成的角色）：自带的在前，后面是自己设计的、插件装的（含还在设计中的）。 */
+export function avatarSeriesList(): AvatarSeries[] {
+  return allAvatarSeries();
 }
 
 function endedStatus(status: JobStatus): boolean {
@@ -1471,13 +1734,85 @@ function mergeAssistantSummaries(incoming: AssistantSummary[]): AssistantSummary
   });
 }
 
-/** 页面在前台就不推（服务端根据这个决定）。只存内存，SSE 断开会自动清掉。 */
-function reportVisibility(): void {
-  void api.visibility(CLIENT_ID, document.visibilityState === "visible").catch(() => undefined);
+const topicReadAt: Record<string, string> = {};
+
+function mergeTopicEvent(current: AssistantTopicSummary | undefined, incoming: AssistantTopicSummary, read: boolean): AssistantTopicSummary {
+  const prevReadAt = topicReadAt[incoming.id];
+  const nextReadAt = read ? new Date().toISOString() : prevReadAt;
+  if (nextReadAt) topicReadAt[incoming.id] = nextReadAt;
+  const oldMessage = Boolean(prevReadAt && (incoming.last?.at ?? "") <= prevReadAt);
+  return {
+    ...incoming,
+    ...(read || oldMessage ? { unread: 0 } : {}),
+  };
+}
+
+function mergeAssistantTopicSummaries(incoming: AssistantTopicSummary[]): AssistantTopicSummary[] {
+  return incoming.map((topic) => {
+    const prevReadAt = topicReadAt[topic.id];
+    if (!prevReadAt) return topic;
+    const oldMessage = (topic.last?.at ?? "") <= prevReadAt;
+    return oldMessage ? { ...topic, unread: 0 } : topic;
+  });
+}
+
+function markAssistantTopicRead(assistantId: string, topicId: string): void {
+  topicReadAt[topicId] = new Date().toISOString();
+  set((s) => ({
+    assistantTopics: s.assistantTopics.map((t) => (t.id === topicId && t.assistantId === assistantId ? { ...t, unread: 0 } : t)),
+  }));
+  void api.readAssistantTopic(assistantId, topicId).catch(() => {});
+}
+
+export function assistantSessionKey(assistantId: string, topicId?: string | null): string {
+  return topicId ? `${assistantId}@${topicId}` : assistantId;
+}
+
+/** 当前正在查看的会话标识（与服务端 pushTarget 共用 shared/push-target.ts），未在看具体对话时为 null。 */
+export function activeTarget(s: State, narrow = isNarrow()): string | null {
+  if (s.page !== "main") return null;
+  if (narrow && s.mobile !== "chat") return null;
+  if (s.gsel) return conversationTarget("", { groupId: s.gsel });
+  if (s.newTopic) return null;
+  if (s.sel) return conversationTarget(s.sel, s.tsel ? { topicId: s.tsel } : undefined);
+  return null;
+}
+
+function pageVisible(): boolean {
+  const doc = globalThis.document;
+  if (!doc || doc.visibilityState !== "visible") return false;
+  return typeof doc.hasFocus === "function" ? doc.hasFocus() : true;
+}
+
+let lastReportedVisibility: { visible: boolean; target: string | null } | null = null;
+
+/** 页面在前台且聚焦正看着某个对话时才静默该对话推送（服务端根据这个决定）。状态未变不重复发；force 用于 SSE 重连补报。 */
+export function reportVisibility(opts?: { force?: boolean; visible?: boolean; keepalive?: boolean }): void {
+  const visible = opts?.visible ?? pageVisible();
+  const target = activeTarget(state);
+  const changed =
+    !lastReportedVisibility ||
+    lastReportedVisibility.visible !== visible ||
+    lastReportedVisibility.target !== target;
+  if (opts?.force || changed) {
+    lastReportedVisibility = { visible, target };
+    void api.visibility(CLIENT_ID, visible, target, opts?.keepalive ? { keepalive: true } : undefined).catch(() => undefined);
+  }
+}
+
+function onVisibilityReturn(): void {
+  reportVisibility();
   // 切回来时正开着的那个助手 / 群攒下的未读算看过了
-  const a = state.assistants.find((x) => x.id === state.sel);
-  if (a && a.unread > 0 && viewing(a.id)) {
-    markAssistantRead(a.id);
+  if (state.sel && state.tsel) {
+    const topic = state.assistantTopics.find((t) => t.id === state.tsel && t.assistantId === state.sel);
+    if (topic && topic.unread > 0 && viewingTopic(topic.assistantId, topic.id)) {
+      markAssistantTopicRead(topic.assistantId, topic.id);
+    }
+  } else if (state.sel && !state.newTopic) {
+    const a = state.assistants.find((x) => x.id === state.sel);
+    if (a && a.unread > 0 && viewing(a.id)) {
+      markAssistantRead(a.id);
+    }
   }
   const g = state.groups.find((x) => x.id === state.gsel);
   if (g && g.unread > 0 && viewingGroup(g.id)) {
@@ -1486,9 +1821,13 @@ function reportVisibility(): void {
   }
 }
 
-/** 用户正看着这个助手的对话：页面在前台、在主界面，手机上要进了对话页。 */
+/** 用户正看着这个助手的主对话/单聊：页面在前台、在主界面，手机上要进了对话页。 */
 function viewing(id: string): boolean {
-  return state.sel === id && state.page === "main" && globalThis.document?.visibilityState === "visible" && (!isNarrow() || state.mobile === "chat");
+  return state.sel === id && !state.tsel && !state.newTopic && state.page === "main" && globalThis.document?.visibilityState === "visible" && (!isNarrow() || state.mobile === "chat");
+}
+
+function viewingTopic(assistantId: string, topicId: string): boolean {
+  return state.sel === assistantId && state.tsel === topicId && !state.newTopic && state.page === "main" && globalThis.document?.visibilityState === "visible" && (!isNarrow() || state.mobile === "chat");
 }
 
 function viewingGroup(id: string): boolean {
@@ -1498,8 +1837,12 @@ function viewingGroup(id: string): boolean {
 function watchVisibility(): void {
   if (watchingVisibility) return;
   watchingVisibility = true;
-  document.addEventListener("visibilitychange", reportVisibility);
-  reportVisibility();
+  document.addEventListener("visibilitychange", onVisibilityReturn);
+  globalThis.window?.addEventListener?.("focus", onVisibilityReturn);
+  globalThis.window?.addEventListener?.("blur", () => reportVisibility());
+  globalThis.window?.addEventListener?.("pagehide", () => reportVisibility({ visible: false, keepalive: true }));
+  subscribe(() => reportVisibility());
+  onVisibilityReturn();
 }
 
 /* ---------------- 群 ---------------- */
@@ -1561,7 +1904,13 @@ export async function patchGroup(id: string, patch: Parameters<HobApi["patchGrou
 export async function patchGroupMemberModels(groupId: string, assistantId: string, patch: Parameters<HobApi["patchGroupMemberModels"]>[2]): Promise<string | null> {
   try {
     const group = await api.patchGroupMemberModels(groupId, assistantId, patch);
-    set((s) => ({ groups: s.groups.map((g) => g.id === group.id || g.parentId === group.id ? { ...g, memberModels: group.memberModels } : g) }));
+    set((s) => ({
+      groups: s.groups.map((g) => {
+        if (g.id === group.id) return { ...g, memberModels: group.memberModels, ...(group.overrides !== undefined ? { overrides: group.overrides } : {}) };
+        if (g.parentId === group.id) return { ...g, memberModels: { ...group.memberModels, ...g.overrides?.memberModels } };
+        return g;
+      }),
+    }));
     return null;
   } catch (e) { return errText(e); }
 }
@@ -1579,11 +1928,50 @@ export async function openTopic(groupId: string, title: string, cwd?: string): P
   }
 }
 
+/** 置顶或取消置顶话题；失败回滚并提示。 */
+export async function pinTopic(id: string, pinned: boolean): Promise<string | null> {
+  const before = state.groups.find((g) => g.id === id);
+  if (!before) return null;
+  const optimistic = pinned ? (before.pinnedAt ?? new Date().toISOString()) : undefined;
+  set((s) => ({
+    groups: s.groups.map((g) => {
+      if (g.id !== id) return g;
+      if (optimistic) return { ...g, pinnedAt: optimistic };
+      const { pinnedAt: _pinnedAt, ...rest } = g;
+      return rest;
+    }),
+  }));
+  try {
+    const topic = await api.patchGroup(id, { pinned });
+    set((s) => ({
+      groups: s.groups.map((g) => {
+        if (g.id !== id) return g;
+        const { pinnedAt: _pinnedAt, ...rest } = g;
+        return { ...rest, ...topic };
+      }),
+    }));
+    return null;
+  } catch (e) {
+    const message = t("保存失败：{error}", { error: errText(e) });
+    set((s) => ({
+      groups: s.groups.map((g) => (g.id === id ? before : g)),
+      notice: message,
+    }));
+    return message;
+  }
+}
+
 /** 关闭话题：里面没做完的待办一起关，服务端会给原因。 */
 export async function closeTopic(id: string, note?: string): Promise<string | null> {
   try {
     const topic = await api.closeTopic(id, note ? { note } : undefined);
-    set((s) => ({ groups: s.groups.map((g) => (g.id === id ? { ...g, ...topic } : g)) }));
+    set((s) => ({
+      groups: s.groups.map((g) => {
+        if (g.id !== id) return g;
+        const { pinnedAt: _pinnedAt, ...rest } = g;
+        return { ...rest, ...topic };
+      }),
+    }));
     return null;
   } catch (e) {
     return errText(e);
@@ -1594,7 +1982,13 @@ export async function closeTopic(id: string, note?: string): Promise<string | nu
 export async function reopenTopic(id: string): Promise<string | null> {
   try {
     const topic = await api.reopenTopic(id);
-    set((s) => ({ groups: s.groups.map((g) => (g.id === id ? { ...g, ...topic } : g)) }));
+    set((s) => ({
+      groups: s.groups.map((g) => {
+        if (g.id !== id) return g;
+        const { closedAt: _closedAt, closeNote: _closeNote, pinnedAt: _pinnedAt, ...rest } = g;
+        return { ...rest, ...topic };
+      }),
+    }));
     return null;
   } catch (e) {
     return errText(e);
@@ -1618,9 +2012,12 @@ export async function stopGroup(id: string) {
   }
 }
 
-/** 群消息走自己的分页；发件箱按会话键分开存，群 id 和助手 id 不撞。 */
+/** 群消息走自己的分页；发件箱和草稿按会话键分开存，群 id、助手主对话和助手话题不撞。 */
 export function pendingKeyOf(s: State): string | null {
-  return s.gsel ? `group:${s.gsel}` : s.sel;
+  if (s.gsel) return `group:${s.gsel}`;
+  if (!s.sel) return null;
+  if (s.newTopic) return `${s.sel}@new`;
+  return assistantSessionKey(s.sel, s.tsel);
 }
 
 /**
@@ -1628,17 +2025,22 @@ export function pendingKeyOf(s: State): string | null {
  * 手机上点群先进话题列表，点话题才进对话。
  */
 export async function selectGroup(id: string, nav = true, keepStack = false, forceChat = false) {
-  const previous = state.gsel ?? state.sel;
+  const previous = state.gsel ?? (state.sel ? assistantSessionKey(state.sel, state.tsel) : null);
   const group = state.groups.find((x) => x.id === id);
   const narrow = isNarrow();
   const opensTopics = !forceChat && narrow && Boolean(group && !group.parentId);
   set((s) => ({
     gsel: id,
     sel: null,
+    tsel: null,
+    newTopic: null,
+    newTopicBusy: false,
+    newTopicError: null,
     sideHome: false,
     panelStack: selectPanelStack(s.panelStack, previous, id, keepStack),
+    ...(s.scrollTarget && s.scrollTarget.key !== `group:${id}` ? { scrollTarget: null } : {}),
     ...(s.gsel !== id && !keepStack ? { worklog: null } : {}),
-    ...(nav ? { mobile: (opensTopics ? "topics" : "chat") as MobilePage, ...(!keepStack ? { sheet: false } : {}), search: false } : {}),
+    ...(nav ? { mobile: (opensTopics ? "topics" : "chat") as MobilePage, ...(!keepStack ? { sheet: false } : {}) } : {}),
   }));
   if (group && group.unread > 0 && !opensTopics) {
     set((s) => ({ groups: s.groups.map((x) => (x.id === id ? { ...x, unread: 0 } : x)) }));
@@ -1652,7 +2054,7 @@ export async function openGroupHome(id: string) {
   await selectGroup(id, true, false, true);
 }
 
-/** 从管理提示进入目标群综合；群列表可能尚未收到新群事件。 */
+/** 从管理提示进入目标群综合或群话题；群列表可能尚未收到新群事件。 */
 export async function openNoteGroup(id: string) {
   try {
     let group = state.groups.find((entry) => entry.id === id);
@@ -1661,7 +2063,7 @@ export async function openNoteGroup(id: string) {
       set({ groups });
       group = groups.find((entry) => entry.id === id);
     }
-    if (!group || group.parentId) {
+    if (!group) {
       set({ notice: t("目标群不可用") });
       return;
     }
@@ -1674,23 +2076,223 @@ export async function openNoteGroup(id: string) {
 /** 回首页：对话、右栏的页、弹层、设置和知识库一次全收起（左栏二级页的返回、设置和知识库的返回、左栏的首页键都走这里）。 */
 export function goHome() {
   for (const page of state.panelStack) if (page.kind === "file" && page.liveId) closedLivePages.add(page.liveId);
-  set({ page: "main", sel: null, gsel: null, sideHome: true, panelStack: [], sheet: false, search: false, viewer: null, mobile: "list" });
+  set({ page: "main", sel: null, gsel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true, panelStack: [], sheet: false, viewer: null, mobile: "list", scrollTarget: null });
 }
 
-export async function select(id: string, nav = true, keepStack = false) {
+function loadRoutePanelData(panel: PanelPage | undefined, assistantId: string | null) {
+  if (!panel) return;
+  if (panel.kind === "job") void loadTranscript(panel.id);
+  else if (panel.kind === "jobs" && (!state.worklog || state.worklog.assistantId !== assistantId)) void loadWorklog({ assistantId, status: null });
+  else if (panel.kind === "member") void loadProfile(panel.id);
+}
+
+/** 桌面浏览器后退 / 前进时按地址 hash 还原页面状态。 */
+export function applyRoute(hash: string) {
+  const route = parseRoute(hash);
+  scrollNonce += 1;
+  const keepLiveId = route.panel?.kind === "file" ? route.panel.liveId : undefined;
+  for (const page of state.panelStack) if (page.kind === "file" && page.liveId && page.liveId !== keepLiveId) closedLivePages.add(page.liveId);
+  if (route.plugins) {
+    set({
+      page: "plugins",
+      pluginId: route.pluginId ?? null,
+      pluginPage: route.pluginId ? "installed" : (route.pluginPage ?? "installed"),
+      panelStack: [],
+      sheet: false,
+      viewer: null,
+      scrollTarget: null,
+      newTopic: null,
+      newTopicBusy: false,
+      newTopicError: null,
+    });
+    return;
+  }
+  if (route.stars) {
+    set({ viewer: null, newTopic: null, newTopicBusy: false, newTopicError: null });
+    openStars();
+    return;
+  }
+  if (route.knowledge) {
+    set({ viewer: null, newTopic: null, newTopicBusy: false, newTopicError: null });
+    openKnowledge();
+    return;
+  }
+  if (route.settings) {
+    const panelStack = route.panel ? [route.panel] : [];
+    set({ page: "settings", section: route.section, sub: settingsSubOf(route.avatarSeries), sheet: false, panelStack, viewer: null, scrollTarget: null, newTopic: null, newTopicBusy: false, newTopicError: null });
+    loadRoutePanelData(route.panel, null);
+    return;
+  }
+  if (route.group) {
+    const group = state.groups.find((g) => g.id === route.group);
+    if (group) {
+      const panelStack = route.panel ? [route.panel] : [];
+      const alreadyHere = state.gsel === route.group && state.groupItems[route.group] !== undefined;
+      if (alreadyHere) {
+        set({ page: "main", viewer: null, sheet: false, panelStack, scrollTarget: null, sideHome: false, newTopic: null, newTopicBusy: false, newTopicError: null });
+        if (group.unread > 0) {
+          set((s) => ({ groups: s.groups.map((x) => (x.id === route.group ? { ...x, unread: 0 } : x)) }));
+          void api.markGroupRead(route.group).catch(() => {});
+        }
+      } else {
+        set({ page: "main", viewer: null, sheet: false, panelStack, scrollTarget: null, newTopic: null, newTopicBusy: false, newTopicError: null });
+        void selectGroup(route.group, true, true, true);
+      }
+      loadRoutePanelData(route.panel, null);
+      return;
+    }
+  }
+  if (route.sel) {
+    const assistant = state.assistants.find((a) => a.id === route.sel);
+    if (assistant) {
+      const topic = route.topic ? state.assistantTopics.find((item) => item.id === route.topic && item.assistantId === route.sel) : undefined;
+      const topicId = topic?.id ?? null;
+      const key = assistantSessionKey(route.sel, topicId);
+      const panelStack = route.panel ? [route.panel] : [];
+      const alreadyHere = state.gsel === null && state.sel === route.sel && (state.tsel ?? null) === topicId && !state.newTopic && state.items[key] !== undefined;
+      if (alreadyHere) {
+        set({ page: "main", viewer: null, sheet: false, panelStack, scrollTarget: null, sideHome: topicId ? false : !assistant.topics });
+        if (topic && topic.unread > 0) markAssistantTopicRead(route.sel, topic.id);
+        else if (!topic && assistant.unread > 0) markAssistantRead(route.sel);
+      } else {
+        set({ page: "main", viewer: null, sheet: false, panelStack, scrollTarget: null, newTopic: null, newTopicBusy: false, newTopicError: null });
+        if (topic) void openAssistantTopic(route.sel, topic.id, true, true);
+        else void select(route.sel, true, true, true);
+      }
+      loadRoutePanelData(route.panel, route.sel);
+      return;
+    }
+  }
+  if (!route.group && !route.sel && route.panel) {
+    set({ page: "main", sel: null, gsel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true, panelStack: [route.panel], sheet: false, viewer: null, mobile: "list", scrollTarget: null });
+    loadRoutePanelData(route.panel, null);
+    return;
+  }
+  goHome();
+}
+
+export async function select(id: string, nav = true, keepStack = false, forceChat = false) {
+  const a = state.assistants.find((x) => x.id === id);
+  const multiTopic = Boolean(a?.topics);
+  const narrow = isNarrow();
+  const opensTopics = !forceChat && narrow && multiTopic;
+  const previous = state.gsel ?? (state.sel ? assistantSessionKey(state.sel, state.tsel) : null);
   set((s) => ({
     sel: id,
     gsel: null,
-    sideHome: true,
-    panelStack: selectPanelStack(s.panelStack, s.gsel ?? s.sel, id, keepStack),
-    ...(s.sel !== id && !keepStack ? { worklog: null } : {}),
-    ...(nav ? { mobile: "chat" as const, ...(!keepStack ? { sheet: false } : {}), search: false } : {}),
+    tsel: null,
+    newTopic: null,
+    newTopicBusy: false,
+    newTopicError: null,
+    sideHome: !multiTopic,
+    panelStack: selectPanelStack(s.panelStack, previous, id, keepStack),
+    ...(s.scrollTarget && s.scrollTarget.key !== id ? { scrollTarget: null } : {}),
+    ...(previous !== id && !keepStack ? { worklog: null } : {}),
+    ...(nav ? { mobile: (opensTopics ? "topics" : "chat") as MobilePage, ...(!keepStack ? { sheet: false } : {}) } : {}),
   }));
-  const a = state.assistants.find((x) => x.id === id);
-  if (a && a.unread > 0) {
+  if (a && a.unread > 0 && !opensTopics) {
     markAssistantRead(id);
   }
   await Promise.all([loadItems(id), loadProfile(id)]);
+}
+
+/** 手机上从多话题助手二级页进主对话：同 openGroupHome。 */
+export async function openAssistantMain(id: string) {
+  await select(id, true, false, true);
+}
+
+/** 打开多话题助手的某个话题。 */
+export async function openAssistantTopic(aid: string, tid: string, nav = true, keepStack = false) {
+  const previous = state.gsel ?? (state.sel ? assistantSessionKey(state.sel, state.tsel) : null);
+  const nextKey = assistantSessionKey(aid, tid);
+  const topic = state.assistantTopics.find((t) => t.id === tid && t.assistantId === aid);
+  set((s) => ({
+    sel: aid,
+    gsel: null,
+    tsel: tid,
+    newTopic: null,
+    newTopicBusy: false,
+    newTopicError: null,
+    sideHome: false,
+    panelStack: selectPanelStack(s.panelStack, previous, nextKey, keepStack),
+    ...(s.scrollTarget && s.scrollTarget.key !== nextKey ? { scrollTarget: null } : {}),
+    ...(previous !== nextKey && !keepStack ? { worklog: null } : {}),
+    ...(nav ? { mobile: "chat" as const, ...(!keepStack ? { sheet: false } : {}) } : {}),
+  }));
+  if (topic && topic.unread > 0) {
+    markAssistantTopicRead(aid, tid);
+  }
+  await Promise.all([loadItems(aid, tid), loadProfile(aid)]);
+}
+
+/** 点「创建新话题」进入空白新话题页（此时不发创建请求；未发送离开不留空话题）。 */
+let newTopicSeq = 0;
+
+export function openNewAssistantTopic(aid: string) {
+  newTopicSeq += 1;
+  const previous = state.gsel ?? (state.sel ? assistantSessionKey(state.sel, state.tsel) : null);
+  const nextKey = `${aid}@new`;
+  set((s) => ({
+    sel: aid,
+    gsel: null,
+    tsel: null,
+    newTopic: { title: "", cwd: "" },
+    newTopicBusy: false,
+    newTopicError: null,
+    sideHome: false,
+    panelStack: selectPanelStack(s.panelStack, previous, nextKey, false),
+    ...(previous !== nextKey ? { worklog: null } : {}),
+    mobile: "chat" as const,
+    sheet: false,
+    scrollTarget: null,
+  }));
+  void loadProfile(aid);
+}
+
+export function setNewTopicTitle(title: string) {
+  set((s) => (s.newTopic ? { newTopic: { ...s.newTopic, title }, newTopicError: null } : {}));
+}
+
+export function setNewTopicCwd(cwd: string) {
+  set((s) => (s.newTopic ? { newTopic: { ...s.newTopic, cwd }, newTopicError: null } : {}));
+}
+
+export async function renameAssistantTopic(aid: string, tid: string, title: string): Promise<string | null> {
+  try {
+    const topic = await api.renameAssistantTopic(aid, tid, title);
+    set((s) => ({ assistantTopics: upsert(s.assistantTopics, topic) }));
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
+}
+
+export async function closeAssistantTopic(aid: string, tid: string, note?: string): Promise<string | null> {
+  try {
+    const topic = await api.closeAssistantTopic(aid, tid, note ? { note } : undefined);
+    set((s) => ({ assistantTopics: upsert(s.assistantTopics, topic) }));
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
+}
+
+export async function reopenAssistantTopic(aid: string, tid: string): Promise<string | null> {
+  try {
+    const topic = await api.reopenAssistantTopic(aid, tid);
+    set((s) => ({ assistantTopics: upsert(s.assistantTopics, topic) }));
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
+}
+
+export async function stopAssistantTopic(aid: string, tid: string) {
+  try {
+    await api.stopAssistantTopic(aid, tid);
+  } catch (e) {
+    set({ notice: t("停止失败：{error}", { error: errText(e) }) });
+  }
 }
 
 const itemRequests = new Map<string, number>();
@@ -1699,29 +2301,30 @@ const itemEvents = new Map<string, HobEvent[]>();
 /** 拉时间线期间到的新条目/增量：拉完再按顺序合上，不然这一段就丢了。 */
 const groupEvents = new Map<string, HobEvent[]>();
 
-async function loadItems(id: string) {
-  const request = (itemRequests.get(id) ?? 0) + 1;
-  itemRequests.set(id, request);
-  olderRequests.delete(id);
-  itemEvents.set(id, []);
-  set((s) => ({ itemPages: { ...s.itemPages, [id]: { hasMore: false, loading: false, error: null } } }));
+async function loadItems(id: string, topicId?: string | null) {
+  const key = assistantSessionKey(id, topicId);
+  const request = (itemRequests.get(key) ?? 0) + 1;
+  itemRequests.set(key, request);
+  olderRequests.delete(key);
+  itemEvents.set(key, []);
+  set((s) => ({ itemPages: { ...s.itemPages, [key]: { hasMore: false, loading: false, error: null } } }));
   const knownLive = new Set(Object.keys(state.livePages));
   try {
-    const page = await api.items(id);
-    if (itemRequests.get(id) !== request) return;
-    const events = itemEvents.get(id) ?? [];
-    itemEvents.delete(id);
+    const page = topicId ? await api.assistantTopicItems(id, topicId) : await api.items(id);
+    if (itemRequests.get(key) !== request) return;
+    const events = itemEvents.get(key) ?? [];
+    itemEvents.delete(key);
     clearFresh(); // 这一批是历史，不播入场
     const active = new Set((page.pageLive ?? []).map((live) => live.callId));
     set((s) => {
-      const livePages = Object.fromEntries(Object.entries(s.livePages).filter(([key, live]) => live.assistantId !== id || live.state === "done" || !knownLive.has(key) || active.has(key)));
+      const livePages = Object.fromEntries(Object.entries(s.livePages).filter(([k, live]) => live.assistantId !== id || (live.topicId ?? null) !== (topicId ?? null) || live.state === "done" || !knownLive.has(k) || active.has(k)));
       return { livePages, panelStack: removeMissingLivePages(s.panelStack, livePages) };
     });
     for (const live of page.pageLive ?? []) applyEvent({ type: "page-live", ...live });
     set((s) => ({
-      items: { ...s.items, [id]: page.items },
-      itemGen: { ...s.itemGen, [id]: (s.itemGen[id] ?? 0) + 1 },
-      itemPages: { ...s.itemPages, [id]: { hasMore: page.hasMore, loading: false, error: null } },
+      items: { ...s.items, [key]: page.items },
+      itemGen: { ...s.itemGen, [key]: (s.itemGen[key] ?? 0) + 1 },
+      itemPages: { ...s.itemPages, [key]: { hasMore: page.hasMore, loading: false, error: null } },
       jobs: mergePage(s.jobs, page.jobs),
       approvals: mergePage(s.approvals, page.approvals),
       drafts: mergePage(s.drafts, page.drafts),
@@ -1730,41 +2333,44 @@ async function loadItems(id: string) {
     }));
     for (const event of events) applyEvent(event);
   } catch (e) {
-    if (itemRequests.get(id) !== request) return;
-    itemEvents.delete(id);
+    if (itemRequests.get(key) !== request) return;
+    itemEvents.delete(key);
     set({ notice: t("无法加载对话：{error}", { error: errText(e) }) });
   }
 }
 
-export function loadOlderItems(id: string, retry = false): Promise<void> {
-  const existing = olderRequests.get(id);
+export function loadOlderItems(id: string, retry = false, topicId?: string | null): Promise<void> {
+  const key = assistantSessionKey(id, topicId);
+  const existing = olderRequests.get(key);
   if (existing) return existing;
-  const paging = state.itemPages[id];
-  const before = state.items[id]?.[0]?.id;
+  const paging = state.itemPages[key];
+  const before = state.items[key]?.[0]?.id;
   if (!paging?.hasMore || !before || (paging.error && !retry)) return Promise.resolve();
-  const request = itemRequests.get(id);
-  set((s) => ({ itemPages: { ...s.itemPages, [id]: { ...paging, loading: true, error: null } } }));
+  const request = itemRequests.get(key);
+  set((s) => ({ itemPages: { ...s.itemPages, [key]: { ...paging, loading: true, error: null } } }));
   const work = (async () => {
     try {
-      const page = await api.items(id, before);
-      if (itemRequests.get(id) !== request || state.sel !== id) return;
+      const page = topicId ? await api.assistantTopicItems(id, topicId, before) : await api.items(id, before);
+      if (itemRequests.get(key) !== request || state.sel !== id || (state.tsel ?? null) !== (topicId ?? null)) return;
       set((s) => {
-        const current = s.items[id] ?? [];
+        const current = s.items[key] ?? [];
         const known = new Set(current.map((item) => item.id));
         return {
-          items: { ...s.items, [id]: [...page.items.filter((item) => !known.has(item.id)), ...current] },
-          itemPages: { ...s.itemPages, [id]: { hasMore: page.hasMore, loading: false, error: null } },
+          items: { ...s.items, [key]: [...page.items.filter((item) => !known.has(item.id)), ...current] },
+          itemPages: { ...s.itemPages, [key]: { hasMore: page.hasMore, loading: false, error: null } },
           jobs: { ...index(page.jobs), ...s.jobs }, approvals: { ...index(page.approvals), ...s.approvals },
           cards: { ...index(page.cards ?? []), ...s.cards },
           drafts: { ...index(page.drafts), ...s.drafts }, delegations: { ...index(page.delegations ?? []), ...s.delegations },
         };
       });
     } catch (e) {
-      if (itemRequests.get(id) === request && state.sel === id) set((s) => ({ itemPages: { ...s.itemPages, [id]: { ...s.itemPages[id], loading: false, error: errText(e) } } }));
+      if (itemRequests.get(key) === request && state.sel === id && (state.tsel ?? null) === (topicId ?? null)) {
+        set((s) => ({ itemPages: { ...s.itemPages, [key]: { ...s.itemPages[key], loading: false, error: errText(e) } } }));
+      }
     }
   })();
-  olderRequests.set(id, work);
-  void work.finally(() => { if (olderRequests.get(id) === work) olderRequests.delete(id); });
+  olderRequests.set(key, work);
+  void work.finally(() => { if (olderRequests.get(key) === work) olderRequests.delete(key); });
   return work;
 }
 
@@ -1897,8 +2503,8 @@ function patchAttachment(key: string, id: string, patch: Partial<Attachment>) {
   });
 }
 
-function startUpload(att: Attachment, target: { assistantId: string } | { groupId: string }): Promise<string> {
-  const key = "groupId" in target ? `group:${target.groupId}` : target.assistantId;
+function startUpload(att: Attachment, target: { assistantId: string } | { groupId: string }, draftKey?: string): Promise<string> {
+  const key = draftKey ?? ("groupId" in target ? `group:${target.groupId}` : target.assistantId);
   const file = uploadFiles.get(att.id)!;
   const job = api.upload(file, target).then(
     (path) => {
@@ -1921,7 +2527,8 @@ function startUpload(att: Attachment, target: { assistantId: string } | { groupI
 /** 选了文件：立刻出现在输入框里（图片用本地缩略图），后台开始传。传进当前会话的目录（助手或群）。 */
 export function attach(files: FileList | File[]) {
   const target = state.gsel ? { groupId: state.gsel } : state.sel ? { assistantId: state.sel } : null;
-  if (!target) return;
+  const key = pendingKeyOf(state);
+  if (!target || !key) return;
   const added: Attachment[] = Array.from(files).map((file) => {
     const att: Attachment = { id: `att-${Math.random().toString(36).slice(2, 10)}`, name: file.name, status: "uploading" };
     uploadFiles.set(att.id, file);
@@ -1929,7 +2536,7 @@ export function attach(files: FileList | File[]) {
     return att;
   });
   set((s) => ({ composerDrafts: updatedDrafts(s, { attachments: [...composerDraft(s).attachments, ...added] }) }));
-  added.forEach((att) => void startUpload(att, target));
+  added.forEach((att) => void startUpload(att, target, key));
 }
 
 export function removeAttachment(id: string) {
@@ -1939,7 +2546,8 @@ export function removeAttachment(id: string) {
 /** 等这条消息的附件都传好（失败过的重传），拿到服务器路径。 */
 async function uploadedPaths(p: PendingMessage): Promise<string[]> {
   const target = p.group ? { groupId: p.to } : { assistantId: p.to };
-  return Promise.all(p.attachments.map((a) => uploads.get(a.id) ?? startUpload(a, target)));
+  const key = p.group ? `group:${p.to}` : assistantSessionKey(p.to, p.topicId);
+  return Promise.all(p.attachments.map((a) => uploads.get(a.id) ?? startUpload(a, target, key)));
 }
 
 function setPending(key: string, localId: string, patch: Partial<PendingMessage> | null) {
@@ -1951,7 +2559,7 @@ function setPending(key: string, localId: string, patch: Partial<PendingMessage>
 }
 
 async function deliver(p: PendingMessage) {
-  const key = p.group ? `group:${p.to}` : p.to;
+  const key = p.group ? `group:${p.to}` : assistantSessionKey(p.to, p.topicId);
   setPending(key, p.localId, { status: "sending", error: undefined });
   try {
     const files = await uploadedPaths(p);
@@ -1965,13 +2573,63 @@ async function deliver(p: PendingMessage) {
       }));
       return;
     }
-    const sent = await api.sendMessage(p.to, body);
+    const sent = p.topicId
+      ? await api.sendAssistantTopicMessage(p.to, p.topicId, body)
+      : await api.sendMessage(p.to, body);
     set((s) => ({
       pending: { ...s.pending, [key]: (s.pending[key] ?? []).filter((x) => x.localId !== p.localId) },
-      items: { ...s.items, [p.to]: mergeItems(s.items[p.to] ?? [], sent.item) },
+      items: { ...s.items, [key]: mergeItems(s.items[key] ?? [], sent.item) },
     }));
   } catch (e) {
     setPending(key, p.localId, { status: "failed", error: errText(e) });
+  }
+}
+
+/** 空白新话题页发送第一条消息：调用 POST /api/assistants/:id/topics 建好并切进话题。 */
+async function sendNewAssistantTopic(aid: string, meta: { title: string; cwd: string }, text: string, draft: ComposerDraft) {
+  if (state.newTopicBusy) return;
+  const startedSeq = newTopicSeq;
+  const draftKey = `${aid}@new`;
+  set({ newTopicBusy: true, newTopicError: null });
+  try {
+    const files = draft.attachments.length
+      ? await Promise.all(draft.attachments.map((a) => uploads.get(a.id) ?? startUpload(a, { assistantId: aid }, draftKey)))
+      : [];
+    const title = meta.title.trim();
+    const cwd = meta.cwd.trim();
+    const created = await api.createAssistantTopic(aid, {
+      ...(title ? { title } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(text ? { text } : {}),
+      ...(draft.quote ? { quote: draft.quote } : {}),
+      ...(files.length ? { files } : {}),
+    });
+    const tid = created.topic.id;
+    const key = assistantSessionKey(aid, tid);
+    set((s) => {
+      const stillOnDraft = s.sel === aid && s.gsel === null && s.newTopic !== null && newTopicSeq === startedSeq;
+      return {
+        assistantTopics: upsert(s.assistantTopics, created.topic),
+        ...(stillOnDraft
+          ? { tsel: tid, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: false, nonce: s.nonce + 1 }
+          : newTopicSeq === startedSeq
+            ? { newTopicBusy: false, newTopicError: null }
+            : {}),
+        composerDrafts: updatedDrafts(s, EMPTY_COMPOSER, draftKey),
+        items: { ...s.items, [key]: created.item ? mergeItems(s.items[key] ?? [], created.item) : (s.items[key] ?? []) },
+        itemGen: { ...s.itemGen, [key]: (s.itemGen[key] ?? 0) + 1 },
+        itemPages: { ...s.itemPages, [key]: s.itemPages[key] ?? { hasMore: false, loading: false, error: null } },
+      };
+    });
+  } catch (e) {
+    const msg = errText(e);
+    set((s) => {
+      const sameDraft = s.sel === aid && s.gsel === null && s.newTopic !== null && newTopicSeq === startedSeq;
+      return {
+        ...(sameDraft ? { newTopicBusy: false, newTopicError: msg } : newTopicSeq === startedSeq ? { newTopicBusy: false } : {}),
+        notice: msg,
+      };
+    });
   }
 }
 
@@ -1979,14 +2637,20 @@ async function deliver(p: PendingMessage) {
 export async function send(standaloneText?: string) {
   const groupId = state.gsel;
   const id = state.sel;
+  const topicId = !groupId && !state.newTopic ? state.tsel : null;
   const draft = standaloneText === undefined ? composerDraft(state) : EMPTY_COMPOSER;
   const text = (standaloneText ?? draft.text).trim();
   // 只发图片 / 文件不写字也行（和 Telegram 一样）
   if ((!groupId && !id) || (!text && !draft.attachments.length)) return;
-  const key = groupId ? `group:${groupId}` : id!;
+  if (!groupId && id && state.newTopic && standaloneText === undefined) {
+    await sendNewAssistantTopic(id, state.newTopic, text, draft);
+    return;
+  }
+  const key = groupId ? `group:${groupId}` : assistantSessionKey(id!, topicId);
   const p: PendingMessage = {
     localId: `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     to: (groupId ?? id)!,
+    ...(topicId ? { topicId } : {}),
     ...(groupId ? { group: true as const } : {}),
     at: new Date().toISOString(),
     text,
@@ -1999,7 +2663,8 @@ export async function send(standaloneText?: string) {
     ...(standaloneText === undefined ? { composerDrafts: updatedDrafts(s, EMPTY_COMPOSER, key) } : {}),
     nonce: s.nonce + 1,
     pending: { ...s.pending, [key]: [...(s.pending[key] ?? []), p] },
-    assistants: groupId ? s.assistants : s.assistants.map((assistant) => assistant.id === id ? { ...assistant, suggestions: undefined } : assistant),
+    assistants: !groupId && !topicId ? s.assistants.map((assistant) => assistant.id === id ? { ...assistant, suggestions: undefined } : assistant) : s.assistants,
+    assistantTopics: !groupId && topicId ? s.assistantTopics.map((topic) => topic.id === topicId ? { ...topic, suggestions: undefined } : topic) : s.assistantTopics,
     groups: groupId ? s.groups.map((group) => group.id === groupId ? { ...group, suggestions: undefined } : group) : s.groups,
   }));
   await deliver(p);
@@ -2010,14 +2675,15 @@ export async function send(standaloneText?: string) {
 }
 
 export function discardPending(p: PendingMessage) {
-  setPending(p.group ? `group:${p.to}` : p.to, p.localId, null);
+  setPending(p.group ? `group:${p.to}` : assistantSessionKey(p.to, p.topicId), p.localId, null);
 }
 
 /** 对话里要画的条目：服务端的列表 + 还没顶替掉的待发消息。 */
-export function chatItems(s: State, assistantId: string | null): Item[] {
+export function chatItems(s: State, assistantId: string | null, topicId?: string | null): Item[] {
   if (!assistantId) return [];
-  const pending = s.pending[assistantId] ?? [];
-  const items = s.items[assistantId] ?? [];
+  const key = assistantSessionKey(assistantId, topicId);
+  const pending = s.pending[key] ?? [];
+  const items = s.items[key] ?? [];
   return pending.length ? [...items, ...pending.map(pendingItem)] : items;
 }
 
@@ -2113,9 +2779,9 @@ export function closeLoginDesktop() {
   set({ desktopLogin: null });
 }
 
-export async function createDraft(id: string) {
+export async function createDraft(id: string, options?: { topics?: boolean }) {
   try {
-    await api.createDraft(id);
+    await api.createDraft(id, options);
   } catch (e) {
     set({ notice: t("创建助手失败：{error}", { error: errText(e) }) });
   }
@@ -2157,6 +2823,71 @@ async function findGroupItem(groupId: string, matches: (item: GroupItem) => bool
   return (state.groupItems[groupId] ?? []).some(matches);
 }
 
+let scrollNonce = 0;
+
+export function clearScrollTarget(nonce?: number) {
+  set((s) => (!s.scrollTarget || (nonce !== undefined && s.scrollTarget.nonce !== nonce) ? {} : { scrollTarget: null }));
+}
+
+type JumpTargetConversation =
+  | { kind: "group"; groupId: string; matches: (item: GroupItem) => boolean }
+  | { kind: "assistant"; assistantId: string; topicId?: string | null; matches: (item: Item) => boolean };
+
+/** 跳到任意对话（单聊、助手话题、群、群话题）里的指定条目：先置未贴底定位标记再打开并按需加载分页，由 Chat 居中并高亮。 */
+async function jumpToConversationTarget(options: {
+  conversation: JumpTargetConversation;
+  itemId?: string;
+  domId?: string;
+  notFound: string;
+  errorPrefix: (message: string) => string;
+  clearPanels?: boolean;
+}) {
+  const { conversation, itemId, domId, notFound, errorPrefix, clearPanels = true } = options;
+  const key = conversation.kind === "group"
+    ? `group:${conversation.groupId}`
+    : assistantSessionKey(conversation.assistantId, conversation.topicId);
+  const nonce = ++scrollNonce;
+  const sameConv = conversation.kind === "group"
+    ? state.gsel === conversation.groupId
+    : state.sel === conversation.assistantId && (state.tsel ?? null) === (conversation.topicId ?? null) && !state.newTopic;
+  const loaded = conversation.kind === "group"
+    ? state.groupItems[conversation.groupId] !== undefined
+    : state.items[key] !== undefined;
+
+  set((s) => ({
+    scrollTarget: { key, ...(itemId ? { itemId } : {}), ...(domId ? { domId } : {}), ready: false, nonce },
+    page: "main",
+    ...(clearPanels ? { panelStack: [] } : {}),
+    ...(sameConv && loaded ? { mobile: "chat" as MobilePage, ...(clearPanels ? { sheet: false } : {}) } : {}),
+    ...(sameConv && loaded && s.gsel && s.groups.find((g) => g.id === s.gsel)?.unread ? {} : {}),
+  }));
+
+  try {
+    if (!sameConv || !loaded) {
+      if (conversation.kind === "group") await selectGroup(conversation.groupId, true, !clearPanels, true);
+      else if (conversation.topicId) await openAssistantTopic(conversation.assistantId, conversation.topicId, true, !clearPanels);
+      else await select(conversation.assistantId, true, !clearPanels, true);
+    }
+    if (scrollNonce !== nonce) return;
+
+    const found = conversation.kind === "group"
+      ? await findGroupItem(conversation.groupId, conversation.matches)
+      : await findConversationItem(conversation.assistantId, conversation.matches, conversation.topicId);
+    if (scrollNonce !== nonce) return;
+    if (!found) {
+      clearScrollTarget(nonce);
+      set({ notice: notFound });
+      return;
+    }
+    set({ scrollTarget: { key, ...(itemId ? { itemId } : {}), ...(domId ? { domId } : {}), ready: true, nonce } });
+  } catch (error) {
+    if (scrollNonce === nonce) {
+      clearScrollTarget(nonce);
+      set({ notice: errorPrefix(errText(error)) });
+    }
+  }
+}
+
 export async function jumpToApproval(approvalId: string) {
   const approval = state.approvals[approvalId];
   if (!approval) return;
@@ -2164,27 +2895,15 @@ export async function jumpToApproval(approvalId: string) {
     await jumpToJob(approval.jobId);
     return;
   }
-  try {
-    if (approval.groupId) {
-      await selectGroup(approval.groupId, true, false, true);
-      if (!await findGroupItem(approval.groupId, (item) => item.kind === "question" && item.approvalId === approvalId)) {
-        set({ notice: t("未找到对应的问题") });
-        return;
-      }
-    } else {
-      await select(approval.assistantId);
-      if (!await findConversationItem(approval.assistantId, (item) => item.kind === "question" && item.approvalId === approvalId)) {
-        set({ notice: t("未找到对应的问题") });
-        return;
-      }
-    }
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      const row = document.getElementById(`approval-${approvalId}`);
-      if (row) flashItem(row);
-    }));
-  } catch (e) {
-    set({ notice: t("无法定位问题：{error}", { error: errText(e) }) });
-  }
+  const conversation: JumpTargetConversation = approval.groupId
+    ? { kind: "group", groupId: approval.groupId, matches: (item) => item.kind === "question" && item.approvalId === approvalId }
+    : { kind: "assistant", assistantId: approval.assistantId, topicId: approval.topicId, matches: (item) => item.kind === "question" && item.approvalId === approvalId };
+  await jumpToConversationTarget({
+    conversation,
+    domId: `approval-${approvalId}`,
+    notFound: t("未找到对应的问题"),
+    errorPrefix: (error) => t("无法定位问题：{error}", { error }),
+  });
 }
 
 export function openAssistant(id: string) {
@@ -2210,26 +2929,29 @@ export async function jumpToHandback(assistantId: string, id: string, forwarded:
 }
 
 export async function jumpToDelegation(assistantId: string, id: string, forwarded: boolean) {
-  await jumpToLink(assistantId, id, forwarded ? "forward" : "delegation");
+  const fromTopicId = !forwarded ? state.delegations[id]?.fromTopicId : undefined;
+  await jumpToLink(assistantId, id, forwarded ? "forward" : "delegation", fromTopicId);
 }
 
-async function findConversationItem(assistantId: string, matches: (item: Item) => boolean): Promise<boolean> {
-  while (state.sel === assistantId && !(state.items[assistantId] ?? []).some(matches) && state.itemPages[assistantId]?.hasMore) {
-    const first = state.items[assistantId]?.[0]?.id;
-    await loadOlderItems(assistantId);
-    if (state.itemPages[assistantId]?.error) throw new Error(state.itemPages[assistantId].error!);
-    if (!first || state.items[assistantId]?.[0]?.id === first) break;
+async function findConversationItem(assistantId: string, matches: (item: Item) => boolean, topicId?: string | null): Promise<boolean> {
+  const key = assistantSessionKey(assistantId, topicId);
+  while (state.sel === assistantId && (state.tsel ?? null) === (topicId ?? null) && !(state.items[key] ?? []).some(matches) && state.itemPages[key]?.hasMore) {
+    const first = state.items[key]?.[0]?.id;
+    await loadOlderItems(assistantId, false, topicId);
+    if (state.itemPages[key]?.error) throw new Error(state.itemPages[key].error!);
+    if (!first || state.items[key]?.[0]?.id === first) break;
   }
-  return (state.items[assistantId] ?? []).some(matches);
+  return (state.items[key] ?? []).some(matches);
 }
 
-async function jumpToLink(assistantId: string, id: string, kind: "forward" | "delegation" | "handback") {
-  if (state.sel !== assistantId || !state.items[assistantId]) await select(assistantId);
+async function jumpToLink(assistantId: string, id: string, kind: "forward" | "delegation" | "handback", topicId?: string) {
   const matches = (item: Item) => kind === "forward" ? item.kind === "user" && item.from?.delegationId === id : kind === "handback" ? item.kind === "note" && item.handbackId === id : item.kind === "delegation" && item.delegationId === id;
-  try {
-    if (!await findConversationItem(assistantId, matches)) { set({ notice: t("未找到对应的转交消息") }); return; }
-    requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById(`${kind}-${id}`)?.scrollIntoView({ block: "center", behavior: "smooth" })));
-  } catch (e) { set({ notice: t("无法定位转交消息：{error}", { error: errText(e) }) }); }
+  await jumpToConversationTarget({
+    conversation: { kind: "assistant", assistantId, topicId, matches },
+    domId: `${kind}-${id}`,
+    notFound: t("未找到对应的转交消息"),
+    errorPrefix: (error) => t("无法定位转交消息：{error}", { error }),
+  });
 }
 
 export async function replyJob(jobId: string, text: string): Promise<boolean> {
@@ -2260,6 +2982,49 @@ export async function loadGroupProfile(id: string) {
   groupProfileRequests.set(id, request);
   try { const value = await api.groupProfile(id); if (groupProfileRequests.get(id) === request) set((s) => ({ groupProfiles: { ...s.groupProfiles, [id]: { value } } })); }
   catch (e) { if (groupProfileRequests.get(id) === request) set((s) => ({ groupProfiles: { ...s.groupProfiles, [id]: { error: errText(e) } } })); }
+}
+
+const assistantTopicConfigRequests = new Map<string, number>();
+function refreshAssistantTopicConfigs(assistantId: string) {
+  for (const key of Object.keys(state.assistantTopicConfigs)) {
+    const [aid, tid] = key.split("@");
+    if (aid === assistantId && tid) void loadAssistantTopicConfig(aid, tid);
+  }
+}
+
+export async function loadAssistantTopicConfig(assistantId: string, topicId: string) {
+  const key = assistantSessionKey(assistantId, topicId);
+  const request = (assistantTopicConfigRequests.get(key) ?? 0) + 1;
+  assistantTopicConfigRequests.set(key, request);
+  try {
+    const value = await api.assistantTopicConfig(assistantId, topicId);
+    if (assistantTopicConfigRequests.get(key) === request) {
+      set((s) => ({ assistantTopicConfigs: { ...s.assistantTopicConfigs, [key]: { value } } }));
+    }
+  } catch (e) {
+    if (assistantTopicConfigRequests.get(key) === request) {
+      set((s) => ({ assistantTopicConfigs: { ...s.assistantTopicConfigs, [key]: { error: errText(e) } } }));
+    }
+  }
+}
+
+export async function patchAssistantTopicConfig(
+  assistantId: string,
+  topicId: string,
+  patch: { models?: { conversation?: ModelPick | null; work?: ModelPick | null } },
+): Promise<string | null> {
+  const key = assistantSessionKey(assistantId, topicId);
+  const request = (assistantTopicConfigRequests.get(key) ?? 0) + 1;
+  assistantTopicConfigRequests.set(key, request);
+  try {
+    const value = await api.patchAssistantTopicConfig(assistantId, topicId, patch);
+    if (assistantTopicConfigRequests.get(key) === request) {
+      set((s) => ({ assistantTopicConfigs: { ...s.assistantTopicConfigs, [key]: { value } } }));
+    }
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
 }
 
 const skillLoads: Record<string, number> = {};
@@ -2335,22 +3100,27 @@ export async function runRoutine(id: string) {
 
 /* ---------------- 助手档案 ---------------- */
 
-export async function patchAssistant(id: string, patch: Partial<Assistant>) {
+export async function patchAssistant(id: string, patch: Partial<Assistant> & { look?: LookPatch }) {
   const before = state.assistants.find((a) => a.id === id);
   const beforeProfile = state.profiles[id];
   if (!before) return t("助手不存在。");
+  // 标志物写在头像上：不进助手档案的本地合并
+  const { look: _look, ...mergedPatch } = patch;
   set((s) => ({
-    assistants: s.assistants.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+    assistants: s.assistants.map((a) => (a.id === id ? { ...a, ...mergedPatch } : a)),
     profiles: s.profiles[id]
       ? {
           ...s.profiles,
-          [id]: { ...s.profiles[id], assistant: { ...s.profiles[id].assistant, ...patch } },
+          [id]: { ...s.profiles[id], assistant: { ...s.profiles[id].assistant, ...mergedPatch } },
         }
       : s.profiles,
   }));
   try {
     await api.patchAssistant(id, patch);
-    if (patch.models) refreshGroupProfiles(id);
+    if (patch.models) {
+      refreshGroupProfiles(id);
+      refreshAssistantTopicConfigs(id);
+    }
     return null;
   } catch (e) {
     const message = t("保存失败：{error}", { error: errText(e) });
@@ -2360,6 +3130,131 @@ export async function patchAssistant(id: string, patch: Partial<Assistant>) {
       notice: message,
     }));
     return message;
+  }
+}
+
+/** 让模型写形象定义：写完的结果（含写失败时记在 look.error 的原因）并进助手；请求本身失败返回原因。 */
+export async function writeAssistantLook(id: string, rewrite = false): Promise<string | null> {
+  try {
+    const { assistant } = await api.writeAssistantLook(id, rewrite);
+    set((s) => ({
+      assistants: upsert(s.assistants, assistant),
+      profiles: s.profiles[id] ? { ...s.profiles, [id]: { ...s.profiles[id], assistant: { ...s.profiles[id].assistant, ...assistant } } } : s.profiles,
+    }));
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
+}
+
+/** 删掉一个自己做的头像：还有助手在用时返回接口给的原因。 */
+export async function deleteAssistantFace(faceId: string): Promise<string | null> {
+  try {
+    const { faces } = await api.deleteFace(faceId);
+    set({ faces: applyFaces(faces) });
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
+}
+
+/** 挑头像的面板最后一格「＋」：新建一个自定义头像、指过去、开始画。返回原因（画图没开始也算），成功返回 null。 */
+export async function createAssistantFace(assistantId: string): Promise<{ error: string | null; faceId?: string }> {
+  try {
+    const { faces, assistant, error } = await api.createAvatarFace(assistantId);
+    set((s) => ({ faces: applyFaces(faces), assistants: s.assistants.map((a) => (a.id === assistant.id ? assistant : a)) }));
+    return { error: error ?? null, faceId: parseSprite(assistant.sprite)?.face };
+  } catch (e) {
+    return { error: errText(e) };
+  }
+}
+
+/** 头像生成的重试：失败返回原因（接口原话），成功返回 null；进度靠 avatar-gen 事件推进。 */
+export async function retryAvatarGen(runId: string): Promise<string | null> {
+  try {
+    await api.avatarGenRetry(runId);
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
+}
+
+/** 设计一套系列、删掉一套系列：接口都返回整份头像视图（登记表和 run 一起换）。失败给原因。 */
+async function avatarViewCall(call: () => Promise<AvatarGenView>): Promise<{ error: string | null; view?: AvatarGenView }> {
+  try {
+    const view = await call();
+    set({ avatarGen: applyAvatarGenView(view) });
+    return { error: null, view };
+  } catch (e) {
+    return { error: errText(e) };
+  }
+}
+
+export const designAvatarSeries = {
+  start: (input: AvatarDesignInput) => avatarViewCall(() => api.avatarDesignStart(input)),
+  saveRoles: (id: string, roles: AvatarDesignRole[]) => avatarViewCall(() => api.avatarDesignRoles(id, roles)),
+  cast: (id: string) => avatarViewCall(() => api.avatarDesignCast(id)),
+  recast: (id: string) => avatarViewCall(() => api.avatarDesignRecast(id)),
+  drawBase: (id: string) => avatarViewCall(() => api.avatarDesignBase(id)),
+  confirmBase: (id: string) => avatarViewCall(() => api.avatarDesignConfirmBase(id)),
+  redraw: (id: string, target: { face: string; role?: Partial<AvatarDesignRole> }) => avatarViewCall(() => api.avatarDesignRedraw(id, target)),
+  generate: (id: string, face: string, regenerate?: boolean) => avatarViewCall(() => api.avatarDesignGenerate(id, face, regenerate)),
+  generateAll: (id: string) => avatarViewCall(() => api.avatarDesignGenerateAll(id)),
+  finish: (id: string) => avatarViewCall(() => api.avatarDesignFinish(id)),
+  remove: (id: string) => avatarViewCall(() => api.deleteAvatarSeries(id)),
+  /** 参考图走现有上传（放在主助手名下），返回服务端的路径 */
+  uploadRef: (file: File) => api.upload(file, { assistantId: "hob" }),
+};
+
+/** 自己设计的系列导出成插件 zip，浏览器直接下载。失败返回原因。 */
+export async function exportAvatarSeries(id: string): Promise<string | null> {
+  try {
+    const { filename, blob } = await api.exportAvatarSeries(id);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return null;
+  } catch (e) {
+    return errText(e);
+  }
+}
+
+/** 本地安装一个插件 zip；成功返回插件 id，失败返回原因。 */
+export async function uploadPluginZip(file: File): Promise<{ id?: string; error?: string }> {
+  try {
+    const view = await api.installPluginZip(file);
+    return { id: view.plugin.id };
+  } catch (e) {
+    return { error: errText(e) };
+  }
+}
+
+export async function enableAssistantTopics(id: string): Promise<string | null> {
+  try {
+    const assistant = await api.enableAssistantTopics(id);
+    set((s) => ({
+      assistants: upsert(s.assistants, assistant),
+      profiles: s.profiles[id] ? { ...s.profiles, [id]: { ...s.profiles[id], assistant: { ...s.profiles[id].assistant, ...assistant } } } : s.profiles,
+      sel: id,
+      gsel: null,
+      tsel: null,
+      newTopic: null,
+      newTopicBusy: false,
+      newTopicError: null,
+      sideHome: false,
+      panelStack: [],
+      sheet: false,
+      mobile: (isNarrow() ? "topics" : "chat") as MobilePage,
+    }));
+    await loadItems(id);
+    return null;
+  } catch (e) {
+    return errText(e);
   }
 }
 
@@ -2458,13 +3353,13 @@ export async function saveListOrder(ids: string[]): Promise<string | null> {
   return message;
 }
 
-export async function addRule(assistantId: string, text: string, mode: "ask" | "allow"): Promise<string | null> {
+export async function addRule(assistantId: string, text: string): Promise<string | null> {
   if (state.groups.some((group) => group.id === assistantId)) {
-    try { await api.patchGroup(assistantId, { rule: { text, mode } }); await loadGroupProfile(assistantId); return null; }
+    try { await api.patchGroup(assistantId, { rule: { text } }); await loadGroupProfile(assistantId); return null; }
     catch (e) { return t("保存失败：{error}", { error: errText(e) }); }
   }
   try {
-    const result = await api.patchAssistant(assistantId, { rule: { text, mode } });
+    const result = await api.patchAssistant(assistantId, { rule: { text } });
     if (!result?.rule) throw new Error(t("保存响应缺少规则。"));
     const rule = result.rule;
     set((s) => {
@@ -2478,7 +3373,7 @@ export async function addRule(assistantId: string, text: string, mode: "ask" | "
   }
 }
 
-export async function updateRule(assistantId: string, rule: { id: string; text?: string; mode?: "ask" | "allow" }): Promise<string | null> {
+export async function updateRule(assistantId: string, rule: { id: string; text: string }): Promise<string | null> {
   if (state.groups.some((group) => group.id === assistantId)) {
     try { await api.patchGroup(assistantId, { rule }); await loadGroupProfile(assistantId); return null; }
     catch (e) { return t("保存失败：{error}", { error: errText(e) }); }
@@ -2511,6 +3406,59 @@ export async function deleteRule(assistantId: string, ruleId: string) {
     await api.deleteRule(assistantId, ruleId);
   } catch (e) {
     set({ profiles: { ...state.profiles, [assistantId]: p }, notice: t("删除失败：{error}", { error: errText(e) }) });
+  }
+}
+
+export async function resetGroupRule(groupId: string, ruleId: string): Promise<string | null> {
+  try {
+    await api.resetGroupRule(groupId, ruleId);
+    await loadGroupProfile(groupId);
+    return null;
+  } catch (e) {
+    const message = t("保存失败：{error}", { error: errText(e) });
+    set({ notice: message });
+    return message;
+  }
+}
+
+export async function addAssistantTopicRule(assistantId: string, topicId: string, text: string): Promise<string | null> {
+  try {
+    await api.addAssistantTopicRule(assistantId, topicId, { text });
+    await loadAssistantTopicConfig(assistantId, topicId);
+    return null;
+  } catch (e) {
+    return t("保存失败：{error}", { error: errText(e) });
+  }
+}
+
+export async function updateAssistantTopicRule(assistantId: string, topicId: string, rule: { id: string; text: string }): Promise<string | null> {
+  try {
+    await api.updateAssistantTopicRule(assistantId, topicId, rule.id, { text: rule.text });
+    await loadAssistantTopicConfig(assistantId, topicId);
+    return null;
+  } catch (e) {
+    return t("保存失败：{error}", { error: errText(e) });
+  }
+}
+
+export async function deleteAssistantTopicRule(assistantId: string, topicId: string, ruleId: string) {
+  try {
+    await api.deleteAssistantTopicRule(assistantId, topicId, ruleId);
+    await loadAssistantTopicConfig(assistantId, topicId);
+  } catch (e) {
+    set({ notice: t("删除失败：{error}", { error: errText(e) }) });
+  }
+}
+
+export async function resetAssistantTopicRule(assistantId: string, topicId: string, ruleId: string): Promise<string | null> {
+  try {
+    await api.resetAssistantTopicRule(assistantId, topicId, ruleId);
+    await loadAssistantTopicConfig(assistantId, topicId);
+    return null;
+  } catch (e) {
+    const message = t("保存失败：{error}", { error: errText(e) });
+    set({ notice: message });
+    return message;
   }
 }
 
@@ -2640,7 +3588,8 @@ export function openRoutine(id: string) {
 export function openNewRoutine() {
   const page = state.panelStack.at(-1);
   const groupId = page?.kind === "routines" ? page.groupId : undefined;
-  set((s) => ({ panelStack: pushPage(s.panelStack, { kind: "newRoutine", groupId }) }));
+  const topicId = page?.kind === "routines" ? page.topicId : undefined;
+  set((s) => ({ panelStack: pushPage(s.panelStack, { kind: "newRoutine", groupId, ...(topicId ? { topicId } : {}) }) }));
 }
 
 export function openMemberPanel(id: string) {
@@ -2656,19 +3605,31 @@ export function openAssistantPanel() {
   set((s) => ({ panelStack: pushPage(s.panelStack, { kind: "assistant" }) }));
 }
 
-export function openSidebarPage(kind: "routines" | "skills" | "knowledge" | "rules", groupId?: string) {
-  set((s) => ({ panelStack: pushPage(s.panelStack, { kind, groupId }) }));
+/** 助手设置里点开某个属性：长文本推入编辑页，选择推入选项列表。 */
+export function openAssistantField(field: AssistantField) {
+  set((s) => ({ panelStack: pushPage(s.panelStack, { kind: "assistantField", field }) }));
 }
 
-async function loadSidebarPage(kind: "sidebarJobs" | "sidebarFiles", assistantId: string, more: boolean) {
+export function openAssistantPick(field: AssistantPick) {
+  set((s) => ({ panelStack: pushPage(s.panelStack, { kind: "assistantPick", field }) }));
+}
+
+export function openSidebarPage(kind: "routines" | "skills" | "knowledge" | "rules" | "topicRules" | "topicModels", groupId?: string, topicId?: string) {
+  set((s) => ({ panelStack: pushPage(s.panelStack, { kind, groupId, ...(topicId ? { topicId } : {}) }) }));
+}
+
+async function loadSidebarPage(kind: "sidebarJobs" | "sidebarFiles", assistantId: string, more: boolean, topicId?: string) {
+  const key = topicId ? assistantSessionKey(assistantId, topicId) : assistantId;
   const empty = { items: [], loaded: false, loading: false, loadingMore: false, hasMore: false, error: null };
-  const previous = state[kind][assistantId] ?? empty;
+  const previous = state[kind][key] ?? empty;
   if (previous.loading || (more && (!previous.loaded || !previous.hasMore))) return;
-  set((s) => ({ [kind]: { ...s[kind], [assistantId]: { ...previous, loading: true, loadingMore: more, error: null } } }));
+  set((s) => ({ [kind]: { ...s[kind], [key]: { ...previous, loading: true, loadingMore: more, error: null } } }));
   try {
     const before = more ? previous.cursor : undefined;
-    const isGroup = state.groups.some((group) => group.id === assistantId);
-    const scope = isGroup ? { groupId: assistantId } : { assistantId, groupId: "none" };
+    const group = state.groups.find((item) => item.id === assistantId);
+    const scope = group
+      ? { groupId: assistantId, ...(group.parentId ? { exact: true } : {}) }
+      : { assistantId, groupId: "none", ...(topicId ? { topicId } : {}) };
     const page = kind === "sidebarJobs"
       ? await api.jobs({ ...scope, before, limit: 20 }).then((p) => ({ items: p.jobs, hasMore: p.hasMore }))
       : await api.knowledge({ origin: "output", ...scope, before, limit: 30 }).then((p) => ({ items: p.entries, hasMore: p.hasMore }));
@@ -2678,14 +3639,14 @@ async function loadSidebarPage(kind: "sidebarJobs" | "sidebarFiles", assistantId
     const last = page.items.at(-1);
     const cursor = more || !previous.loaded ? (last && ("createdAt" in last && kind === "sidebarJobs" ? last.id : (last as KnowledgeEntry).updatedAt)) : previous.cursor;
     const hasMore = more || !previous.loaded ? page.hasMore : previous.hasMore || page.hasMore;
-    set((s) => ({ [kind]: { ...s[kind], [assistantId]: { items, loaded: true, loading: false, loadingMore: false, hasMore, error: null, cursor } } }));
+    set((s) => ({ [kind]: { ...s[kind], [key]: { items, loaded: true, loading: false, loadingMore: false, hasMore, error: null, cursor } } }));
   } catch (e) {
-    set((s) => ({ [kind]: { ...s[kind], [assistantId]: { ...previous, loading: false, loadingMore: false, failedMore: more, error: errText(e) } } }));
+    set((s) => ({ [kind]: { ...s[kind], [key]: { ...previous, loading: false, loadingMore: false, failedMore: more, error: errText(e) } } }));
   }
 }
 
-export function loadSidebarJobs(assistantId: string, more = false) { return loadSidebarPage("sidebarJobs", assistantId, more); }
-export function loadSidebarFiles(assistantId: string, more = false) { return loadSidebarPage("sidebarFiles", assistantId, more); }
+export function loadSidebarJobs(assistantId: string, more = false, topicId?: string) { return loadSidebarPage("sidebarJobs", assistantId, more, topicId); }
+export function loadSidebarFiles(assistantId: string, more = false, topicId?: string) { return loadSidebarPage("sidebarFiles", assistantId, more, topicId); }
 
 let collectionsVersion = 0;
 let collectionsRequest: Promise<void> | undefined;
@@ -2780,56 +3741,69 @@ export async function toggleStar(conversation: ConversationRef, itemId: string) 
 
 export function searchHistory(query: string) { return api.searchHistory(query); }
 
-export function openStars() { set({ page: "stars", panelStack: [], sheet: false }); void loadStars(); }
+export function openStars() { set({ page: "stars", panelStack: [], sheet: false, scrollTarget: null }); void loadStars(); }
 
 export async function jumpToHistory(conversation: ConversationRef, itemId: string) {
-  if (conversation.kind === "assistant" && !state.assistants.some((a) => a.id === conversation.id) || conversation.kind === "group" && !state.groups.some((g) => g.id === conversation.id)) { set({ notice: t("原消息已不在") }); return; }
-  set({ page: "main", panelStack: [] });
-  try {
-    if (conversation.kind === "group") await selectGroup(conversation.id, true, false, true); else await select(conversation.id);
-    const found = conversation.kind === "group" ? await findGroupItem(conversation.id, (item) => item.id === itemId) : await findConversationItem(conversation.id, (item) => item.id === itemId);
-    if (!found) { set({ notice: t("原消息已不在") }); return; }
-    const deadline = performance.now() + 1500;
-    const locate = () => {
-      if (state.page !== "main" || (conversation.kind === "group" ? state.gsel : state.sel) !== conversation.id) return;
-      const row = Array.from(document.querySelectorAll<HTMLElement>("[data-item-id]")).find((node) => node.dataset.itemId === itemId);
-      if (row) flashItem(row); else if (performance.now() < deadline) requestAnimationFrame(locate); else set({ notice: t("未能定位到这条消息") });
-    };
-    requestAnimationFrame(locate);
-  } catch (error) { set({ notice: t("无法定位对话消息：{error}", { error: errText(error) }) }); }
+  const topic = conversation.kind === "topic"
+    ? state.assistantTopics.find((item) => item.id === conversation.id)
+    : undefined;
+  if (
+    (conversation.kind === "assistant" && !state.assistants.some((a) => a.id === conversation.id)) ||
+    (conversation.kind === "group" && !state.groups.some((g) => g.id === conversation.id)) ||
+    (conversation.kind === "topic" && (!topic || !state.assistants.some((a) => a.id === topic.assistantId)))
+  ) {
+    set({ notice: t("原消息已不在") });
+    return;
+  }
+  const target: JumpTargetConversation = conversation.kind === "group"
+    ? { kind: "group", groupId: conversation.id, matches: (item) => item.id === itemId }
+    : conversation.kind === "topic"
+      ? { kind: "assistant", assistantId: topic!.assistantId, topicId: topic!.id, matches: (item) => item.id === itemId }
+      : { kind: "assistant", assistantId: conversation.id, matches: (item) => item.id === itemId };
+  await jumpToConversationTarget({
+    conversation: target,
+    itemId,
+    notFound: t("原消息已不在"),
+    errorPrefix: (error) => t("无法定位对话消息：{error}", { error }),
+  });
+}
+
+export async function jumpToCurrentItem(itemId: string) {
+  const conversation: JumpTargetConversation | null = state.gsel
+    ? { kind: "group", groupId: state.gsel, matches: (item) => item.id === itemId }
+    : state.sel
+      ? { kind: "assistant", assistantId: state.sel, topicId: state.tsel, matches: (item) => item.id === itemId }
+      : null;
+  if (!conversation) return;
+  await jumpToConversationTarget({
+    conversation,
+    itemId,
+    notFound: t("未找到对应的对话消息"),
+    errorPrefix: (error) => t("无法定位对话消息：{error}", { error }),
+    clearPanels: false,
+  });
 }
 
 export function openPlugins(pluginId: string | null = null, pluginPage: PluginPage = "installed") {
-  set({ page: "plugins", pluginId, pluginPage: pluginId ? "installed" : pluginPage, panelStack: [], sheet: false, search: false });
+  set({ page: "plugins", pluginId, pluginPage: pluginId ? "installed" : pluginPage, panelStack: [], sheet: false, scrollTarget: null });
 }
 export function closePlugins() { goHome(); }
 export function openKnowledge() {
-  set({ page: "knowledge", panelStack: [], sheet: false });
+  set({ page: "knowledge", panelStack: [], sheet: false, scrollTarget: null });
   void loadKnowledge();
 }
 export function closeKnowledge() { goHome(); }
 export async function jumpToItem(assistantId: string, itemId: string) {
-  set({ page: "main", panelStack: [] });
-  await select(assistantId);
-  try {
-    if (!await findConversationItem(assistantId, (item) => item.id === itemId)) { set({ notice: t("未找到对应的对话消息") }); return; }
-    const deadline = performance.now() + 1500;
-    const locate = () => {
-      if (state.page !== "main" || state.sel !== assistantId) return;
-      const el = Array.from(document.querySelectorAll<HTMLElement>("[data-item-id]")).find((node) => node.dataset.itemId === itemId);
-      if (!el) {
-        if (performance.now() < deadline) requestAnimationFrame(locate);
-        else set({ notice: t("未能定位到这条消息") });
-        return;
-      }
-      flashItem(el);
-    };
-    requestAnimationFrame(locate);
-  } catch (e) { set({ notice: t("无法定位对话消息：{error}", { error: errText(e) }) }); }
+  await jumpToConversationTarget({
+    conversation: { kind: "assistant", assistantId, matches: (item) => item.id === itemId },
+    itemId,
+    notFound: t("未找到对应的对话消息"),
+    errorPrefix: (error) => t("无法定位对话消息：{error}", { error }),
+  });
 }
 
 export function openSettings() {
-  set({ page: "settings", section: null, sub: null, sheet: false, search: false, panelStack: [] });
+  set({ page: "settings", section: null, sub: null, sheet: false, panelStack: [], scrollTarget: null });
 }
 
 export function closeSettings() {
@@ -2845,8 +3819,23 @@ export function openSub(sub: SettingsSub) {
   set({ sub });
 }
 
+/** 从画廊进某个系列的详情页：外观分栏下的子页，地址也跟着变（前进后退能回来）。 */
+export function openAvatarSeries(id: string) {
+  const sub = settingsSubOf(id);
+  if (sub) set({ page: "settings", section: "appearance", sub, sheet: false, panelStack: [] });
+}
+
 export function closeSub() {
   set({ sub: null });
+}
+
+/** 「退回火苗」的那句说明看过了：本地先清，服务端也记一下（刷新后不再出）。 */
+export function dismissAvatarNotice() {
+  set((s) => {
+    const { notice: _notice, ...rest } = s.avatarGen;
+    return { avatarGen: rest };
+  });
+  return api.avatarNoticeDismiss().catch(() => undefined);
 }
 
 export function toggleNowWide() {
@@ -2876,6 +3865,11 @@ export function expandPanel() {
   set({ collapsed: false, panelStack: [] });
 }
 
+export function togglePanel() {
+  if (state.collapsed) expandPanel();
+  else collapsePanel();
+}
+
 export function setQuery(query: string) {
   set({ query });
 }
@@ -2891,17 +3885,18 @@ export function setHomeOrder(homeOrder: State["homeOrder"]) {
 }
 
 export function setMobile(page: MobilePage) {
-  set({ mobile: page, sheet: false, search: false });
+  set({ mobile: page, sheet: false });
 }
 
-/** 手机上从对话返回：群里的对话先回话题列表，单聊回首页。 */
+/** 手机上从对话返回：群和开启多话题的助手先回话题列表，单聊回首页。 */
 export function leaveChat() {
-  set({ mobile: state.gsel ? "topics" : "list" });
+  const multi = Boolean(state.sel && state.assistants.find((a) => a.id === state.sel)?.topics);
+  set({ mobile: state.gsel || multi ? "topics" : "list", newTopic: null, newTopicBusy: false, newTopicError: null });
 }
 
 /** 手机上从话题列表返回首页。 */
 export function leaveTopicList() {
-  set({ mobile: "list", gsel: null, sideHome: true });
+  set({ mobile: "list", gsel: null, sel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true });
 }
 
 export function openSheet() {
@@ -2910,10 +3905,6 @@ export function openSheet() {
 
 export function closeSheet() {
   set({ sheet: false });
-}
-
-export function setSearch(on: boolean) {
-  set({ search: on, query: on ? state.query : "" });
 }
 
 export function clearNotice() {
@@ -2936,6 +3927,27 @@ export function tick() {
 
 export function fileUrl(path: string, opts?: { inline?: boolean; truncate?: boolean; thumb?: boolean }): string {
   return api.fileUrl(path, opts);
+}
+
+export async function exportAssistantMarkdown(
+  assistantId: string,
+  topicId?: string,
+): Promise<{ ok: true; data: ExportedMarkdown } | { ok: false; error: string }> {
+  try {
+    return { ok: true, data: await api.exportAssistant(assistantId, topicId) };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
+}
+
+export async function exportGroupMarkdown(
+  groupId: string,
+): Promise<{ ok: true; data: ExportedMarkdown } | { ok: false; error: string }> {
+  try {
+    return { ok: true, data: await api.exportGroup(groupId) };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
 }
 
 /* ---------------- 文件预览 ---------------- */

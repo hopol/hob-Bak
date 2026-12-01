@@ -6,24 +6,24 @@ import { Type } from "typebox";
 import { propArtSchema } from "./prop-art-schema.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
-  PROP_IDS,
-  PROPS,
-  distinctSprite,
   parseSprite,
   validateCustomProp,
 } from "../../shared/sprites.ts";
+import { customFaceList, presetFaceList } from "../../shared/faces.ts";
 import { THINKING_TEXT } from "../../shared/thinking.ts";
-import type { Assistant, Draft, Group, GroupItem } from "../../shared/types.ts";
+import type { Assistant, Draft, Group, GroupItem, Place } from "../../shared/types.ts";
 import type { AssistantPatch } from "./actions.ts";
 import { createFromDraft, updateAssistant } from "./actions.ts";
+import { avatarAssignLine, type AvatarAssignResult } from "./avatar-auto.ts";
 import { listAssistantSkills } from "./assistant-skills.ts";
 import { cronToChinese } from "./cron-text.ts";
 import { newId } from "./ids.ts";
+import { isValidTopicId } from "./place.ts";
 import type { HobRuntime } from "./runtime.ts";
 import type { Store } from "./store.ts";
 import { clampDuty } from "./text.ts";
 import { monthDayTimeText } from "./time.ts";
-import { CWD_IMMUTABLE, normalizeWorkspaceCwdInput, validateWorkspaceCwd } from "./workspace.ts";
+import { CWD_IMMUTABLE, PRIMARY_CWD_FORBIDDEN, isWorkspaceCwdChanged, normalizeWorkspaceCwdInput, validateWorkspaceCwd } from "./workspace.ts";
 
 type Tool = ToolDefinition<any, any>;
 
@@ -103,7 +103,8 @@ function byAssistantOrder(a: Assistant, b: Assistant): number {
  * 管理助手、群和话题的工具；主助手有完整管理权限，普通助手有建、查看以及修改自己的工具。
  * 群会话里仍由 router.ts 的工具名单决定实际可用范围。
  */
-export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupId?: string, options: { primary?: boolean } = {}): Tool[] {
+export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?: Place, options: { primary?: boolean } = {}): Tool[] {
+  const groupId = place?.groupId;
   const { store, router } = runtime;
   const primary = options.primary ?? store.assistant(assistantId)?.primary === true;
   const nameOf = (id: string) => store.assistant(id)?.name ?? id;
@@ -117,14 +118,57 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
     const targetGroupId = note.targetGroupId ?? note.group?.gid;
     const target = targetGroupId ? { targetGroupId } : {};
     if (note.group && note.group.gid === groupId) {
-      await router.addItem(assistantId, { kind: "note", icon: "info", text: note.group.text, ...target }, groupId);
+      await router.addItem(assistantId, { kind: "note", icon: "info", text: note.group.text, ...target }, place);
       return;
     }
-    await router.addItem(assistantId, { kind: "note", icon: "info", text: note.conversation, ...target }, groupId);
+    await router.addItem(assistantId, { kind: "note", icon: "info", text: note.conversation, ...target }, place);
     if (note.group) runtime.groups.appendItem(note.group.gid, assistantId, { kind: "note", icon: "info", text: note.group.text, ...target });
   };
 
-  /** 一个助手的完整资料；page 翻单聊里的用户和助手消息。 */
+  const visibleTopicsText = (target: Assistant): string => {
+    if (!target.topics) return "";
+    const all = store.assistantTopics(target.id);
+    const open = all.filter((topic) => !topic.closedAt).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const closed = all.filter((topic) => topic.closedAt).sort((a, b) => b.closedAt!.localeCompare(a.closedAt!)).slice(0, 5);
+    const shown = [...open, ...closed];
+    return shown.length
+      ? `可见话题：${shown.map((topic) => `${topic.name}（${topic.id}${topic.closedAt ? "，已关闭" : ""}）`).join("、")}`
+      : "这个助手还没有话题。";
+  };
+
+  /** 查看某个助手的指定话题详情与分页消息。 */
+  const assistantTopicView = (target: Assistant, topicId: string, requestedPage = 1): { text: string } | { error: string } => {
+    if (!target.topics) {
+      return { error: `「${target.name}」（${target.id}）不是多话题助手，没有话题；不填 topic 可查看它的单聊消息。` };
+    }
+    const topic = isValidTopicId(topicId) ? store.assistantTopic(target.id, topicId) : undefined;
+    if (!topic || topic.assistantId !== target.id || topic.id !== topicId) {
+      return { error: `「${target.name}」没有这个话题：${topicId}。${visibleTopicsText(target)}` };
+    }
+    const lines = [
+      `${target.name}（${target.id}） · 话题「${topic.name}」（${topic.id}）`,
+      `状态：${topic.closedAt ? `已关闭${topic.closeNote ? ` · 结论：${topic.closeNote}` : ""}` : "进行中"}`,
+      `工作目录：${!target.primary && target.cwd ? `跟随助手（${target.cwd}）` : (topic.cwd ?? "未设置（默认）")}`,
+    ];
+    const messages = router.messageHistory(target.id, { topicId: topic.id });
+    const pages = Math.max(1, Math.ceil(messages.length / PAGE_SIZE));
+    const page = Math.min(requestedPage, pages);
+    const start = Math.max(0, messages.length - page * PAGE_SIZE);
+    const end = messages.length - (page - 1) * PAGE_SIZE;
+    lines.push("消息：");
+    lines.push(
+      ...(messages.length
+        ? messages.slice(start, end).map((item) => {
+          const who = item.kind === "user" ? "用户" : target.name;
+          return `[${monthDayTimeText(timezone, new Date(item.at))}] ${who}：${cut(item.text)}`;
+        })
+        : ["还没有"]),
+    );
+    lines.push(pageHint(page, messages.length, pages, "条"));
+    return { text: lines.join("\n") };
+  };
+
+  /** 一个助手的完整资料；page 翻单聊/主对话里的用户和助手消息。 */
   const assistantProfile = async (target: Assistant, requestedPage = 1): Promise<string> => {
     const pick = (key: "conversation" | "work") => {
       const chosen = target.models?.[key];
@@ -148,7 +192,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
     lines.push(`知识库：${bound.length ? bound.map((id) => { const found = collections.find((item) => item.id === id); return found ? `${found.name}（${id}）` : id; }).join("、") : "没有"}`);
     const rules = store.rules(target.id);
     lines.push(rules.length ? "规则：" : "规则：没有");
-    for (const rule of rules) lines.push(`- ${rule.id} · ${rule.mode === "ask" ? "执行前确认" : "直接执行"} · ${rule.text}`);
+    for (const rule of rules) lines.push(`- ${rule.id} · ${rule.text}`);
     const routines = store.routines().filter((routine) => routine.assistantId === target.id);
     lines.push(routines.length ? "定时任务：" : "定时任务：没有");
     for (const routine of routines) lines.push(`- ${routine.id} · ${routine.name} · ${routine.schedules.map((schedule) => cronToChinese(schedule)).join("、")} · ${routine.active ? "启用" : "已暂停"} · ${routine.instruction}`);
@@ -159,12 +203,25 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
     } catch (error) {
       lines.push(`技能：读取失败（${error instanceof Error ? error.message : String(error)}）`);
     }
+    if (target.topics) {
+      const allTopics = store.assistantTopics(target.id);
+      const openTopics = allTopics.filter((topic) => !topic.closedAt).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const closedTopics = allTopics.filter((topic) => topic.closedAt).sort((a, b) => b.closedAt!.localeCompare(a.closedAt!)).slice(0, 5);
+      lines.push(openTopics.length ? "进行中的话题：" : "进行中的话题：没有");
+      for (const topic of openTopics) lines.push(`- ${topic.name}（${topic.id}）`);
+      if (closedTopics.length) {
+        lines.push("最近关闭的话题：");
+        for (const topic of closedTopics) {
+          lines.push(`- ${topic.name}（${topic.id}）${topic.closeNote ? ` · 结论：${topic.closeNote}` : ""}`);
+        }
+      }
+    }
     const messages = router.messageHistory(target.id);
     const pages = Math.max(1, Math.ceil(messages.length / PAGE_SIZE));
     const page = Math.min(requestedPage, pages);
     const start = Math.max(0, messages.length - page * PAGE_SIZE);
     const end = messages.length - (page - 1) * PAGE_SIZE;
-    lines.push("单聊：");
+    lines.push(target.topics ? "主对话：" : "单聊：");
     lines.push(
       ...(messages.length
         ? messages.slice(start, end).map((item) => {
@@ -182,17 +239,27 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
       name: "show_assistant",
       label: "查看助手",
       description:
-        "查看一个助手的资料、定时任务、规则，以及它和用户单聊的消息（只读；page 翻页，第 1 页是最近的 20 条）。",
+        "查看一个助手的资料、定时任务、规则，以及它和用户单聊的消息（只读；page 翻页，第 1 页是最近的 20 条）。传 topic 可以看这个助手某个话题里的消息。",
       parameters: Type.Object({
-        assistantId: Type.Optional(Type.String({ description: "可选，助手 id" })),
+        assistantId: Type.Optional(Type.String({ description: "可选，助手 id；传 topic 查自己话题时可不填" })),
+        topic: Type.Optional(Type.String({ description: "可选，查看哪个话题的消息（填话题 id）；不填 assistantId 默认查当前助手自己的话题，不填 topic 时看主对话或单聊" })),
         query: Type.Optional(Type.String({ description: "可选，按关键词找助手，匹配名字、id、职责和详细职责" })),
         page: Type.Optional(Type.Number({ description: "可选，第几页，默认 1" })),
       }),
       execute: async (_id, params: any) => {
         const id = String(params.assistantId ?? "").trim();
-        if (id) {
-          const target = store.assistant(id);
-          if (!target) return fail(`没有这个助手：${id}`);
+        const topicId = String(params.topic ?? "").trim();
+        if (!id && topicId && primary) {
+          return fail("主助手没有话题；查别的助手的话题，要填 assistantId。");
+        }
+        const targetId = id || (topicId ? assistantId : "");
+        if (targetId) {
+          const target = store.assistant(targetId);
+          if (!target) return fail(`没有这个助手：${targetId}`);
+          if (topicId) {
+            const view = assistantTopicView(target, topicId, pageOf(params.page));
+            return "error" in view ? fail(view.error) : ok(view.text);
+          }
           return ok(await assistantProfile(target, pageOf(params.page)));
         }
         const query = String(params.query ?? "").trim();
@@ -216,8 +283,9 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
     {
       name: "show_group",
       label: "查看群",
-      description:
-        "查看群。不填 groupId，列出全部群，每个一行：名字、id、群主、成员、进行中的话题数；填了，查看这个群的详情：职责、话题（进行中的和已关闭的）和消息。填话题 id 就查看这个话题。",
+      description: groupId && !primary
+        ? "查看本群及其话题的历史。不填 groupId 时列出本群；填本群或所属话题的 id 时查看详情和消息。"
+        : "查看群。不填 groupId，列出全部群，每个一行：名字、id、群主、成员、进行中的话题数；填了，查看这个群的详情：职责、话题（进行中的和已关闭的）和消息。填话题 id 就查看这个话题。",
       parameters: Type.Object({
         groupId: Type.Optional(Type.String({ description: "可选，群或话题的 id" })),
         query: Type.Optional(Type.String({ description: "可选，关键词。不填 groupId 时按群名、职责、成员和话题名找群；填了 groupId 时在这个群和它的话题的消息里找" })),
@@ -226,9 +294,12 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
       execute: async (_id, params: any) => {
         const query = String(params.query ?? "").trim();
         const id = String(params.groupId ?? "").trim();
+        const current = groupId && !primary ? store.group(groupId) : undefined;
+        const host = current?.parentId ? store.group(current.parentId) : current;
+        if (groupId && !primary && (!host || host.ownerId !== assistantId)) return fail("只有群主可以查看本群历史。");
         if (!id) {
           const needle = query.toLowerCase();
-          const all = store.groups().filter((group) => !group.parentId);
+          const all = host ? [host] : store.groups().filter((group) => !group.parentId);
           const listed = all.filter((group) => {
             if (!needle) return true;
             const topics = runtime.groups.topicsOf(group.id).map((topic) => topic.name);
@@ -243,7 +314,9 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
           });
           return ok([...rows, pageHint(page, listed.length, pages, "个")].join("\n"));
         }
-        const group = store.group(id);
+        const group = host && id !== host.id
+          ? runtime.groups.topicsOf(host.id).find((topic) => topic.id === id)
+          : store.group(id);
         if (!group) return fail(`没有这个群：${id}`);
         const timezoneText = timezone;
         // 给了关键词：在这个群和它的话题的消息里找，新的在前
@@ -311,8 +384,9 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
         dutyLong: Type.String({ description: "助手卡里的职责说明，两三句话，写完整一些" }),
         instructions: Type.Optional(Type.String({ description: "用户给这个助手写的补充提示词：性格、说话方式、工作方法、格式要求，什么都可以。用户给了原文就原样照抄，不缩写、不改写；用户没给就不填。" })),
         cwd: Type.Optional(Type.String({ description: "可选，助手的工作目录（绝对路径，如 /workspace/app），在和它单聊时生效；在群里用群和话题的目录。创建后不可修改；不填则使用系统默认目录。" })),
+        topics: Type.Optional(Type.Boolean({ description: "可选，是否开启多话题模式，默认单会话；主助手不支持多话题，仅普通助手可用；开启后不能改回单会话。" })),
         sprite: Type.String({
-          description: `内置道具：${PROP_IDS.filter((id) => id !== "hob").map((id) => `${id} ${PROPS[id].label}`).join("，")}；或 custom（同时填 prop_art，自己画一件）`,
+          description: `头像：预设的有 ${presetFaceList()}；自定义的有 ${customFaceList()}；几个助手可以用同一个。填 custom 并同时给 prop_art 是自画一个。`,
         }),
         prop_art: propArtSchema,
         routines: Type.Optional(
@@ -327,11 +401,11 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
         const checked = params.prop_art !== undefined ? validateCustomProp(params.prop_art) : undefined;
         if (checked && !checked.ok) return fail(`prop_art 画得不对：${checked.error}；照着原因改好，再调用一次。`);
         const given = parseSprite(String(params.sprite ?? ""));
-        if (given?.prop === "hob") return fail("hob 火苗是主助手专用的。");
-        if (checked?.ok && given && given.prop !== "custom") {
-          return fail("sprite 填了内置道具就不要传 prop_art；要自画一件就把 sprite 填 custom。");
+        if (given?.face === "hob") return fail("hob 火苗是主助手专用的。");
+        if (checked?.ok && given && given.face !== "custom") {
+          return fail("sprite 填了已有的头像就不要传 prop_art；要自画一件就把 sprite 填 custom。");
         }
-        if (given?.prop === "custom" && !checked?.ok) {
+        if (given?.face === "custom" && !checked?.ok) {
           return fail("sprite 是 custom 时要同时给 prop_art（art、pal、dx）画一件。");
         }
         let cwd: string | undefined;
@@ -342,21 +416,22 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
           return fail(error instanceof Error ? error.message : String(error));
         }
         const routinesInput: { name: string; instruction: string; schedule: string }[] = params.routines ?? [];
-        const taken = store.assistants().map((item) => item.sprite);
-        // 自画的存画法（sprite 记成 custom）；内置道具的照旧，和已有助手撞了就换个颜色
-        const sprite = checked?.ok ? distinctSprite("custom", taken) : given ? distinctSprite(String(params.sprite), taken) : "page";
-        const prop = checked?.ok ? checked.prop : undefined;
+        // 自画的那件做成一个自定义头像（新助手指向它）；内置头像照旧，可以和已有助手同一个头像、同一个颜色
+        const face = checked?.ok ? runtime.faces.create({ flame: checked.prop, name: `${String(params.name)}的头像`, createdBy: assistantId }) : undefined;
+        // 新头像要让页面知道：草稿卡上的画像按 sprite 里的头像 id 查
+        if (face) runtime.bus.emit({ type: "faces", faces: [...runtime.faces.list()] });
+        const sprite = face ? `${face.id}:${given?.color ?? "orange"}` : given ? String(params.sprite) : "page";
         const draft: Draft = {
           id: newId("d-"),
           assistantId,
           status: "pending",
           name: String(params.name),
           sprite,
-          ...(prop ? { prop } : {}),
           duty: clampDuty(String(params.duty ?? "")),
           dutyLong: String(params.dutyLong),
           ...(typeof params.instructions === "string" && params.instructions.trim() ? { instructions: params.instructions.trim() } : {}),
           ...(cwd ? { cwd } : {}),
+          ...(typeof params.topics === "boolean" ? { topics: params.topics } : {}),
           routines: routinesInput,
           routinesText: routinesInput.map((item) => `${item.name} · ${cronToChinese(item.schedule)}`).join("、"),
           askFirst: (params.askFirst as string[]) ?? [],
@@ -372,9 +447,10 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
           const reason = (created.body as { error?: string }).error ?? "原因不明";
           return fail(`创建失败：${reason}。草稿卡还在，可以在卡上点「创建」。`);
         }
-        const { assistant, routineReport } = created.body as { assistant: { id: string; name: string }; routineReport: string[] };
+        const { assistant, routineReport, avatar } = created.body as { assistant: { id: string; name: string }; routineReport: string[]; avatar: AvatarAssignResult };
         if (groupId) await announce({ conversation: t("已创建助手「{name}」", { name: assistant.name }) });
-        return ok([t("已创建助手「{name}」（{id}）。", { name: assistant.name, id: assistant.id }), ...routineReport].join("\n"));
+        const avatarLine = avatarAssignLine(avatar);
+        return ok([t("已创建助手「{name}」（{id}）。", { name: assistant.name, id: assistant.id }), ...routineReport, ...(avatarLine ? [avatarLine] : [])].join("\n"));
       },
     },
     {
@@ -407,6 +483,9 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
         const id = primary ? String(params.assistantId ?? "").trim() : assistantId;
         const target = store.assistant(id);
         if (!target) return fail(`没有这个助手：${id}`);
+        if (isWorkspaceCwdChanged(params.cwd, target.primary ? undefined : target.cwd)) {
+          return fail(target.primary ? PRIMARY_CWD_FORBIDDEN : CWD_IMMUTABLE);
+        }
         if (!primary) {
           const patch: AssistantPatch = {};
           const changes: string[] = [];
@@ -420,7 +499,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
           if (!changes.length) return fail("没有要改的项：至少填一项和现在不一样的。");
           const result = await updateAssistant(runtime, id, patch);
           if (result.status !== 200) return fail((result.body as { error?: string }).error ?? "修改失败");
-          await router.addItem(assistantId, { kind: "note", icon: "info", text: t("修改了自己的资料：{changes}", { changes: changes.join("、") }) }, groupId);
+          await router.addItem(assistantId, { kind: "note", icon: "info", text: t("修改了自己的资料：{changes}", { changes: changes.join("、") }) }, place);
           return ok(`已修改自己的资料：${changes.join("、")}。`);
         }
         const patch: AssistantPatch = {};
@@ -516,6 +595,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
         const group = store.group(id);
         if (!group) return fail(`没有这个群：${id}`);
         if (group.parentId) return fail(`${id} 是话题，不是群；改话题名用 manage_topic。`);
+        if (isWorkspaceCwdChanged(params.cwd, group.cwd)) return fail(CWD_IMMUTABLE);
         const patch: { name?: unknown; purpose?: unknown; members?: string[]; ownerId?: unknown; replyMode?: unknown } = {};
         const changes: string[] = [];
         const name = filled(params.name);
@@ -594,11 +674,12 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, groupI
             return fail(error instanceof Error ? error.message : String(error));
           }
         }
-        if (params.cwd !== undefined) return fail(CWD_IMMUTABLE);
         const topicId = String(params.topicId ?? "").trim();
         const topic = store.group(topicId);
         if (!topic) return fail(`没有这个话题：${topicId}`);
         const host = topic.parentId ?? topic.id;
+        const currentCwd = store.group(host)?.cwd ?? topic.cwd;
+        if (isWorkspaceCwdChanged(params.cwd, currentCwd)) return fail(CWD_IMMUTABLE);
         // 在别的对话里说：带上群名，读的人才知道是哪个群的话题
         const hostName = store.group(host)?.name ?? host;
         try {

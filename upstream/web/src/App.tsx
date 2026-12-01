@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { getAvatarSeries } from "../../shared/avatar-series.ts";
 import { t } from "../../shared/i18n.ts";
 import { AssistantMenu } from "./components/AssistantMenu.tsx";
 import { Chat, ChatPage } from "./components/Chat.tsx";
+import { CommandPalette } from "./components/CommandPalette.tsx";
 import { DropFiles } from "./components/DropFiles.tsx";
 import { FilePreviewOverlay } from "./components/FilePreview.tsx";
 import { JobOverlay } from "./components/JobDetail.tsx";
@@ -14,16 +16,19 @@ import { PushPrompt } from "./components/PushPrompt.tsx";
 import { SettingsPage } from "./components/Settings.tsx";
 import { Stars } from "./components/Stars.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
-import { GroupSidebar, MobileTopics } from "./components/Topics.tsx";
+import { AssistantSidebar, GroupSidebar, MobileAssistantTopics, MobileTopics } from "./components/Topics.tsx";
 import { Home } from "./components/Home.tsx";
-import { groupSidebarFor } from "./topics.ts";
+import { assistantSidebarFor, groupSidebarFor } from "./topics.ts";
 import { useLeave } from "./motion.ts";
 import { applyUpdate } from "./pwa.ts";
-import { gonePages, layerList, pageKey, panelDesk, type GonePage } from "./panel-stack.ts";
-import { backPanel, answer, clearNotice, closeLoginDesktop, loadDesktopWidth, saveDesktopWidth, start, tick, useApp, type PanelPage } from "./store.ts";
+import { gonePages, layerList, pageKey, panelAssistant, panelDesk, type GonePage } from "./panel-stack.ts";
+import { backPanel, answer, clearNotice, closeLoginDesktop, goHome, loadDesktopWidth, loadSideWidth, openAssistant, openGroup, saveDesktopWidth, saveSideWidth, start, tick, togglePanel, toggleSideCollapsed, useApp, type PanelPage } from "./store.ts";
+import { conversations, pinList } from "./home.ts";
+import { isEditableElement, resolveDesktopShortcut } from "./shortcuts.ts";
+import { clampSideWidth, SIDE_WIDTH_DEFAULT, SIDE_WIDTH_MAX, SIDE_WIDTH_MIN, sideWidthForKey } from "./sidebar-resize.ts";
 import { isNarrow, updateStatusColor } from "./theme.ts";
 import { useDesktopScreens } from "./desktop-screens.ts";
-import { Avatar } from "./sprites.tsx";
+import { Avatar, AvatarSeriesProvider } from "./sprites.tsx";
 
 const LoginDesktop = lazy(() => import("./components/DesktopView.tsx").then((module) => ({ default: module.DesktopView })));
 
@@ -51,6 +56,16 @@ function rawError(text: string): string {
 
 export function App() {
   const s = useApp();
+  const series = getAvatarSeries(s.settings.settings.general.avatarSeries);
+  return (
+    <AvatarSeriesProvider series={series}>
+      <AppShell />
+    </AvatarSeriesProvider>
+  );
+}
+
+function AppShell() {
+  const s = useApp();
   const desktop = useDesktopScreens();
   const [narrow, setNarrow] = useState(isNarrow);
   const chat = useLeave(s.mobile === "chat" && Boolean(s.sel ?? s.gsel), 240);
@@ -58,17 +73,22 @@ export function App() {
   const knowledge = useLeave(s.page === "knowledge", 180);
   const plugins = useLeave(s.page === "plugins", 180);
   const sheet = useLeave(s.sheet, 180);
-  // 左栏的群二级页（桌面）和手机的话题列表：退场时还要画着刚才那个群，id 先记下来
+  // 左栏的群/多话题助手二级页（桌面）和手机的话题列表：退场时还要画着刚才那个群或助手，id 先记下来
   const sideGroup = groupSidebarFor(s.gsel, s.sideHome, s.groups);
-  const groupSide = useLeave(Boolean(sideGroup), 180);
-  const sideGroupId = useRef<string | undefined>(undefined);
-  if (sideGroup) sideGroupId.current = sideGroup.id;
-  // 打开页面时就在群里：二级页直接在那，不播推入
-  const sideStill = useRef(Boolean(sideGroup));
+  const sideAssistant = sideGroup ? undefined : assistantSidebarFor(s.sel, s.sideHome, s.assistants);
+  const hasSecondarySide = Boolean(sideGroup || sideAssistant);
+  const groupSide = useLeave(hasSecondarySide, 180);
+  const sideTarget = useRef<{ kind: "group" | "assistant"; id: string } | undefined>(undefined);
+  if (sideGroup) sideTarget.current = { kind: "group", id: sideGroup.id };
+  else if (sideAssistant) sideTarget.current = { kind: "assistant", id: sideAssistant.id };
+  // 打开页面时就在群或助手二级页：直接在那，不播推入
+  const sideStill = useRef(hasSecondarySide);
   if (!groupSide.mounted) sideStill.current = false;
-  const topicsPane = useLeave(s.mobile !== "list" && Boolean(s.gsel), 180);
-  const topicsGroupId = useRef<string | undefined>(undefined);
-  if (s.mobile !== "list" && s.gsel) topicsGroupId.current = s.gsel;
+  const mobileAssistant = !s.gsel && s.sel ? s.assistants.find((a) => a.id === s.sel && Boolean(a.topics)) : undefined;
+  const topicsPane = useLeave(s.mobile !== "list" && Boolean(s.gsel || mobileAssistant), 180);
+  const topicsTarget = useRef<{ kind: "group" | "assistant"; id: string } | undefined>(undefined);
+  if (s.mobile !== "list" && s.gsel) topicsTarget.current = { kind: "group", id: s.gsel };
+  else if (s.mobile !== "list" && mobileAssistant) topicsTarget.current = { kind: "assistant", id: mobileAssistant.id };
   const top = s.panelStack.at(-1);
   const layers = useLayers(s.panelStack, s.sel);
   const mobileLayers = layers.map(({ page, leaving }) => (
@@ -125,9 +145,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const n = s.assistants.reduce((sum, a) => sum + a.unread, 0) + s.groups.reduce((sum, g) => sum + g.unread, 0);
+    const n =
+      s.assistants.reduce((sum, a) => sum + a.unread, 0) +
+      s.assistantTopics.reduce((sum, t) => sum + t.unread, 0) +
+      s.groups.reduce((sum, g) => sum + g.unread, 0);
     document.title = n > 0 ? `(${n}) Hob` : "Hob";
-  }, [s.assistants, s.groups]);
+  }, [s.assistants, s.assistantTopics, s.groups]);
 
   useEffect(() => {
     if (!s.notice) return;
@@ -135,9 +158,78 @@ export function App() {
     return () => clearTimeout(timer);
   }, [s.notice]);
 
-  // 云桌面展开时右栏的宽度可以拖：往左拖变宽，最宽到样式里算出的上限（对话区留 420px、画面放得下高度）
+  // 桌面全局快捷键：⌘\ 切左栏、⌘. 切右栏、⇧⌘H 回首页、Alt+1~9 切置顶对话
+  useEffect(() => {
+    if (s.phase !== "ready" || narrow) return;
+    const onKey = (event: KeyboardEvent) => {
+      const action = resolveDesktopShortcut(event, {
+        inChat: s.page === "main" && Boolean(s.sel || s.gsel),
+        inEditable: isEditableElement(event.target),
+        hasModal: Boolean(document.querySelector('[aria-modal="true"], [role="dialog"]')) || Boolean(s.viewer) || Boolean(s.desktopLogin),
+      });
+      if (!action) return;
+      if (action.kind === "toggle-side") {
+        event.preventDefault();
+        toggleSideCollapsed();
+      } else if (action.kind === "toggle-panel") {
+        event.preventDefault();
+        togglePanel();
+      } else if (action.kind === "go-home") {
+        event.preventDefault();
+        goHome();
+      } else if (action.kind === "pin") {
+        const pins = pinList(conversations(s.assistants, s.groups, s.groupPrefs, s.approvals, s.assistantTopics), "");
+        const picked = pins[action.index];
+        if (!picked) return;
+        event.preventDefault();
+        if (s.page !== "main") goHome();
+        if (picked.kind === "assistant") void openAssistant(picked.id);
+        else void openGroup(picked.id);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [s.phase, s.page, s.sel, s.gsel, s.viewer, s.desktopLogin, s.assistants, s.assistantTopics, s.groups, s.groupPrefs, s.approvals, narrow]);
+
+  // 桌面左栏与云桌面右栏都支持拖拽调宽，双击拖拽线恢复默认
+  const sidestack = useRef<HTMLDivElement>(null);
   const panelwrap = useRef<HTMLDivElement>(null);
   const [desktopWidth, setDesktopWidth] = useState(loadDesktopWidth);
+  const [sideWidth, setSideWidth] = useState(loadSideWidth);
+  const startSideResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    const stack = sidestack.current;
+    const appEl = stack?.parentElement;
+    if (!stack || !appEl || event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    handle.setPointerCapture(event.pointerId);
+    const startX = event.clientX;
+    const startWidth = stack.getBoundingClientRect().width;
+    stack.classList.add("resizing");
+    const move = (e: PointerEvent) => {
+      const next = clampSideWidth(startWidth + e.clientX - startX);
+      appEl.style.setProperty("--side-width", `${next}px`);
+    };
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      stack.classList.remove("resizing");
+      const width = clampSideWidth(stack.getBoundingClientRect().width);
+      setSideWidth(width);
+      saveSideWidth(width);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  };
+  const onSideResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const next = sideWidthForKey(sideWidth, event.key);
+    if (next === undefined) return;
+    event.preventDefault();
+    setSideWidth(next ?? undefined);
+    saveSideWidth(next);
+  };
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
     const wrap = panelwrap.current;
     if (!wrap || event.button !== 0) return;
@@ -190,6 +282,7 @@ export function App() {
   ) : null;
 
   const pushPrompt = <PushPrompt />;
+  const commandPalette = <CommandPalette />;
 
   // 拖文件进窗口：只在界面里接管，登录页/连不上时不管
   const drop = <DropFiles />;
@@ -204,12 +297,13 @@ export function App() {
         {toast}
         {pushPrompt}
         {loginOverlay}
+        {commandPalette}
       </>
     );
   }
 
-  if (s.page === "stars") return <><Stars narrow={narrow} />{toast}{pushPrompt}{loginOverlay}</>;
-  if (plugins.mounted) return <><Plugins narrow={narrow} leaving={plugins.leaving} />{toast}{pushPrompt}{loginOverlay}</>;
+  if (s.page === "stars") return <><Stars narrow={narrow} />{toast}{pushPrompt}{loginOverlay}{commandPalette}</>;
+  if (plugins.mounted) return <><Plugins narrow={narrow} leaving={plugins.leaving} />{toast}{pushPrompt}{loginOverlay}{commandPalette}</>;
 
   if (knowledge.mounted) {
     return (
@@ -220,6 +314,7 @@ export function App() {
         {toast}
         {pushPrompt}
         {loginOverlay}
+        {commandPalette}
       </>
     );
   }
@@ -230,7 +325,15 @@ export function App() {
   // 桌面没打开对话就是首页：右栏收起，点开的任务、文件照样盖上来
   const home = !s.sel && !s.gsel;
   const sideHidden = s.sideCollapsed && !home;
-  const desktopFocus = s.nowWide && (!s.gsel || !top || top.kind === "member") && panelDesk(s.panelStack, s.sel, s.gsel, s.groups, desktop).running;
+  const desktopFocus = s.nowWide && (!s.gsel || !top || top.kind === "member") && panelDesk(
+    s.panelStack,
+    s.sel,
+    s.gsel,
+    s.groups,
+    desktop,
+    !s.gsel && s.tsel ? { topicId: s.tsel } : undefined,
+    Boolean(!s.gsel && !s.tsel && s.assistants.find((a) => a.id === panelAssistant(s.panelStack, s.sel))?.topics),
+  ).running;
 
   if (narrow) {
     return (
@@ -239,9 +342,11 @@ export function App() {
           <div className={`mpane list${s.mobile === "list" ? "" : " back"}`}>
             <MobileList />
           </div>
-          {topicsPane.mounted ? (
+          {topicsPane.mounted && topicsTarget.current ? (
             <div className={`mpane topics${topicsPane.leaving ? " out" : s.mobile === "chat" ? " back" : ""}`}>
-              <MobileTopics groupId={topicsGroupId.current} />
+              {topicsTarget.current.kind === "group"
+                ? <MobileTopics groupId={topicsTarget.current.id} />
+                : <MobileAssistantTopics assistantId={topicsTarget.current.id} />}
             </div>
           ) : null}
           {chat.mounted ? (
@@ -257,20 +362,45 @@ export function App() {
         {toast}
         {pushPrompt}
         {loginOverlay}
+        {commandPalette}
       </>
     );
   }
 
   return (
-    <div className={`app${fullPage ? " preview-full" : ""}${sideHidden ? " side-collapsed" : ""}`}>
-      <div className="sidestack" inert={sideHidden}>
-        <div className={`sidepane home${sideGroup ? " away" : ""}`} aria-hidden={sideGroup ? true : undefined}>
+    <div
+      className={`app${fullPage ? " preview-full" : ""}${sideHidden ? " side-collapsed" : ""}`}
+      style={!sideHidden && sideWidth ? { ["--side-width" as string]: `${sideWidth}px` } : undefined}
+    >
+      <div ref={sidestack} className="sidestack" inert={sideHidden}>
+        <div className={`sidepane home${hasSecondarySide ? " away" : ""}`} aria-hidden={hasSecondarySide ? true : undefined}>
           <Sidebar />
         </div>
-        {groupSide.mounted ? (
+        {groupSide.mounted && sideTarget.current ? (
           <div className={`sidepane grp${groupSide.leaving ? " out" : ""}${sideStill.current ? " still" : ""}`}>
-            <GroupSidebar groupId={sideGroupId.current} />
+            {sideTarget.current.kind === "group"
+              ? <GroupSidebar groupId={sideTarget.current.id} />
+              : <AssistantSidebar assistantId={sideTarget.current.id} />}
           </div>
+        ) : null}
+        {!sideHidden ? (
+          <div
+            className="side-resize"
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label={t("拖动调整左栏宽度")}
+            aria-valuemin={SIDE_WIDTH_MIN}
+            aria-valuemax={SIDE_WIDTH_MAX}
+            aria-valuenow={sideWidth ?? SIDE_WIDTH_DEFAULT}
+            onPointerDown={startSideResize}
+            onKeyDown={onSideResizeKeyDown}
+            onDoubleClick={() => {
+              sidestack.current?.parentElement?.style.removeProperty("--side-width");
+              setSideWidth(undefined);
+              saveSideWidth(null);
+            }}
+          />
         ) : null}
       </div>
       {home ? <Home /> : <Chat />}
@@ -293,6 +423,7 @@ export function App() {
       {toast}
       {pushPrompt}
       {loginOverlay}
+      {commandPalette}
     </div>
   );
 }

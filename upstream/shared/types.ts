@@ -2,6 +2,10 @@
 import type { SearchSettings } from "./search.ts";
 import type { Locale } from "./i18n.ts";
 import type { CardRecord } from "./cards.ts";
+import type { AvatarSeries, GeneratedAvatarCharacter } from "./avatar-series.ts";
+import type { AvatarRole } from "./avatar-roles.ts";
+import type { Face } from "./faces.ts";
+export type { Face };
 export type {
   Card,
   CardActionRequest,
@@ -324,7 +328,10 @@ export interface PluginView {
   providers?: PluginProviderView[];
   /** 共享 Bun 宿主状态（有 providers 贡献时存在） */
   providerHost?: ProviderHostStatusView;
+  /** 插件声明的头像系列：每个一份，合格时 errors 为空 */
+  avatarSeries?: PluginAvatarSeriesView[];
 }
+export interface PluginAvatarSeriesView { id: string; name: string; errors: string[] }
 export interface PluginsView { plugins: PluginView[]; migrationErrors: string[]; providerHost?: ProviderHostStatusView }
 export interface PluginSourceView { id: string; name: string; url: string; updatedAt?: string; error?: string; refreshing?: boolean }
 export interface PluginCatalogView { plugins: { id: string; version: string; manifest: Record<string, unknown>; installed: boolean; hasProviders?: boolean; source?: string; sourceName?: string; error?: string }[]; sources?: PluginSourceView[] }
@@ -571,8 +578,14 @@ export interface LoreImportView {
   tokenPresent: boolean;
 }
 
-/** 头像：「道具」或「道具:颜色」，如 "server"、"wifi:green"；自画的记成 "custom" 或 "custom:颜色"（shared/sprites.ts） */
+/** 头像：「头像 id」或「头像 id:颜色」，如 "server"、"wifi:green"、"f-ab12cd:teal"（头像见 shared/faces.ts，旧数据里的 custom 会迁移掉） */
 export type SpriteId = string;
+
+/** 写标志物的那一段（PATCH /api/assistants/:id 的 look）：写在助手指向的头像上，不在助手上另存。 */
+export interface LookPatch {
+  emblem?: string;
+  emblemBy?: "model" | "user";
+}
 
 /** AI 画的自定义道具：画法格式和 PROPS 里的一项相同，从第 0 行起逐行盖在火苗上，`.` 不动，其它字符查 pal。 */
 export interface CustomProp {
@@ -587,9 +600,13 @@ export interface Assistant {
   duty: string; // 一句话职责，左栏大头像下的小字，如 "周报和文章"；主助手为 "主助手"
   dutyLong?: string; // 详细职责
   instructions?: string; // 用户写的说明
+  /** 助手指向的头像（shared/faces.ts）：冒号前面是头像 id，后面是代表色。标志物跟着头像走，不另存 */
   sprite: SpriteId;
-  /** sprite 是 custom / custom:* 时的画法；换成内置道具后保留，随时能换回来 */
-  prop?: CustomProp;
+  /**
+   * 上一次让模型选标志物失败的原因（标志物本身在头像上）；设置页显示、能重试；写过内容就清掉。
+   * 只在画头像和设置页用：不进系统提示词、助手名单、工具返回和任务说明。
+   */
+  faceError?: string;
   primary: boolean; // 只有 hob 为 true
   pinned: boolean; // 左栏顶部大头像
   /** 置顶区里的位置：小的在前，拖动头像换位置时改它；没排过的排在排过的后面，再按创建时间 */
@@ -610,8 +627,88 @@ export interface Assistant {
   knowledge?: string[];
   /** 可选工作目录（主助手不支持；普通助手仅创建时可绑定，创建后不可修改） */
   cwd?: string;
+  /** 多话题模式：有它就是多话题，enabledAt 是打开的时间；没有就是单会话。只能打开、不能关；主助手不支持。 */
+  topics?: { enabledAt: Iso };
   createdAt: Iso;
   splitFrom?: { from: string; at: Iso; readonly conversations?: number }; // conversations 仅供读取旧数据
+}
+
+/* ---------------- 头像生成（设置 → 外观 → 头像系列详情页） ---------------- */
+
+/** 生成流程里的一项检查：通过与否，原因要能直接拿去改提示词重画。 */
+export interface AvatarGenCheck {
+  /** eyes：找到一对眼睛；eyeReach：四个方向能动；colors：颜色数；frame：头在圆框里；contrast：浅色深色底上都看得清；format：整体过系列格式校验 */
+  key: "eyes" | "eyeReach" | "colors" | "frame" | "contrast" | "format";
+  ok: boolean;
+  text: string;
+}
+
+/** 一次出图（含它的规整和检查）。不通过就带着原因重画，一个 run 里最多三次。 */
+export interface AvatarGenAttempt {
+  /** 第几次生成，从 1 起；每次都是一次图像生成调用，失败也算 */
+  n: number;
+  /** 出图的原图（服务端提供的路径） */
+  image?: { path: string; width: number; height: number };
+  /** 规整后的结果：像素系列是网格数据（放大显示），图片系列是 256×256 圆形 webp 的路径 */
+  result?: PixelAvatarResult | { kind: "image"; src: string };
+  checks?: AvatarGenCheck[];
+  /** 出图或规整这一步失败的原因 */
+  error?: string;
+}
+
+export interface PixelAvatarResult {
+  kind: "pixel";
+  art: string[];
+  pal: Record<string, string>;
+  eyeBg?: string;
+  eyeColor?: string;
+  ink: string;
+}
+
+/** 一个头像在一个系列里生成图片的整个过程；生成在服务端跑，和页面开没开无关。 */
+export interface AvatarGenRun {
+  id: string;
+  seriesId: string;
+  /** 画的是哪个头像（头像 id）：一个头像在一个系列里最多一张图，重画就换掉 */
+  face: string;
+  /** 开始画时用这个头像的其中一个助手；没人用时为空 */
+  assistantId: string;
+  assistantName: string;
+  status: "running" | "done" | "failed";
+  /** 正在跑的那一步 */
+  step?: "image" | "normalize" | "check";
+  /** 这次画的那个角色（长什么样、动作、带不带标志物）：选角表里的一行 */
+  role?: AvatarRole;
+  attempts: AvatarGenAttempt[];
+  /** 成功后生成的那张图 */
+  characterId?: string;
+  /** 最终失败的原因 */
+  error?: string;
+  /** 生成好自动换上（缺图自动补画、设计新系列时的样图） */
+  auto?: boolean;
+  startedAt: Iso;
+  endedAt?: Iso;
+}
+
+/** 一套系列没进登记表的原因：文件坏了、过不了格式校验。在插件详情或系列列表里说清哪里不对。 */
+export interface AvatarSeriesError {
+  id: string;
+  source: "user" | "plugin";
+  pluginId?: string;
+  /** 文件里写的名字（有就带） */
+  name?: string;
+  errors: string[];
+}
+
+export interface AvatarGenView {
+  generated: GeneratedAvatarCharacter[];
+  runs: AvatarGenRun[];
+  /** 登记表里自己设计的、插件装的系列（自带的在前端代码里）；含还在设计中的 */
+  series: AvatarSeries[];
+  /** 没进登记表的系列和原因 */
+  seriesErrors: AvatarSeriesError[];
+  /** 当前用的系列被删掉或插件被卸载、退回火苗时的一句说明（看过就没了） */
+  notice?: string;
 }
 
 export type RouterActivity = { state: "thinking" | "tool"; label: string };
@@ -627,6 +724,33 @@ export interface AssistantSummary extends Assistant {
 }
 
 /**
+ * 助手的话题：助手名下一段独立的对话，只谈一件事。
+ * 主对话就是助手原来那条对话（router.jsonl），不在这里。
+ */
+export interface AssistantTopic {
+  id: string; // "tp-" + 6 位（"c-" 已被卡片占用）
+  assistantId: string;
+  name: string; // 最多 40 字
+  nameAuto?: true; // 名字是自动起的；用户或助手改过名就去掉，之后不再自动改
+  cwd?: string; // 助手没绑工作目录时，创建话题时可以绑；创建后不可修改
+  overrides?: TopicOverrides; // 话题自己改过的模型；规则的改动另存 rule-overrides.json
+  createdAt: Iso;
+  createdBy: string; // "user" 或助手 id
+  closedAt?: Iso; // 关了的时间；关了不能再发消息，能重新打开
+  closeNote?: string; // 关的时候写的结论或原因
+}
+
+/** 二级页、对话页用的一行话题；首页助手行的汇总也从这里算。 */
+export interface AssistantTopicSummary extends AssistantTopic {
+  last?: { text: string; at: Iso };
+  unread: number;
+  busy: boolean; // 这个话题的会话正在回复
+  activity?: RouterActivity | null;
+  todos?: TodoItem[];
+  suggestions?: string[];
+}
+
+/**
  * 群：多个助手和用户一起说话的地方，长期留着，用户点「结束这个群」才归档。
  * 话题是挂在群下面的群（有 parentId）：一件事一条时间线，成员在每个话题里各有一份会话；
  * 群自己的那条时间线就是「综合」。话题的成员、群主、负责什么都取所属的群。
@@ -639,10 +763,11 @@ export interface Group {
   purpose: string; // 负责什么，一句话
   ownerId: string; // 群主，必须在 members 里
   members: string[]; // assistantId，含群主，顺序就是成员列表的顺序
-  /** 用户没点名的消息谁来回应：缺省为 owner（群主回应）；all 为全员依次回应。群和话题各自一份。 */
+  /** 用户没点名的消息谁来回应：缺省为 owner（群主回应）；all 为全员依次回应。话题继承群，可单独覆盖。 */
   replyMode?: GroupReplyMode;
   models?: { conversation?: ModelPick; work?: ModelPick }; // 本群模型默认值
-  memberModels?: Record<string, { conversation?: ModelPick; work?: ModelPick }>; // 各成员在本群的模型覆盖
+  memberModels?: Record<string, { work?: ModelPick }>; // 各成员在本群的任务模型覆盖（老数据里的 conversation 读时忽略、写时去掉）
+  overrides?: TopicOverrides; // 只有群话题有：话题自己改过的配置
   /** 首页助手/群列表的固定顺序：小的在前；没排过的按最近活跃排。 */
   listOrder?: number;
   /** 可选工作目录（创建时绑定，不可修改；群绑定时其下所有话题沿用） */
@@ -650,6 +775,7 @@ export interface Group {
   createdAt: Iso;
   parentId?: string; // 有它的是话题：所属的群
   createdBy?: string; // 话题：谁开的，"user" 或成员 assistantId
+  pinnedAt?: Iso; // 话题：置顶时间；关闭时清掉
   closedAt?: Iso; // 话题：关了的时间；关了不能再发消息，能重新打开
   closeNote?: string; // 话题：关的时候写的结论或原因
   handover?: TopicHandover; // 主助手交来的话题：谁交的，关的时候要送回给它的结论
@@ -662,7 +788,9 @@ export interface Group {
 export interface TopicHandover {
   by: string; // 交给群的主助手
   at: Iso;
+  fromTopicId?: string; // 从助手话题交给群时记下来，结论回这个话题
   result?: string; // 关话题时送回给主助手的那句话
+  resultFiles?: string[]; // 话题关闭时已交付的文件，和结论一起补送
   deliveredAt?: Iso; // 送到主助手的对话的时间；没有就是还没送到
 }
 
@@ -679,12 +807,52 @@ export interface TodoItem {
 /** 收起的一份待办为什么收的。老数据里还有这种时间线条目；现在已经不再写入、界面也不显示。 */
 export type TodoArchiveWhy = "done" | "cleared" | "topicClosed" | "stale";
 
-export type InheritedGroupModel = { source: "group" | "assistant" | "global"; pick: ModelPick };
-export type GroupMemberModel = { source: "member" | InheritedGroupModel["source"]; pick: ModelPick; inherited: InheritedGroupModel };
+/** 话题自己改过的配置。没写的项跟随上级（群或助手），上级改了跟着变。 */
+export interface TopicOverrides {
+  models?: { conversation?: ModelPick; work?: ModelPick };
+  memberModels?: Record<string, { work?: ModelPick }>; // 只有群话题有；成员只单设任务模型
+  replyMode?: GroupReplyMode; // 只有群话题有
+}
+
+/** 话题对规则的改动，存在话题目录的 rule-overrides.json。 */
+export interface RuleOverrides {
+  own: Rule[]; // 只在本话题的规则
+  changed: Record<string, { text: string; changedAt: Iso }>; // 改了上级的某条，只在本话题生效
+  hidden: Record<string, Iso>; // 本话题不用的上级规则：id → 停用时间
+}
+
+/** 话题里实际生效的一条规则；界面据此标「跟随群 / 跟随助手」「本话题改过」「本话题的」。 */
+export interface EffectiveRule extends Rule {
+  from: "parent" | "topic";
+  changed?: true;
+}
+
+export type InheritedGroupModel = { source: "member" | "topic" | "group" | "assistant" | "global"; pick: ModelPick };
+export type GroupMemberModel = { source: "topicMember" | InheritedGroupModel["source"]; pick: ModelPick; inherited: InheritedGroupModel };
 export interface GroupProfile {
   group: Group;
-  rules: Rule[];
+  rules: EffectiveRule[];
+  hiddenRules?: Rule[];
+  replyMode?: { value: GroupReplyMode; source: "topic" | "group" };
+  models?: Record<"conversation" | "work", GroupMemberModel>;
   memberModels: Record<string, Record<"conversation" | "work", GroupMemberModel>>;
+}
+
+/** 话题的配置视图：两种话题同形，群话题多 memberModels（成员只有任务模型可改，对话模型只读显示）和 replyMode。 */
+export interface TopicConfigView {
+  rules: EffectiveRule[];
+  hiddenRules: Rule[];
+  models: Record<
+    "conversation" | "work",
+    {
+      source: "topic" | "group" | "assistant" | "global";
+      pick: ModelPick;
+      inherited: { source: string; pick: ModelPick };
+    }
+  >;
+  memberModels?: GroupProfile["memberModels"];
+  replyMode?: { value: GroupReplyMode; source: "topic" | "group" };
+  cwd?: { path: string; source: "group" | "assistant" | "topic" };
 }
 
 /** 左栏里的一行群，或者群里的一个话题。 */
@@ -709,8 +877,7 @@ export interface GroupItemsPage extends Omit<ItemsPage, "items" | "drafts" | "de
 
 export interface Rule {
   id: string;
-  text: string; // 规则内容，如 "发布公众号"
-  mode: "ask" | "allow"; // ask=执行前确认；allow=直接执行
+  text: string; // 规则内容，一行完整的话
   changedAt: Iso; // 24 小时内变过 → 设置页显示 "最近修改"
 }
 
@@ -754,18 +921,20 @@ export interface Routine {
   id: string;
   assistantId: string; // 谁来做
   groupId?: string; // 结果发到的群或话题
+  topicId?: string; // 结果发到的助手话题
   name: string; // 如 "每日简报"
   instruction: string; // 要做什么
   instructionBy?: string; // 「要做的事」是谁写的："user" 是用户自己写的；助手写的存助手 id；旧数据没有
   schedules: string[]; // cron 表达式（如 "0 9 * * *"）或具体时间（如 "2026-11-08T09:00"）；可多个（"再加一个"）
   active: boolean;
+  pausedBy?: "topicClosed"; // 因话题关闭而暂停；重新打开时只恢复这种，用户自己暂停的不动
   createdAt: Iso;
   runs: RoutineRun[]; // 最近 20 次，新的在前
   check?: RoutineCheck; // 到点先跑脚本，多数时候没变化就不开任务
   checks?: RoutineChecks; // 检查计数和最近一次失败的原因
   once?: boolean; // 做成一次就停：没有检查脚本的跑完就停，有检查的第一次有输出就停
   stoppedAt?: Iso; // 上次停下的时间
-  stopReason?: "hit" | "finished"; // hit=按 once 停了；finished=所有执行时间都跑完了
+  stopReason?: "hit" | "finished" | "expiredWhileClosed"; // hit=按 once 停了；finished=所有执行时间都跑完了；expiredWhileClosed=执行时间在话题关闭期间已过，没有运行
 }
 
 export interface Delegation {
@@ -773,6 +942,7 @@ export interface Delegation {
   from: string;
   to: string;
   text: string;
+  files?: string[];
   createdAt: Iso;
   status: "running" | "waiting" | "done" | "stuck" | "interrupted" | "returned" | "takenOver";
   jobIds: string[];
@@ -780,6 +950,8 @@ export interface Delegation {
   returnedText?: string; // 退回时补充的用户要求
   endedAt?: Iso;
   approvalIds?: string[];
+  fromTopicId?: string;
+  toTopicId?: string;
   turnFinished?: boolean;
   turnFailed?: boolean;
   reportedAt?: Iso;
@@ -886,6 +1058,7 @@ export interface Job {
   skillsUsed?: string[]; // 这次读过的沉淀技能（AssistantSkill.name：助手自己的和群里沉淀的）
   delegationId?: string; // 转交回合创建的任务
   groupId?: string; // 在群里开的任务：卡片进群的时间线，结果回到这个成员在群里的会话
+  topicId?: string; // 在助手话题里开的任务：卡片进话题，结果回话题
   startedBy?: string; // 群里派给别的成员时，派活的那个助手：结果和提问回到它，不回执行人的单聊
   /** 续做前每一轮结束时的样子（第 0 轮起）。任务详情里切换着看前几轮；对话里只留最新一轮那张卡，跟着任务实时变 */
   rounds?: JobRound[];
@@ -930,6 +1103,15 @@ export interface ApprovalAnswer {
   text?: string;
 }
 
+/**
+ * 凭据条目的网址匹配方式（沿用 Bitwarden 取值）：
+ * 0 基础域名、1 主机（主机名加端口）、2 开始于、3 精确、4 正则、5 从不。
+ */
+export type UriMatchMode = 0 | 1 | 2 | 3 | 4 | 5;
+
+/** 凭据服务商返回的网址条目：可以是字符串（老插件），也可以带按条匹配方式。 */
+export type CredentialUri = string | { uri: string; match?: UriMatchMode | null };
+
 export interface FillLoginCandidate {
   provider: string;
   providerName: string;
@@ -937,7 +1119,7 @@ export interface FillLoginCandidate {
   name: string;
   username: string;
   folder?: string;
-  uris: string[];
+  uris: CredentialUri[];
 }
 
 export type PasswordCharacter = "lowercase" | "uppercase" | "numbers" | "symbols";
@@ -961,6 +1143,7 @@ export interface FillNewPasswordApproval {
 }
 export interface FillLoginApproval {
   host: string;
+  pageUrl?: string;
   currentHost?: string;
   candidates: FillLoginCandidate[];
   chosenId?: string;
@@ -975,6 +1158,7 @@ export interface LoginEntryProvider {
 /** 登录录入卡：密码管理器里没有这个网站的账号，用户在卡上填一次，Hob 存进密码管理器再填进页面。密码不进这张记录。 */
 export interface LoginEntryApproval {
   host: string;
+  pageUrl?: string;
   account?: string; // 预填的用户名（助手给的 account）
   providers: LoginEntryProvider[]; // 带 save 角色的提供者，第一个是默认（自带密码库）
   provider?: string; // 用户选的提供者 id
@@ -1007,6 +1191,7 @@ export interface Approval {
   source: "router" | "job";
   jobId?: string;
   groupId?: string; // 在群里提的问题：卡片进群的时间线
+  topicId?: string; // 在助手话题里提的问题：答案回话题
   ruleText?: string; // always 选项要写进规则的文字，如 "发布公众号"
   login?: { site: string; reason: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval }; // login 工具的交接信息：自己登录卡、批准卡、录入卡，或新密码批准卡
   createdAt: Iso;
@@ -1019,13 +1204,13 @@ export interface Draft {
   status: "pending" | "created" | "dismissed";
   name: string;
   sprite: SpriteId;
-  /** sprite 是 custom 时的画法（create_assistant / set_avatar 的 prop_art） */
-  prop?: CustomProp;
   duty: string; // 一句话职责
   dutyLong: string; // 草稿卡 "职责" 行
   instructions?: string; // 用户写的说明
   /** 可选工作目录（创建后不可修改） */
   cwd?: string;
+  /** 草稿要建成多话题助手 */
+  topics?: boolean;
   routines: { name: string; instruction: string; schedule: string }[]; // 草稿卡 "定时任务" 行
   routinesText: string; // 草稿卡 "定时任务" 行的展示文字
   askFirst: string[]; // 执行前确认的事项
@@ -1037,9 +1222,9 @@ export interface Draft {
 export type NoteIcon = "memory" | "rule" | "routine" | "split" | "info" | "skill";
 
 export type Item = (
-  | { kind: "user"; id: string; at: Iso; text: string; quote?: { itemId: string; text: string }; files?: string[]; from?: { assistantId: string; name: string; delegationId: string }; reactions?: { by: string; emoji: string }[] }
+  | { kind: "user"; id: string; at: Iso; text: string; quote?: { itemId: string; text: string }; files?: string[]; from?: { assistantId: string; name: string; delegationId: string }; forwardedFrom?: { groupId: string; itemId: string } | { assistantId: string; itemId?: string }; reactions?: { by: string; emoji: string }[] }
   | { kind: "assistant"; id: string; at: Iso; text: string; streaming?: boolean; routine?: { id: string; name: string; jobId?: string }; quote?: { itemId: string; text: string } }
-  | { kind: "note"; id: string; at: Iso; icon: NoteIcon; text: string; request?: string; routineId?: string; handbackId?: string; path?: string; targetGroupId?: string; detail?: string } // request：定时任务到点时交给群主的全文，界面不显示，转进话题、派任务时带上 // path：点了预览这个文件（如技能的 SKILL.md） // detail：点开才看的原因（工具报错的原文） // 居中灰色一行，如 "记忆已更新 · 不看融资新闻"
+  | { kind: "note"; id: string; at: Iso; icon: NoteIcon; text: string; request?: string; routineId?: string; handbackId?: string; path?: string; targetGroupId?: string; targetTopicId?: string; detail?: string; files?: string[] } // request：定时任务到点时交给群主的全文，界面不显示，转进话题、派任务时带上 // path：点了预览这个文件（如技能的 SKILL.md） // detail：点开才看的原因（工具报错的原文）或较长的汇报正文 // 居中灰色一行，如 "记忆已更新 · 不看融资新闻"
   | { kind: "todos"; id: string; at: Iso; items: TodoItem[]; why: TodoArchiveWhy } // 老数据：以前收起的一份待办。现在不再写入，界面不显示（对话里只放用户需要看的东西）
   | { kind: "question"; id: string; at: Iso; approvalId: string }
   | { kind: "job"; id: string; at: Iso; jobId: string; round?: number } // 第几轮（续做一次 +1），缺省是第 0 轮
@@ -1056,6 +1241,7 @@ export type Item = (
 
 export interface PageLive {
   assistantId: string;
+  topicId?: string;
   callId: string;
   title?: string;
   summary?: string;
@@ -1065,7 +1251,7 @@ export interface PageLive {
   error?: string;
 }
 
-export type ConversationRef = { kind: "assistant" | "group"; id: string };
+export type ConversationRef = { kind: "assistant" | "group" | "topic"; id: string };
 
 /** 收藏保存消息快照，原消息消失后仍可查看。 */
 export interface StarredMessage {
@@ -1090,6 +1276,12 @@ export interface HistoryMatch {
 export interface HistorySearchResult { results: HistoryMatch[]; total: number }
 
 export interface StarRequest { conversation: ConversationRef; itemId: string }
+
+/** 对话导出为 Markdown 的接口响应。 */
+export interface ExportedMarkdown {
+  filename: string;
+  content: string;
+}
 
 export interface ItemsPage {
   pageLive?: PageLive[];
@@ -1135,12 +1327,28 @@ export type LoreTestResult =
 
 export type Theme = "system" | "light" | "dark";
 
+/**
+ * 主动联系：由主助手隔一段时间主动看一眼的次数、每天上限、安静时段和总开关。
+ * 时间都是设置时区里的钟点（"HH:MM"）；安静时段跨午夜时从开始到第二天结束。
+ */
+export interface ProactiveSettings {
+  enabled: boolean; // 主动看一眼的开关
+  intervalMinutes: number; // 多久看一眼（分钟）：30、60、120、240
+  dailyLimit: number; // 每天最多主动找用户几次：1、2、3、5，0 = 不限
+  quietStart: string; // 安静时段开始
+  quietEnd: string; // 安静时段结束
+}
+
 /** 设置 → 通用。 */
 export interface GeneralSettings {
   /** 是否允许助手生成展示页面；旧设置缺省为开启。 */
   showPage?: boolean;
   /** 头像带不带彩色圆底；旧设置缺省为带。 */
   avatarBackground?: boolean;
+  /** 当前启用的头像系列 id；缺省为 "flame"（火苗系列）。 */
+  avatarSeries?: string;
+  /** 新建的助手在当前系列里挑不到角色时自动生成头像；旧设置没有这个字段按开。 */
+  avatarAutoGenerate?: boolean;
   theme: Theme;
   locale?: Locale;
   timezone: string; // IANA 时区名，默认系统时区
@@ -1149,6 +1357,8 @@ export interface GeneralSettings {
   /** 逗号分隔的 NO_PROXY 主机列表。 */
   noProxy: string;
   aboutYou: { name: string; language: string; notes: string }; // 空字符串 = 没填，提示词里就不出这一节
+  /** 主动联系；旧设置没有这个字段时按默认值（开、每小时一次、每天最多 3 次、安静时段 22:00–08:00） */
+  proactive?: ProactiveSettings;
 }
 
 /** 设置 → 工作。 */
@@ -1282,7 +1492,14 @@ export interface DesktopView {
   tokenConfigured: boolean;
 }
 
+/**
+ * 一件事所在的会话。都不填：助手的主对话（单会话助手就是单聊）；
+ * groupId：群的综合或群话题；topicId：助手自己的话题。两个不会同时有。
+ */
+export interface Place { groupId?: string; topicId?: string }
+
 export interface DesktopScreen { id: string; running: boolean; browserRunning: boolean; viewers: number; lastActiveAt: string | null }
+export interface DesktopScreenUser { assistantId: string; jobId?: string; place: Place }
 export type DesktopTestResult = { ok: true; health: { version: string; display: { width: number; height: number }; screens: DesktopScreen[] } } | { ok: false; error: string };
 
 export interface SettingsFile {
@@ -1319,11 +1536,26 @@ export interface PushSubscriptionJson {
   keys: { p256dh: string; auth: string };
 }
 
+/** 客户端上报的可见状态：target 为正在查看的会话标识（"assistant:<id>"、"assistant:<id>@<tid>" 或 "group:<id>"），未在看具体对话时为 null。 */
+export interface ClientVisibility {
+  clientId: string;
+  visible: boolean;
+  target?: string | null;
+}
+
 /** 版本更新检查结果（服务端查 npm registry，只放内存）。 */
 export type UpdateCheck =
   | { status: "available"; latest: string }
   | { status: "up-to-date"; latest: string }
   | { status: "error"; error: string };
+
+/** 插件源里有比已安装版本更新的插件。 */
+export interface PluginUpdate {
+  id: string;
+  source: string;
+  current: string;
+  latest: string;
+}
 
 /** GET /api/about：设置 → 关于 里显示的那几项。 */
 export interface AboutInfo {
@@ -1376,33 +1608,41 @@ export interface JobFilesView {
 
 export interface Bootstrap {
   assistants: AssistantSummary[];
+  assistantTopics: AssistantTopicSummary[];
   jobs: Job[]; // 在跑的 + 最近 24 小时结束的
   routines: Routine[];
   approvals: Approval[]; // pending
   settings: SettingsFile;
   delegations?: Delegation[];
   update?: UpdateCheck;
+  pluginUpdates?: PluginUpdate[];
+  /** 本机生成出来的头像角色和最近的生成过程（详情页刷新后能接着看） */
+  avatars?: AvatarGenView;
+  /** 自己做的头像（预设头像在前端代码里）：火苗下挑头像用 */
+  faces?: Face[];
 }
 
 export type HobEvent =
   | { type: "stars" }
   | { type: "rules" }
   | { type: "desktop-control"; screen: string; taken: boolean }
-  | { type: "desktop-screens"; screens: DesktopScreen[] }
+  | { type: "desktop-screens"; screens: DesktopScreen[]; users?: Record<string, DesktopScreenUser[]> }
   | ({ type: "page-live" } & PageLive)
   | { type: "assistant"; assistant: AssistantSummary } // 新建或变化
   | { type: "assistant_removed"; id: string }
+  | { type: "assistant-look"; assistantId: string; writing: boolean } // 正在用模型写这个助手的形象定义（新建助手后的后台写、设置页上的「让模型写」）；写完写失败都再发一条 writing: false，结果在 assistant 事件里
+  | { type: "assistant_topic"; topic: AssistantTopicSummary } // 助手话题新建或变化
   | { type: "group"; group: GroupSummary } // 新建或变化
   | { type: "group_removed"; id: string }
   | { type: "group-item"; groupId: string; item: GroupItem } // 新条目，或按 id 替换
   | { type: "group-delta"; groupId: string; itemId: string; text: string } // 流式追加
   | { type: "group-activity"; groupId: string; speaker: string; activity: RouterActivity | null }
-  | { type: "item"; assistantId: string; item: Item } // 新条目，或按 id 替换
-  | { type: "delta"; assistantId: string; itemId: string; text: string } // 流式追加到 assistant 条目
+  | { type: "item"; assistantId: string; topicId?: string; item: Item } // 新条目，或按 id 替换
+  | { type: "delta"; assistantId: string; topicId?: string; itemId: string; text: string } // 流式追加到 assistant 条目
   | { type: "job"; job: Job }
   | { type: "delegation"; delegation: Delegation }
   | { type: "job_step"; jobId: string; step: JobStep } // 新的一步，或按 id 替换（输出流式更新、跑完补结果）
-  | { type: "router-activity"; assistantId: string; activity: RouterActivity | null }
+  | { type: "router-activity"; assistantId: string; topicId?: string; activity: RouterActivity | null }
   | { type: "activity"; jobId: string; line: ActivityLine; stats: Job["stats"] }
   | { type: "approval"; approval: Approval }
   | { type: "card"; card: CardRecord }
@@ -1413,8 +1653,11 @@ export type HobEvent =
   | { type: "knowledge" } // 知识库有变化，打开着的知识库页面重拉
   | { type: "skills"; assistantId: string } // 这个助手的技能有变化，打开着的技能列表重拉
   | { type: "update"; update: UpdateCheck } // 版本检查结果变化
+  | { type: "plugin-updates"; updates: PluginUpdate[] } // 插件源里有新版本的已安装插件变化
   | ({ type: "plugin-install" } & PluginInstallProgress) // 安装/更新带模型插件时的 Bun/包进度
-  | { type: "plugin-providers"; pluginId?: string; providerId?: string; host?: ProviderHostStatusView; signIn?: PluginSignInSessionView }; // 供应商插件宿主、账号、登录或模型有变化
+  | { type: "plugin-providers"; pluginId?: string; providerId?: string; host?: ProviderHostStatusView; signIn?: PluginSignInSessionView } // 供应商插件宿主、账号、登录或模型有变化
+  | { type: "avatar-gen"; run?: AvatarGenRun; generated?: GeneratedAvatarCharacter[]; series?: AvatarSeries[]; seriesErrors?: AvatarSeriesError[]; notice?: string } // 头像生成的过程有变化（run），本机生成的图增减（换整份 generated），登记表变了（series / seriesErrors / notice，换整份）
+  | { type: "faces"; faces: Face[] }; // 自己做的头像增减（换整份）
 
 /** POST /api/assistants/:id/messages 的请求体 */
 export interface SendMessageBody {

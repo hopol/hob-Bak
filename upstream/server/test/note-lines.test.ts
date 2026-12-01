@@ -10,7 +10,7 @@ const NEW_SKILL = `---\nname: new-skill\ndescription: 新的一类事\nmetadata:
 
 /** 提示行说的是谁的技能或定时：自己单聊里操作时不说，别处的一定要写清。 */
 function tool(hob: ReturnType<typeof makeHob>, name: string, gid?: string) {
-  const found = buildRouterTools(hob.runtime, "hob", gid).find((item) => item.name === name);
+  const found = buildRouterTools(hob.runtime, "hob", gid ? { groupId: gid } : undefined).find((item) => item.name === name);
   if (!found) throw new Error(`没有这个工具：${name}`);
   return found;
 }
@@ -84,7 +84,7 @@ describe("提示行写明对象", () => {
   it("主助手删别的助手的规则：写清是谁的", async () => {
     const hob = setup();
     try {
-      hob.runtime.store.saveRules("ops", [{ id: "r-1", text: "发布公众号", mode: "ask", changedAt: new Date().toISOString() }]);
+      hob.runtime.store.saveRules("ops", [{ id: "r-1", text: "发布公众号", changedAt: new Date().toISOString() }]);
       await tool(hob, "remove_rule").execute("c", { ruleId: "r-1", assistantId: "ops" });
       expect(notes(hob).map((item) => item.text)).toContain("删除了运维的一条规则");
     } finally { hob.close(); }

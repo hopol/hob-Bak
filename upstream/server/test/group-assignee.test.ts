@@ -33,7 +33,7 @@ function setup(): { hob: TestHob; group: Group; topic: Group } {
 }
 
 async function runTool(hob: TestHob, assistantId: string, gid: string | undefined, name: string, params: Record<string, unknown>) {
-  const tool = buildRouterTools(hob.runtime, assistantId, gid).find((item) => item.name === name)!;
+  const tool = buildRouterTools(hob.runtime, assistantId, gid ? { groupId: gid } : undefined).find((item) => item.name === name)!;
   const handoff = ["start_job", "message_assistant", "message_group", "open_topic"].includes(name) && !("note" in params) ? { ...params, note: "测试交接说明" } : params;
   return tool.execute("call-1", handoff, undefined, undefined, {} as never) as Promise<{ content: { text: string }[] }>;
 }
@@ -60,13 +60,25 @@ function userTexts(file: string): string[] {
 }
 
 describe("群里派任务可以指定成员", () => {
+  it("模型说明逐个写清每位成员不填时用的任务模型，不只标派活的人自己那个", async () => {
+    const { hob, topic } = setup();
+    try {
+      await hob.runtime.models.get();
+      const start = buildRouterTools(hob.runtime, "hob", { groupId: topic.id }).find((item) => item.name === "start_job")!;
+      const description = (start.parameters as any).properties.model.description as string;
+      expect(description).toContain("运维（ops）：hob-faux/faux-2");
+      expect(description).toMatch(/（hob，你自己）：hob-faux\/faux-1/);
+      expect(description).not.toContain("（默认）");
+    } finally { hob.close(); }
+  });
+
   it("填成员：任务按它的身份和模型跑，卡片算它的，结果回到话题、不进它的单聊", async () => {
     const { hob, topic } = setup();
     try {
       hob.faux.setResponses([call("report", { outcome: "done", result: "清掉了 3 GB" }), text("好了，交结果了。"), text("运维清掉了 3 GB。")]);
       const result = await runTool(hob, "hob", topic.id, "start_job", { title: "查磁盘", assistantId: "ops" });
       const job = hob.runtime.store.jobs().find((item) => item.title === "查磁盘")!;
-      expect(result.content[0].text).toBe(`已派给「运维」：查磁盘（${job.id}）。结果会回到这里。`);
+      expect(result.content[0].text).toBe(`已派给「运维」：查磁盘（${job.id}）。用的模型：hob-faux/faux-2 · 思考档 off（运维在这里的任务模型）。结果会回到这里。`);
 
       expect(job).toMatchObject({ assistantId: "ops", assistantName: "运维", startedBy: "hob", groupId: topic.id });
       // 用它的默认任务模型，不是派活的人那一套
@@ -116,10 +128,59 @@ describe("群里派任务可以指定成员", () => {
   it("参数说明照原文；单聊里没有这个参数", () => {
     const { hob, topic } = setup();
     try {
-      const groupTool = buildRouterTools(hob.runtime, "hob", topic.id).find((item) => item.name === "start_job")!;
+      const groupTool = buildRouterTools(hob.runtime, "hob", { groupId: topic.id }).find((item) => item.name === "start_job")!;
       expect(groupTool.parameters.properties.assistantId.description).toBe("谁来做：群里一位成员的 id，任务以它的身份运行，用它的技能和记忆。不填就是你自己。");
       const single = buildRouterTools(hob.runtime, "hob").find((item) => item.name === "start_job")!;
       expect(single.parameters.properties.assistantId).toBeUndefined();
+    } finally { hob.close(); }
+  });
+
+  it("用户在任务卡上直接追加回复时，记进派任务的助手（startedBy）群会话，不污染成员会话", async () => {
+    const { hob, topic } = setup();
+    try {
+      hob.faux.setResponses([
+        call("report", { outcome: "done", result: "初版完成" }),
+        text("第一轮完成"),
+        call("report", { outcome: "done", result: "已按新要求更新" }),
+        text("第二轮完成"),
+      ]);
+      await runTool(hob, "hob", topic.id, "start_job", { title: "查磁盘", assistantId: "ops" });
+      const job = hob.runtime.store.jobs().find((item) => item.title === "查磁盘")!;
+      await hob.runtime.jobs.waitIdle();
+      await waitFor(() => groupItems(hob, topic.id).some((item) => item.kind === "assistant" && item.speaker === "hob"));
+
+      const rememberSpy = vi.spyOn(hob.runtime.router, "remember");
+      await hob.runtime.jobs.reply(job.id, "顺便把 /var/log 也检查一下", "user");
+      expect(rememberSpy).toHaveBeenCalledWith("hob", expect.stringContaining("顺便把 /var/log 也检查一下"), { groupId: topic.id });
+      await hob.runtime.jobs.waitIdle();
+      expect(existsSync(hob.runtime.store.groupMemberFile(topic.id, "ops"))).toBe(false);
+    } finally { hob.close(); }
+  });
+
+  it("群定时任务派给成员执行时，结单事件回到派发者（startedBy）", async () => {
+    const { hob, group } = setup();
+    try {
+      const routine = hob.runtime.routines.create({
+        assistantId: "hob",
+        groupId: group.id,
+        name: "每日巡检",
+        instruction: "查磁盘",
+        schedules: ["0 9 * * *"],
+      });
+      hob.faux.setResponses([
+        call("report", { outcome: "done", result: "一切正常" }),
+        text("巡检无异常。"),
+      ]);
+      const job = await hob.runtime.jobs.start("ops", {
+        title: "巡检磁盘",
+        instruction: "查磁盘",
+        groupId: group.id,
+        startedBy: "hob",
+        routineId: routine.id,
+      });
+      await hob.runtime.jobs.waitIdle();
+      await waitFor(() => userTexts(hob.runtime.store.groupMemberFile(group.id, "hob")).some((line) => line.includes(`定时任务「每日巡检」（${job.id}）`)));
+      expect(userTexts(hob.runtime.store.groupMemberFile(group.id, "ops"))).toEqual([]);
     } finally { hob.close(); }
   });
 });

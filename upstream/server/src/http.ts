@@ -1,9 +1,9 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { userError } from "./user-facing.ts";
 import { setLocale, t } from "../../shared/i18n.ts";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { Hono } from "hono";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, extname, join } from "node:path";
+import { Hono, type Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -29,22 +29,30 @@ import type {
   UsagePricePatch,
   UsagePriceSaved,
 } from "../../shared/types.ts";
-import { answerApproval, answerCard, archiveAssistant, retirePluginCards, createFromDraft, dismissDraft, updateAssistant } from "./actions.ts";
+import { answerApproval, answerCard, archiveAssistant, retirePluginCards, createFromDraft, dismissDraft, enableAssistantTopics, updateAssistant } from "./actions.ts";
+import { TopicError } from "./assistant-topics.ts";
+import { assistantsUsingFace, spriteForFace } from "./faces.ts";
 import { setPassword, assistantFilesDir, cacheDir } from "./config.ts";
 import { newId } from "./ids.ts";
 import { claudeStatus } from "./claude-status.ts";
 import { checkDesktopUrl } from "./desktop.ts";
-import { desktopProfile, openDesktopBrowser } from "./desktop-tools.ts";
+import { desktopProfile, desktopScreenUsers, openDesktopBrowser } from "./desktop-tools.ts";
 import { listJobFiles, lookupFile, MAX_TEXT_BYTES } from "./files.ts";
-import { allowedWorkspaceDirs, CWD_IMMUTABLE, PRIMARY_CWD_FORBIDDEN } from "./workspace.ts";
+import { allowedWorkspaceDirs, CWD_IMMUTABLE, isWorkspaceCwdChanged, PRIMARY_CWD_FORBIDDEN } from "./workspace.ts";
+import { pluginSeriesIds } from "./avatar-series-registry.ts";
+import type { DesignInput } from "./avatar-design.ts";
+import { exportSeriesPlugin, installPluginZip } from "./avatar-series-plugin.ts";
+import { avatarSeriesDirName, canGenerateAvatars, getAvatarSeries } from "../../shared/avatar-series.ts";
 import { thumbnail } from "./thumbs.ts";
 import { localLoreHome, readLocalLore, readLocalLoreConnection } from "./imports.ts";
 import { pluginToolName } from "./plugin-host.ts";
 import { completePluginOAuth, disconnectPluginOAuth, pendingPluginOAuthId, startPluginOAuth } from "./plugin-oauth.ts";
 import type { PluginPatch } from "../../shared/types.ts";
 import { checkImageSettings, generateImage, imageConfigured, imageKey, IMAGE_KEY_SECRET } from "./image.ts";
+import { parseSprite } from "../../shared/sprites.ts";
 import { checkEmbeddingSettings, embed, embeddingKey, embeddingModel, EMBEDDING_KEY_SECRET } from "./embedding.ts";
-import { groupModelPick, checkModelsPatch } from "./models.ts";
+import { groupDefaultModelPick, groupModelPick, checkModelsPatch } from "./models.ts";
+import { deleteTopicRule, hiddenRules as topicHiddenRules, resetTopicRule, setTopicRule } from "./topic-config.ts";
 import { saveLoreConnection, testLoreConnection } from "./memory.ts";
 import { verifyPassword } from "./password.ts";
 import type { HobRuntime } from "./runtime.ts";
@@ -59,10 +67,21 @@ import type { SkillImportSource } from "../../shared/skills.ts";
 import { searchHistory } from "./history.ts";
 import { applyNetworkProxy } from "./network-proxy.ts";
 import { readLoginAuto, removeLoginAuto } from "./login-auto.ts";
+import { credentialUriText, normalizeCredentialUris } from "./uri-match.ts";
+import {
+  formatConversationMarkdown,
+  itemsToExportMessages,
+  safeExportFilename,
+} from "../../shared/export-markdown.ts";
 
 const COOKIE = "hob";
 const THIRTY_DAYS = 30 * 24 * 3600;
 const JOB_STATUSES: JobStatus[] = ["queued", "running", "waiting", "done", "stuck", "failed", "stopped"];
+/** 头像图片的路径：目录名是系列 id 里的「/」换成「__」（插件 id 允许大写、下划线），文件名只认安全字符，不许带路径。 */
+const AVATAR_SERIES_ID = /^[A-Za-z0-9_-]+$/;
+const AVATAR_FILE = /^[A-Za-z0-9-]+\.(?:webp|png|jpe?g)$/
+/** 插件里头像系列的图片：avatars/<系列 id>/<文件>，每段都是安全名字。 */
+const PLUGIN_AVATAR_FILE = /^avatars\/[A-Za-z0-9_-]+\/[A-Za-z0-9-]+\.(?:webp|png|jpe?g)$/
 
 function signature(secret: string, token: string): string {
   return createHmac("sha256", secret).update(token).digest("hex");
@@ -142,17 +161,22 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
   app.post("/api/stars", async (c) => {
     const body = await c.req.json().catch(() => null) as import("../../shared/types.ts").StarRequest | null;
     const ref = body?.conversation;
-    if (!ref || (ref.kind !== "assistant" && ref.kind !== "group") || typeof ref.id !== "string" || !ref.id || typeof body?.itemId !== "string" || !body.itemId) return c.json({ error: "对话或消息无效" }, 400);
-    if (ref.kind === "assistant" ? !store.assistant(ref.id) : !store.group(ref.id)) return c.json({ error: "对话不存在" }, 404);
+    if (!ref || (ref.kind !== "assistant" && ref.kind !== "group" && ref.kind !== "topic") || typeof ref.id !== "string" || !ref.id || typeof body?.itemId !== "string" || !body.itemId) return c.json({ error: "对话或消息无效" }, 400);
+    const assistantTopic = ref.kind === "topic" ? store.assistantTopicById(ref.id) : undefined;
+    if (ref.kind === "assistant" ? !store.assistant(ref.id) : ref.kind === "group" ? !store.group(ref.id) : !assistantTopic) return c.json({ error: "对话不存在" }, 404);
     let before: string | undefined;
     let item: import("../../shared/types.ts").Item | import("../../shared/types.ts").GroupItem | undefined;
     do {
-      const page = ref.kind === "assistant" ? router.items(ref.id, { before, limit: 200 }) : runtime.groups.items(ref.id, { before, limit: 200 });
+      const page = ref.kind === "assistant"
+        ? router.items(ref.id, { before, limit: 200 })
+        : ref.kind === "topic"
+          ? router.items(assistantTopic!.assistantId, { before, limit: 200 }, { topicId: assistantTopic!.id })
+          : runtime.groups.items(ref.id, { before, limit: 200 });
       item = page.items.find((entry) => entry.id === body.itemId);
       before = page.hasMore ? page.items[0]?.id : undefined;
     } while (!item && before);
     if (!item || (item.kind !== "user" && item.kind !== "assistant") || !item.text.trim() || (item.kind === "assistant" && item.streaming)) return c.json({ error: "原消息已不在，或不能收藏" }, 404);
-    const speaker = "speaker" in item ? String(item.speaker) : item.kind === "user" ? "user" : ref.id;
+    const speaker = "speaker" in item ? String(item.speaker) : item.kind === "user" ? "user" : assistantTopic ? assistantTopic.assistantId : ref.id;
     const star = store.saveStar({ conversation: ref, itemId: item.id, speaker, at: item.at, starredAt: new Date().toISOString(), text: item.text });
     bus.emit({ type: "stars" });
     return c.json({ star });
@@ -160,7 +184,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
   app.delete("/api/stars", async (c) => {
     const body = await c.req.json().catch(() => null) as import("../../shared/types.ts").StarRequest | null;
     const ref = body?.conversation;
-    if (!ref || (ref.kind !== "assistant" && ref.kind !== "group") || typeof ref.id !== "string" || typeof body?.itemId !== "string") return c.json({ error: "对话或消息无效" }, 400);
+    if (!ref || (ref.kind !== "assistant" && ref.kind !== "group" && ref.kind !== "topic") || typeof ref.id !== "string" || !ref.id || typeof body?.itemId !== "string") return c.json({ error: "对话或消息无效" }, 400);
     store.deleteStar(ref, body.itemId);
     bus.emit({ type: "stars" });
     return c.json({ ok: true });
@@ -169,7 +193,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
   app.get("/api/rules", (c) => c.json({ rules: store.globalRules() }));
   app.put("/api/rules", async (c) => {
     const body = await c.req.json().catch(() => null) as { rules?: unknown } | null;
-    if (!Array.isArray(body?.rules) || body.rules.some((rule) => !rule || typeof rule.text !== "string" || !rule.text.trim() || (rule.mode !== "ask" && rule.mode !== "allow") || (rule.id !== undefined && (typeof rule.id !== "string" || !rule.id.trim())))) {
+    if (!Array.isArray(body?.rules) || body.rules.some((rule) => !rule || typeof rule.text !== "string" || !rule.text.trim() || (rule.id !== undefined && (typeof rule.id !== "string" || !rule.id.trim())))) {
       return c.json({ error: "规则格式无效，文字不能为空" }, 400);
     }
     const changedAt = new Date().toISOString();
@@ -177,7 +201,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const rules = body.rules.map((rule) => {
       const previous = existing.get(rule.id);
       const text = rule.text.trim();
-      return { id: rule.id ?? newId("r-"), text, mode: rule.mode as "ask" | "allow", changedAt: previous && previous.text === text && previous.mode === rule.mode ? previous.changedAt : changedAt };
+      return { id: rule.id ?? newId("r-"), text, changedAt: previous && previous.text === text ? previous.changedAt : changedAt };
     });
     store.saveGlobalRules(rules);
     bus.emit({ type: "rules" });
@@ -220,6 +244,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     if (patch.models || patch.general?.showPage !== undefined) router.releaseSessions();
     runtime.jobs.pump();
     runtime.routines.reload();
+    runtime.proactive.reload();
     return c.json(next);
   });
 
@@ -239,7 +264,11 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
   });
   const validScreen = (id: string) => runtime.store.assistants().some((assistant) => desktopProfile(assistant.id) === id);
-  app.get("/api/desktop/screens", (c) => c.json({ screens: runtime.desktopEvents.screens, profiles: Object.fromEntries(runtime.store.assistants().map((assistant) => [assistant.id, desktopProfile(assistant.id)])) }));
+  app.get("/api/desktop/screens", (c) => c.json({
+    screens: runtime.desktopEvents.screens,
+    profiles: Object.fromEntries(runtime.store.assistants().map((assistant) => [assistant.id, desktopProfile(assistant.id)])),
+    users: desktopScreenUsers(runtime),
+  }));
   app.post("/api/desktop/screens/:id/start", async (c) => {
     const id = c.req.param("id");
     if (!/^[a-z0-9-]{1,64}$/.test(id)) return c.json({ error: "屏幕 id 无效。" }, 400);
@@ -292,17 +321,17 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     let loreError: string | undefined;
     try { if (memory.provider === "lore" && !runtime.pi.loreSkillPaths.length) await runtime.pi.discoverLoreSkills(); }
     catch (error) { loreError = error instanceof Error ? error.message : String(error); }
-    return c.json({ skills: skillViews(options.home, runtime.settings.settings.skills?.disabled ?? [], memory.provider === "lore" ? runtime.pi.loreSkillPaths : []), loreActive: memory.provider === "lore", loreUrl: memory.lore.baseUrl, loreError });
+    return c.json({ skills: skillViews(options.home, runtime.settings.settings.skills?.disabled ?? [], memory.provider === "lore" ? runtime.pi.loreSkillPaths : [], runtime.userHome), loreActive: memory.provider === "lore", loreUrl: memory.lore.baseUrl, loreError });
   });
   app.get("/api/skills/import/:source", (c) => {
-    try { return c.json(listImportSkills(options.home, c.req.param("source") as SkillImportSource)); }
+    try { return c.json(listImportSkills(options.home, c.req.param("source") as SkillImportSource, runtime.userHome)); }
     catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
   });
   app.post("/api/skills/import/:source", async (c) => {
     const body = await c.req.json().catch(() => ({})) as { ids?: unknown; overwrite?: unknown };
     if (!Array.isArray(body.ids) || !body.ids.every((id) => typeof id === "string") || typeof body.overwrite !== "boolean") return c.json({ error: "导入参数无效" }, 400);
     try {
-      const result = importSkills(options.home, c.req.param("source") as SkillImportSource, body.ids, body.overwrite);
+      const result = importSkills(options.home, c.req.param("source") as SkillImportSource, body.ids, body.overwrite, runtime.userHome);
       // 通用技能变了：所有助手看得到的清单都变了
       if (result.imported.length) bus.emit({ type: "skills", assistantId: "hob" });
       return c.json(result);
@@ -354,10 +383,16 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const hasDeclaredProviders = (() => {
       try { return runtime.plugins.store.providersOf(id).length > 0; } catch { return false; }
     })();
+    // 插件声明的头像系列：合格的和没进的都在（没进的带原因）
+    const avatarSeries = [
+      ...runtime.avatarSeries.list().filter((series) => series.origin?.source === "plugin" && series.origin.pluginId === id).map((series) => ({ id: series.id, name: series.name, errors: [] as string[] })),
+      ...runtime.avatarSeries.errorsList().filter((error) => error.source === "plugin" && error.pluginId === id).map((error) => ({ id: error.id, name: error.name ?? error.id, errors: error.errors })),
+    ];
     return {
       ...view,
       credentialRoles,
       ...(login ? { login } : {}),
+      ...(avatarSeries.length ? { avatarSeries } : {}),
       skills: runtime.plugins.store.skills(id),
       autoLogins: readLoginAuto(options.home).filter((entry) => entry.provider === id),
       services: services.map(({ login: _login, ...service }) => ({ ...service, tools: service.tools.filter(tool => !appOnly(tool)).map(tool => ({ ...tool, toolName: pluginToolName(id, tool.name), enabled: view.plugin.tools[tool.name]?.enabled !== false })) })),
@@ -365,6 +400,11 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     };
   };
   const pluginError = (error: unknown) => error instanceof Error ? error.message : String(error);
+  /** 插件装了、卸了、更新了：登记表重读一遍；当前用的系列不在了就退回火苗。 */
+  const refreshAvatarSeries = () => {
+    runtime.avatarSeries.refresh();
+    runtime.avatarSeries.ensureCurrent(runtime.settings);
+  };
   app.get("/api/plugins", (c) => {
     try { return c.json({ plugins: runtime.plugins.store.list().map(p => pluginView(p.id)), migrationErrors: runtime.plugins.migrationErrors, providerHost: runtime.providerPlugins.hostStatus() }); }
     catch (error) { return c.json({ error: pluginError(error) }, 500); }
@@ -384,7 +424,12 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       const provider = runtime.plugins.credentialProvidersForPlugin(id, "list").find(item => !service || item.service === service);
       if (!provider) throw new Error("这个插件没有可用的密码库列表工具");
       const result = await runtime.plugins.callCredential(provider, {});
-      const logins = Array.isArray(result.logins) ? result.logins : [];
+      const rawLogins = Array.isArray(result.logins) ? result.logins : [];
+      const logins = rawLogins.map((login) => {
+        if (!login || typeof login !== "object") return login;
+        const item = login as Record<string, unknown>;
+        return { ...item, uris: normalizeCredentialUris(item.uris).map(credentialUriText) };
+      });
       const folders = [...new Set(logins.map(login => login && typeof login === "object" && typeof login.folder === "string" ? login.folder : "").filter(Boolean))].sort();
       return c.json({ service: provider.service, logins, folders });
     } catch (error) { return c.json({ error: pluginError(error) }, 400); }
@@ -484,11 +529,27 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       staged = runtime.plugins.store.prepareProviderDirectory(id, false, body.source);
       await runtime.providerPlugins.installPluginProviders(id, staged);
       runtime.plugins.store.install(id, false, false, body.source, staged);
+      refreshAvatarSeries();
       await runtime.plugins.reload(id);
       await runtime.providerPlugins.onPluginStateChanged(id);
       return c.json(pluginView(id));
     } catch (error) { return c.json({ error: pluginError(error) }, 400); }
     finally { if (staged) rmSync(staged, { recursive: true, force: true }); }
+  });
+  // 本地安装：上传一个插件目录打成的 zip（比如别人导出的头像系列）。只解压、校验，不运行任何东西。
+  app.post("/api/plugins/upload", async (c) => {
+    try {
+      const body = await c.req.parseBody({ all: true });
+      const file = Object.values(body).flatMap((value) => (Array.isArray(value) ? value : [value])).find((value) => value instanceof File);
+      if (!file) return c.json({ error: t("没有收到文件：要上传一个插件 zip。") }, 400);
+      if (file.size > 20 * 1024 * 1024) return c.json({ error: t("插件包超过 20 MB。") }, 400);
+      const installed = installPluginZip(runtime.plugins.store, Buffer.from(await file.arrayBuffer()));
+      refreshAvatarSeries();
+      await runtime.plugins.reload(installed.id);
+      await runtime.providerPlugins.onPluginStateChanged(installed.id);
+      router.releaseSessions();
+      return c.json(pluginView(installed.id));
+    } catch (error) { return c.json({ error: pluginError(error) }, 400); }
   });
   app.post("/api/plugins/:id/update", async c => {
     const id = c.req.param("id");
@@ -498,6 +559,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       await runtime.providerPlugins.installPluginProviders(id, staged);
       const before = runtime.plugins.store.list().find(plugin => plugin.id === id)?.version;
       if (runtime.plugins.store.install(id, true, false, undefined, staged).version !== before) retirePluginCards(runtime, id);
+      refreshAvatarSeries();
       await runtime.plugins.reload(id);
       await runtime.providerPlugins.onPluginStateChanged(id);
       return c.json(pluginView(id));
@@ -566,9 +628,13 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
   app.delete("/api/plugins/:id", async c => {
     try {
       const id = c.req.param("id");
+      // 它声明的头像系列名下生成的图（avatars/<插件 id>__<系列 id>/）跟插件一起删
+      const seriesIds = pluginSeriesIds(options.home, id);
       await runtime.plugins.stopPlugin(id);
       await runtime.providerPlugins.onPluginRemoved(id);
       runtime.plugins.store.remove(id);
+      for (const seriesId of seriesIds) runtime.avatars.removeSeries(seriesId);
+      refreshAvatarSeries();
       router.releaseSessions();
       return c.json({ ok: true });
     } catch (error) { return c.json({ error: pluginError(error) }, 400); }
@@ -1095,6 +1161,153 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     }
   });
 
+  // 头像生成（设置 → 外观 → 头像系列详情页）：本机生成的图和生成过程；给一个头像开始 / 重试。
+  // 生成在服务端跑，进度通过 avatar-gen 事件推；页面刷新从 GET 这份接着看。
+  runtime.avatarGen.setWebDir(options.webDir);
+  app.get("/api/avatar-gen", (c) => c.json(runtime.avatarGen.view()));
+  app.post("/api/avatar-gen", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { seriesId?: unknown; faces?: unknown } | null;
+    if (typeof body?.seriesId !== "string" || !Array.isArray(body.faces) || !body.faces.length || body.faces.some((face) => typeof face !== "string")) {
+      return c.json({ error: t("参数无效：要指定系列和头像。") }, 400);
+    }
+    const faces = body.faces as string[];
+    // 先给每个头像选角（提示词同选角，只有一行），再带着基准画；不马上有 run，页面靠事件接
+    let failure: { error: string; status: number } | undefined;
+    for (const face of new Set(faces)) {
+      const started = runtime.avatarDesign.generateForFace(body.seriesId, face);
+      if (started.error && !failure) failure = { error: started.error, status: started.status ?? 400 };
+    }
+    if (failure) return c.json({ error: failure.error }, failure.status as 400);
+    return c.json({ runs: [] });
+  });
+  app.post("/api/avatar-gen/:id/retry", (c) => {
+    const result = runtime.avatarGen.retry(c.req.param("id"));
+    if (result.error) return c.json({ error: result.error }, result.status as 400);
+    return c.json({ run: result.run });
+  });
+  // 生成角色的图片（图片系列的 webp、像素系列的放大预览）和过程里的原图：只认 avatars/<系列 id>/ 下的图片文件名
+  const avatarImage = (dir: string, file: string, c: Context) => {
+    if (!AVATAR_FILE.test(file)) return c.json({ error: "文件不存在" }, 404);
+    const path = join(dir, file);
+    if (!existsSync(path)) return c.json({ error: "文件不存在" }, 404);
+    const ext = extname(file).toLowerCase();
+    return c.body(readFileSync(path), 200, { "content-type": ext === ".webp" ? "image/webp" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : "image/png", "cache-control": "private, max-age=86400" });
+  };
+  app.get("/api/avatars/:seriesId/runs/:file", (c) => {
+    const seriesId = c.req.param("seriesId");
+    if (!AVATAR_SERIES_ID.test(seriesId)) return c.json({ error: "文件不存在" }, 404);
+    return avatarImage(runtime.avatars.runsDir(seriesId), c.req.param("file"), c);
+  });
+  app.get("/api/avatars/:seriesId/:file", (c) => {
+    const seriesId = c.req.param("seriesId");
+    if (!AVATAR_SERIES_ID.test(seriesId)) return c.json({ error: "文件不存在" }, 404);
+    return avatarImage(runtime.avatars.seriesDir(seriesId), c.req.param("file"), c);
+  });
+  // 插件里头像系列的图片（图片系列的角色图）：只认 avatars/<系列 id>/<图片文件名>，不解符号链接
+  app.get("/api/plugins/:id/avatars/*", (c) => {
+    const id = c.req.param("id");
+    const prefix = `/api/plugins/${id}/avatars/`;
+    const rest = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : "";
+    if (!AVATAR_SERIES_ID.test(id) || !PLUGIN_AVATAR_FILE.test(`avatars/${rest}`)) return c.json({ error: "文件不存在" }, 404);
+    const dir = join(options.home, "plugins", id);
+    if (!existsSync(dir) || lstatSync(dir).isSymbolicLink()) return c.json({ error: "文件不存在" }, 404);
+    const file = join(dir, "avatars", rest);
+    if (!existsSync(file) || lstatSync(file).isSymbolicLink() || !statSync(file).isFile()) return c.json({ error: "文件不存在" }, 404);
+    const ext = extname(file).toLowerCase();
+    return c.body(readFileSync(file), 200, { "content-type": ext === ".webp" ? "image/webp" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : "image/png", "cache-control": "private, max-age=86400" });
+  });
+  // 挑头像的面板最后一格「＋」：给这个助手新做一个自定义头像（空手），指过去，开始画它在当前这一套里的图。
+  // 标志物照新建助手的做法在后台写；画图没开始就把原因带回去（面板上能重试）。
+  app.post("/api/faces", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { assistantId?: unknown } | null;
+    const assistant = typeof body?.assistantId === "string" ? store.assistant(body.assistantId) : undefined;
+    if (!assistant) return c.json({ error: t("助手不存在。") }, 404);
+    const seriesId = runtime.settings.settings.general.avatarSeries ?? "flame";
+    const series = getAvatarSeries(seriesId);
+    if (!canGenerateAvatars(series)) return c.json({ error: t("这套系列不能画图：没有给头像画图的设计（世界描述、画风、基准），或者不是像素 / 图片系列。") }, 400);
+    if (!imageConfigured(runtime.settings.settings.image)) return c.json({ error: t("图像生成还没配置：去 设置 → 图像生成 配置以后再生成。") }, 400);
+    const color = parseSprite(assistant.sprite)?.color ?? "orange";
+    const created = runtime.faces.create({ name: `${assistant.name}的头像`, createdBy: assistant.id });
+    const next = { ...assistant, sprite: spriteForFace(created.id, color) };
+    store.saveAssistant(next);
+    runtime.bus.emit({ type: "faces", faces: [...runtime.faces.list()] });
+    runtime.bus.emit({ type: "assistant", assistant: router.summary(next) });
+    void runtime.assistantLook.writeInBackground(assistant.id);
+    const started = runtime.avatarDesign.generateForFace(seriesId, created.id);
+    return c.json({ faces: runtime.faces.list(), assistant: router.summary(next), ...(started.error ? { error: started.error } : {}) });
+  });
+  // 自己做的头像：列在 bootstrap / 事件里；没人在用的可以删，还有助手在用的拒并说清原因。删头像时它在各系列里生成的图一起删。
+  app.delete("/api/faces/:id", (c) => {
+    const id = c.req.param("id");
+    const face = runtime.faces.face(id);
+    if (!face) return c.json({ error: t("没有这个头像。") }, 404);
+    const users = assistantsUsingFace(store.assistants(), id);
+    if (users.length) return c.json({ error: t("还有 {n} 个助手在用这个头像，先给它们换一个再删。", { n: users.length }) }, 400);
+    runtime.avatars.removeForFace(id);
+    runtime.faces.remove(id);
+    runtime.bus.emit({ type: "faces", faces: [...runtime.faces.list()] });
+    runtime.bus.emit({ type: "avatar-gen", generated: [...runtime.avatars.list()] });
+    return c.json({ ok: true, faces: runtime.faces.list() });
+  });
+  // 删掉一套自己设计的系列（整套目录）；看过「退回火苗」的说明了就清掉
+  app.delete("/api/avatar-series/:id", (c) => {
+    try {
+      runtime.avatarSeries.removeUser(c.req.param("id"), runtime.settings);
+      return c.json({ ok: true, ...runtime.avatarGen.view() });
+    } catch (error) { return c.json({ error: pluginError(error) }, 400); }
+  });
+  app.post("/api/avatar-series/notice", (c) => {
+    runtime.avatarSeries.clearNotice();
+    return c.json({ ok: true });
+  });
+  // 自己设计一整套系列：开始 / 保存选角表 / 重新选角 / 定基准 / 重画一张 / 画其余的 / 启用。都返回整份视图（登记表变了）。
+  const designResult = (c: Context, result: { error?: string; status?: number }) => (result.error ? c.json({ error: result.error }, result.status as 400) : c.json(runtime.avatarGen.view()));
+  app.post("/api/avatar-series/design", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as DesignInput | null;
+    return designResult(c, runtime.avatarDesign.start(body ?? {}));
+  });
+  app.post("/api/avatar-series/design/:id/roles", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { roles?: unknown };
+    return designResult(c, runtime.avatarDesign.saveRoles(c.req.param("id"), body.roles));
+  });
+  app.post("/api/avatar-series/design/:id/cast", (c) => designResult(c, runtime.avatarDesign.recast(c.req.param("id"))));
+  app.post("/api/avatar-series/design/:id/recast", (c) => designResult(c, runtime.avatarDesign.recastReset(c.req.param("id"))));
+  app.post("/api/avatar-series/design/:id/base", (c) => designResult(c, runtime.avatarDesign.drawBase(c.req.param("id"))));
+  app.post("/api/avatar-series/design/:id/base/confirm", (c) => designResult(c, runtime.avatarDesign.confirmBase(c.req.param("id"))));
+  app.post("/api/avatar-series/design/:id/redraw", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { face?: unknown; role?: unknown };
+    return designResult(c, runtime.avatarDesign.redraw(c.req.param("id"), body));
+  });
+  app.post("/api/avatar-series/design/:id/generate", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { face?: unknown; regenerate?: unknown };
+    if (typeof body.face !== "string") return c.json({ error: t("没有这个头像。") }, 400);
+    return designResult(c, runtime.avatarDesign.generateForFace(c.req.param("id"), body.face, { regenerate: body.regenerate === true }));
+  });
+  app.post("/api/avatar-series/design/:id/generate-all", (c) => designResult(c, runtime.avatarDesign.generateAll(c.req.param("id"))));
+  app.post("/api/avatar-series/design/:id/finish", (c) => designResult(c, runtime.avatarDesign.finish(c.req.param("id"))));
+  // 自己设计的系列导出成插件 zip（下载）
+  app.get("/api/avatar-series/:id/export", (c) => {
+    try {
+      const series = runtime.avatarSeries.list().find((item) => item.id === c.req.param("id"));
+      if (!series || series.origin?.source !== "user") return c.json({ error: t("只能导出自己设计的系列。") }, 404);
+      const full = getAvatarSeries(series.id);
+      const { filename, zip } = exportSeriesPlugin(full, {
+        // 角色的图：按 src 的文件名在系列目录里找（生成的是一个 run 一张图；按角色表画的也是），老的按角色 id 命名的也认
+        imageOf: (characterId) => {
+          const character = full.characters.find((c) => c.id === characterId);
+          const prefix = `/api/avatars/${avatarSeriesDirName(series.id)}/`;
+          const fromSrc = character && "src" in character && character.src.startsWith(prefix) ? join(runtime.avatars.seriesDir(series.id), basename(character.src)) : undefined;
+          const file = fromSrc && existsSync(fromSrc) ? fromSrc : runtime.avatars.imageFile(series.id, characterId, "webp");
+          return existsSync(file) ? readFileSync(file) : undefined;
+        },
+        subjectOf: (characterId) => runtime.avatars.character(series.id, characterId)?.subject,
+      });
+      return new Response(zip as unknown as BodyInit, { status: 200, headers: { "content-type": "application/zip", "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}` } });
+    } catch (error) {
+      return c.json({ error: pluginError(error) }, 400);
+    }
+  });
+
   app.put("/api/memory/lore", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { baseUrl?: unknown; token?: unknown };
     try {
@@ -1162,11 +1375,12 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     return c.json(result);
   });
 
-  // 页面有没有在前台：只存内存，SSE 断掉就当不可见
+  // 页面有没有在前台、正在看哪个对话：只存内存，SSE 断掉就当不可见
   app.post("/api/visibility", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { clientId?: unknown; visible?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as { clientId?: unknown; visible?: unknown; target?: unknown };
     if (typeof body.clientId !== "string" || !body.clientId) return c.json({ error: "缺 clientId" }, 400);
-    runtime.push.setVisibility(body.clientId, body.visible === true);
+    const target = body.target === undefined ? undefined : typeof body.target === "string" ? body.target : null;
+    runtime.push.setVisibility(body.clientId, body.visible === true, target);
     return c.json({ ok: true });
   });
 
@@ -1200,10 +1414,13 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       return c.json({ error: `无效的状态：${status}` }, 400);
     }
     const limit = Number(c.req.query("limit") ?? 30);
+    const exact = c.req.query("exact") === "1" || c.req.query("exact") === "true";
     return c.json(
       jobs.page({
         ...(assistantId ? { assistantId } : {}),
         ...(c.req.query("groupId") ? { groupId: c.req.query("groupId")! } : {}),
+        ...(c.req.query("topicId") ? { topicId: c.req.query("topicId")! } : {}),
+        ...(exact ? { exact: true } : {}),
         ...(status ? { status: status as JobStatus } : {}),
         ...(c.req.query("before") ? { before: c.req.query("before")! } : {}),
         ...(Number.isFinite(limit) ? { limit } : {}),
@@ -1253,12 +1470,81 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
   });
 
+  const formatExportTime = (iso: string): string => {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    const timeZone = runtime.settings.settings.general.timezone;
+    try {
+      return new Intl.DateTimeFormat("sv-SE", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).format(date);
+    } catch {
+      return iso;
+    }
+  };
+
+  const formatExportDate = (date: Date): string => {
+    const timeZone = runtime.settings.settings.general.timezone;
+    try {
+      return new Intl.DateTimeFormat("sv-SE", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
+    } catch {
+      return date.toISOString().slice(0, 10);
+    }
+  };
+
+  const exportContext = (defaultAssistantName: string) => ({
+    defaultAssistantName,
+    assistantName: (id: string) => store.assistant(id)?.name,
+    formatTime: formatExportTime,
+    job: (id: string) => store.job(id),
+    approval: (id: string) => store.approval(id),
+    card: (id: string) => store.card(id),
+    delegation: (id: string) => store.delegation(id),
+    draft: (id: string) => store.draft(id),
+    topic: (id: string) => store.group(id) ?? store.assistantTopicById(id),
+  });
+
   app.get("/api/assistants/:id/items", (c) => {
     const id = c.req.param("id");
     if (!store.assistant(id)) return c.json({ error: "助手不存在" }, 404);
     const limit = Number(c.req.query("limit") ?? 50);
     const before = c.req.query("before") ?? undefined;
     return c.json(router.items(id, { ...(before ? { before } : {}), limit }));
+  });
+
+  app.get("/api/assistants/:id/export", (c) => {
+    const id = c.req.param("id");
+    const assistant = store.assistant(id);
+    if (!assistant) return c.json({ error: "助手不存在" }, 404);
+    const topicId = c.req.query("topicId") || undefined;
+    let topic: import("../../shared/types.ts").AssistantTopic | undefined;
+    if (topicId) {
+      try {
+        topic = runtime.assistantTopics.requireTopic(id, topicId);
+      } catch (error) {
+        return topicErr(c, error);
+      }
+    }
+    const allItems = router.allItems(id, topic ? { topicId: topic.id } : undefined);
+    const messages = itemsToExportMessages(allItems, exportContext(assistant.name));
+    const title = topic ? `${assistant.name} · ${topic.name}` : assistant.name;
+    const subtitle = topic ? (topic.closeNote || assistant.duty || undefined) : (assistant.duty || undefined);
+    const now = new Date();
+    const content = formatConversationMarkdown({
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      exportedAt: formatExportTime(now.toISOString()),
+      messages,
+    });
+    const filename = safeExportFilename(title, formatExportDate(now));
+    return c.json({ filename, content });
   });
 
   app.get("/api/assistants/:id/profile", (c) => {
@@ -1300,22 +1586,20 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const id = c.req.param("id");
     const assistant = store.assistant(id);
     if (!assistant) return c.json({ error: "助手不存在" }, 404);
-    const body = (await c.req.json().catch(() => ({}))) as Partial<Assistant> & { rule?: { id?: unknown; text?: unknown; mode?: unknown } };
-    if (body.cwd !== undefined) {
+    const body = (await c.req.json().catch(() => ({}))) as Partial<Assistant> & { rule?: { id?: unknown; text?: unknown } };
+    if (isWorkspaceCwdChanged(body.cwd, assistant.primary ? undefined : assistant.cwd)) {
       return c.json({ error: assistant.primary ? PRIMARY_CWD_FORBIDDEN : CWD_IMMUTABLE }, 400);
     }
     if (body.rule !== undefined) {
       const edit = body.rule;
       if (!edit || typeof edit !== "object" || (edit.id !== undefined && (typeof edit.id !== "string" || !edit.id))) return c.json({ error: "规则无效。" }, 400);
-      if ((edit.id === undefined || edit.text !== undefined) && (typeof edit.text !== "string" || !edit.text.trim() || edit.text.trim().length > 1000)) return c.json({ error: "规则内容不能为空或超过 1000 字。" }, 400);
-      if ((edit.id === undefined || edit.mode !== undefined) && edit.mode !== "ask" && edit.mode !== "allow") return c.json({ error: "规则模式无效。" }, 400);
+      if (typeof edit.text !== "string" || !edit.text.trim() || edit.text.trim().length > 1000) return c.json({ error: "规则内容不能为空或超过 1000 字。" }, 400);
       const rules = store.rules(id);
       const existing = edit.id === undefined ? undefined : rules.find((item) => item.id === edit.id);
       if (edit.id !== undefined && !existing) return c.json({ error: "规则不存在。" }, 404);
-      const text = typeof edit.text === "string" ? edit.text.trim() : existing!.text;
+      const text = edit.text.trim();
       if (rules.some((item) => item.id !== edit.id && item.text === text)) return c.json({ error: "规则内容已存在。" }, 400);
-      const mode = edit.mode === "ask" || edit.mode === "allow" ? edit.mode : existing!.mode;
-      const rule = { id: existing?.id ?? newId("r-"), text, mode, changedAt: new Date().toISOString() };
+      const rule = { id: existing?.id ?? newId("r-"), text, changedAt: new Date().toISOString() };
       if (existing) Object.assign(existing, rule);
       else rules.push(rule);
       store.saveRules(id, rules);
@@ -1324,6 +1608,246 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     }
     const result = await updateAssistant(runtime, id, body);
     return c.json(result.body as Record<string, unknown>, result.status as 200);
+  });
+
+  app.post("/api/assistants/:id/topic-mode", async (c) => {
+    const result = await enableAssistantTopics(runtime, c.req.param("id"));
+    return c.json(result.body as Record<string, unknown>, result.status as 200);
+  });
+
+  // 让模型写标志物：只填空着的项；rewrite 整份重写。写失败也是 200，原因在 error 里并记在 assistant.faceError；written 是这次有没有写进东西
+  app.post("/api/assistants/:id/look", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { rewrite?: boolean };
+    const result = await runtime.assistantLook.write(c.req.param("id"), { rewrite: body.rewrite === true });
+    if (!result.ok) return c.json({ error: result.error }, result.status as 200);
+    return c.json({ assistant: result.assistant, written: result.written, ...(result.error ? { error: result.error } : {}) });
+  });
+
+  const topicErr = (c: { json: (data: unknown, status?: any) => any }, error: unknown) => {
+    const status = error instanceof TopicError ? error.status : 500;
+    return c.json({ error: error instanceof Error ? error.message : String(error) }, status);
+  };
+
+  app.get("/api/assistants/:id/topics", (c) => {
+    try {
+      return c.json(runtime.assistantTopics.list(c.req.param("id")));
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.post("/api/assistants/:id/topics", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: unknown;
+      cwd?: unknown;
+      text?: unknown;
+      quote?: unknown;
+      files?: unknown;
+    };
+    try {
+      const result = await runtime.assistantTopics.create(c.req.param("id"), body);
+      return c.json(result, 201);
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.patch("/api/assistants/:id/topics/:tid", async (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    const body = (await c.req.json().catch(() => ({}))) as { title?: unknown; cwd?: unknown };
+    try {
+      const assistant = runtime.assistantTopics.requireAssistant(id);
+      const topic = runtime.assistantTopics.requireTopic(id, tid);
+      const currentCwd = (!assistant.primary ? assistant.cwd : undefined) ?? topic.cwd;
+      if (isWorkspaceCwdChanged(body.cwd, currentCwd)) return c.json({ error: CWD_IMMUTABLE }, 400);
+      return c.json(runtime.assistantTopics.rename(id, tid, body.title));
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.post("/api/assistants/:id/topics/:tid/close", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { note?: unknown };
+    try {
+      return c.json(await runtime.assistantTopics.close(c.req.param("id"), c.req.param("tid"), body.note));
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.post("/api/assistants/:id/topics/:tid/reopen", (c) => {
+    try {
+      return c.json(runtime.assistantTopics.reopen(c.req.param("id"), c.req.param("tid")));
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.get("/api/assistants/:id/topics/:tid/items", (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      const limit = Number(c.req.query("limit") ?? 50);
+      const before = c.req.query("before") ?? undefined;
+      return c.json(router.items(id, { ...(before ? { before } : {}), limit }, { topicId: tid }));
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.post("/api/assistants/:id/topics/:tid/messages", async (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; quote?: unknown; files?: unknown };
+      const text = typeof body.text === "string" ? body.text.trim() : "";
+      const files = Array.isArray(body.files) ? body.files.filter((path): path is string => typeof path === "string" && !!path) : [];
+      if (!text && !files.length) return c.json({ error: "消息内容为空" }, 400);
+      const quote = body.quote as { itemId?: unknown; text?: unknown } | undefined;
+      if (quote !== undefined && (typeof quote?.itemId !== "string" || typeof quote?.text !== "string")) {
+        return c.json({ error: "引用的消息无效：要 itemId 和 text" }, 400);
+      }
+      const item = await router.send(
+        id,
+        {
+          text,
+          ...(quote ? { quote: { itemId: quote.itemId as string, text: quote.text as string } } : {}),
+          ...(files.length ? { files } : {}),
+        },
+        { topicId: tid },
+      );
+      return c.json({ item }, 202);
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.post("/api/assistants/:id/topics/:tid/read", (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      router.read(id, { topicId: tid });
+      return c.json({ ok: true });
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.post("/api/assistants/:id/topics/:tid/stop", async (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      await router.stop(id, { topicId: tid });
+      return c.json({ ok: true });
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.get("/api/assistants/:id/topics/:tid/config", async (c) => {
+    try {
+      return c.json(await runtime.assistantTopics.configView(c.req.param("id"), c.req.param("tid")));
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.patch("/api/assistants/:id/topics/:tid/config", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    try {
+      return c.json(await runtime.assistantTopics.updateConfig(c.req.param("id"), c.req.param("tid"), body));
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  const validateTopicRuleBody = (
+    body: unknown,
+  ): { text: string } | { error: string } => {
+    if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "规则无效。" };
+    const raw = body as { text?: unknown };
+    if (raw.text === undefined) return { error: "规则无效。" };
+    if (typeof raw.text !== "string" || !raw.text.trim() || raw.text.trim().length > 1000) {
+      return { error: "规则内容不能为空或超过 1000 字。" };
+    }
+    return { text: raw.text.trim() };
+  };
+
+  app.post("/api/assistants/:id/topics/:tid/rules", async (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      const parsed = validateTopicRuleBody(await c.req.json().catch(() => null));
+      if ("error" in parsed) return c.json({ error: parsed.error }, 400);
+      if (store.topicRules(id, tid).some((item) => item.text === parsed.text)) {
+        return c.json({ error: "规则内容已存在。" }, 400);
+      }
+      const rule = setTopicRule(store.assistantTopicConfigHost(id, tid), { text: parsed.text });
+      bus.emit({ type: "profile", assistantId: id });
+      return c.json({ ok: true, rule }, 201);
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.put("/api/assistants/:id/topics/:tid/rules/:rid", async (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    const rid = c.req.param("rid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      const parsed = validateTopicRuleBody(await c.req.json().catch(() => null));
+      if ("error" in parsed) return c.json({ error: parsed.error }, 400);
+      const rules = store.topicRules(id, tid);
+      const existing = rules.find((item) => item.id === rid);
+      if (!existing) return c.json({ error: "规则不存在。" }, 404);
+      if (rules.some((item) => item.id !== rid && item.text === parsed.text)) {
+        return c.json({ error: "规则内容已存在。" }, 400);
+      }
+      const rule = setTopicRule(store.assistantTopicConfigHost(id, tid), { id: rid, text: parsed.text });
+      bus.emit({ type: "profile", assistantId: id });
+      return c.json({ ok: true, rule });
+    } catch (error) {
+      return topicErr(c, error);
+    }
+  });
+
+  app.delete("/api/assistants/:id/topics/:tid/rules/:rid", (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    const rid = c.req.param("rid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      deleteTopicRule(store.assistantTopicConfigHost(id, tid), rid);
+      bus.emit({ type: "profile", assistantId: id });
+      return c.json({ ok: true });
+    } catch (error) {
+      if (error instanceof TopicError) return topicErr(c, error);
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ error: message }, message.includes("不存在") ? 404 : 400);
+    }
+  });
+
+  app.post("/api/assistants/:id/topics/:tid/rules/:rid/reset", (c) => {
+    const id = c.req.param("id");
+    const tid = c.req.param("tid");
+    const rid = c.req.param("rid");
+    try {
+      runtime.assistantTopics.requireTopic(id, tid);
+      resetTopicRule(store.assistantTopicConfigHost(id, tid), rid);
+      bus.emit({ type: "profile", assistantId: id });
+      return c.json({ ok: true });
+    } catch (error) {
+      if (error instanceof TopicError) return topicErr(c, error);
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ error: message }, message.includes("不存在") ? 404 : 400);
+    }
   });
 
   // 归档助手：档案、对话、规则和定时进归档，助手从列表移除
@@ -1384,49 +1908,103 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
   app.get("/api/groups/:id/profile", async (c) => {
     const selected = store.group(c.req.param("id"));
     if (!selected) return c.json({ error: "群不存在" }, 404);
-    const group = selected.parentId ? store.group(selected.parentId)! : selected;
+    const parent = selected.parentId ? store.group(selected.parentId)! : selected;
+    const isTopic = Boolean(selected.parentId);
+    const overrides = isTopic ? (selected.overrides ?? {}) : undefined;
     await runtime.models.get();
-    const memberModels = Object.fromEntries(group.members.flatMap((id) => {
+    const settings = runtime.settings.settings.models;
+    const memberModels = Object.fromEntries(parent.members.flatMap((id) => {
       const assistant = store.assistant(id);
       if (!assistant) return [];
-      const settings = runtime.settings.settings.models;
-      return [[id, { conversation: groupModelPick(assistant, group, runtime.models, settings, "conversation"), work: groupModelPick(assistant, group, runtime.models, settings, "work") }]];
+      return [[id, {
+        conversation: groupModelPick(assistant, parent, runtime.models, settings, "conversation", overrides),
+        work: groupModelPick(assistant, parent, runtime.models, settings, "work", overrides),
+      }]];
     }));
-    return c.json({ group, rules: store.groupRules(group.id), memberModels });
+    const hiddenRules = isTopic ? topicHiddenRules(store.groupParentRules(parent.id), store.groupRuleOverrides(selected.id)) : [];
+    const replyMode = {
+      value: selected.replyMode ?? ("owner" as const),
+      source: isTopic && selected.overrides?.replyMode !== undefined ? ("topic" as const) : ("group" as const),
+    };
+    const models = {
+      conversation: groupDefaultModelPick(parent, overrides, runtime.models, settings, "conversation"),
+      work: groupDefaultModelPick(parent, overrides, runtime.models, settings, "work"),
+    };
+    return c.json({
+      group: selected,
+      rules: store.groupRules(selected.id),
+      hiddenRules,
+      replyMode,
+      models,
+      memberModels,
+    });
   });
 
   app.delete("/api/groups/:id/rules/:rid", (c) => {
     const id = c.req.param("id");
-    if (!store.group(id)) return c.json({ error: "群不存在" }, 404);
-    const rules = store.groupRules(id);
-    const kept = rules.filter((rule) => rule.id !== c.req.param("rid"));
+    const group = store.group(id);
+    if (!group) return c.json({ error: "群不存在" }, 404);
+    const rid = c.req.param("rid");
+    if (group.parentId) {
+      try {
+        deleteTopicRule(store.groupTopicConfigHost(id), rid);
+        return c.json({ ok: true });
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.message : String(error) }, 404);
+      }
+    }
+    const rules = store.groupParentRules(id);
+    const kept = rules.filter((rule) => rule.id !== rid);
     if (kept.length === rules.length) return c.json({ error: "规则不存在。" }, 404);
     store.saveGroupRules(id, kept);
     return c.json({ ok: true });
   });
 
+  app.post("/api/groups/:id/rules/:rid/reset", (c) => {
+    const id = c.req.param("id");
+    const group = store.group(id);
+    if (!group) return c.json({ error: "群不存在" }, 404);
+    if (!group.parentId) return c.json({ error: "只有话题可以恢复跟随规则。" }, 400);
+    try {
+      resetTopicRule(store.groupTopicConfigHost(id), c.req.param("rid"));
+      return c.json({ ok: true });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ error: message }, message.includes("不存在") ? 404 : 400);
+    }
+  });
+
   app.patch("/api/groups/:id", async (c) => {
     const id = c.req.param("id");
-    if (!store.group(id)) return c.json({ error: "群不存在" }, 404);
+    const group = store.group(id);
+    if (!group) return c.json({ error: "群不存在" }, 404);
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    if (body.cwd !== undefined) {
+    const currentCwd = group.parentId ? (store.group(group.parentId)?.cwd ?? group.cwd) : group.cwd;
+    if (isWorkspaceCwdChanged(body.cwd, currentCwd)) {
       return c.json({ error: CWD_IMMUTABLE }, 400);
     }
     if (body.rule !== undefined) {
-      const edit = body.rule as { id?: unknown; text?: unknown; mode?: unknown };
+      const edit = body.rule as { id?: unknown; text?: unknown };
       if (!edit || typeof edit !== "object" || (edit.id !== undefined && (typeof edit.id !== "string" || !edit.id))) return c.json({ error: "规则无效。" }, 400);
-      if ((edit.id === undefined || edit.text !== undefined) && (typeof edit.text !== "string" || !edit.text.trim() || edit.text.trim().length > 1000)) return c.json({ error: "规则内容不能为空或超过 1000 字。" }, 400);
-      if ((edit.id === undefined || edit.mode !== undefined) && edit.mode !== "ask" && edit.mode !== "allow") return c.json({ error: "规则模式无效。" }, 400);
+      if (typeof edit.text !== "string" || !edit.text.trim() || edit.text.trim().length > 1000) return c.json({ error: "规则内容不能为空或超过 1000 字。" }, 400);
       const rules = store.groupRules(id);
       const existing = edit.id === undefined ? undefined : rules.find((item) => item.id === edit.id);
       if (edit.id !== undefined && !existing) return c.json({ error: "规则不存在。" }, 404);
-      const text = typeof edit.text === "string" ? edit.text.trim() : existing!.text;
+      const text = edit.text.trim();
       if (rules.some((item) => item.id !== edit.id && item.text === text)) return c.json({ error: "规则内容已存在。" }, 400);
-      const mode = edit.mode === "ask" || edit.mode === "allow" ? edit.mode : existing!.mode;
-      const rule = { id: existing?.id ?? newId("r-"), text, mode, changedAt: new Date().toISOString() };
-      if (existing) Object.assign(existing, rule);
-      else rules.push(rule);
-      store.saveGroupRules(id, rules);
+      if (group.parentId) {
+        const rule = setTopicRule(store.groupTopicConfigHost(id), {
+          ...(edit.id !== undefined ? { id: edit.id as string } : {}),
+          text,
+        });
+        return c.json({ ok: true, rule });
+      }
+      const parentRules = store.groupParentRules(id);
+      const existingParent = edit.id === undefined ? undefined : parentRules.find((item) => item.id === edit.id);
+      const rule = { id: existingParent?.id ?? newId("r-"), text, changedAt: new Date().toISOString() };
+      if (existingParent) Object.assign(existingParent, rule);
+      else parentRules.push(rule);
+      store.saveGroupRules(id, parentRules);
       return c.json({ ok: true, rule });
     }
     try {
@@ -1506,6 +2084,26 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     return c.json(runtime.groups.items(id, { ...(before ? { before } : {}), limit }));
   });
 
+  app.get("/api/groups/:id/export", (c) => {
+    const id = c.req.param("id");
+    const group = store.group(id);
+    if (!group) return c.json({ error: "群不存在" }, 404);
+    const parent = group.parentId ? store.group(group.parentId) : undefined;
+    const ownerName = store.assistant(group.ownerId)?.name ?? group.ownerId;
+    const messages = itemsToExportMessages(runtime.groups.timeline(id), exportContext(ownerName));
+    const title = parent ? `${parent.name} · ${group.name}` : group.name;
+    const subtitle = parent ? (group.closeNote || parent.purpose || undefined) : (group.purpose || undefined);
+    const now = new Date();
+    const content = formatConversationMarkdown({
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      exportedAt: formatExportTime(now.toISOString()),
+      messages,
+    });
+    const filename = safeExportFilename(title, formatExportDate(now));
+    return c.json({ filename, content });
+  });
+
   app.post("/api/groups/:id/messages", async (c) => {
     const id = c.req.param("id");
     if (!store.group(id)) return c.json({ error: "群不存在" }, 404);
@@ -1554,7 +2152,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     if (!record) return c.json({ error: "委派不存在" }, 404);
     if (record.status !== "interrupted") return c.json({ error: "只有已中断的委派可以重新转交" }, 400);
     try {
-      return c.json({ delegation: await runtime.delegations.start(record.from, record.to, record.text) });
+      return c.json({ delegation: await runtime.delegations.retry(record) });
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
@@ -1585,7 +2183,12 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
   });
 
   app.post("/api/drafts/:id/create", async (c) => {
-    const result = await createFromDraft(runtime, c.req.param("id"));
+    const body = (await c.req.json().catch(() => ({}))) as { topics?: unknown };
+    const result = await createFromDraft(
+      runtime,
+      c.req.param("id"),
+      typeof body.topics === "boolean" ? { topics: body.topics } : undefined,
+    );
     return c.json(result.body as Record<string, unknown>, result.status as 200);
   });
 
@@ -1598,6 +2201,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const body = (await c.req.json().catch(() => ({}))) as {
       assistantId?: string;
       groupId?: string;
+      topicId?: string;
       active?: boolean;
       name?: string;
       instruction?: string;
@@ -1612,6 +2216,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       const routine = routines.create({
         assistantId: body.assistantId ?? "",
         ...(body.groupId ? { groupId: body.groupId } : {}),
+        ...(body.topicId !== undefined ? { topicId: body.topicId } : {}),
         name: body.name,
         instruction: body.instruction,
         // 界面上建的：「要做的事」是用户自己写的，也没有助手转述时那一轮的原话
@@ -1669,7 +2274,8 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       const result = await routines.runNow(c.req.param("id"));
       return c.json(result);
     } catch (error) {
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, 404);
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ error: message }, message.includes("不存在") ? 404 : 400);
     }
   });
 
@@ -1698,7 +2304,8 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
 
   app.get("/api/knowledge", async (c) => {
     const limit = Number(c.req.query("limit"));
-    return c.json(await runtime.knowledge.list({ origin: c.req.query("origin"), collection: c.req.query("collection"), kind: c.req.query("kind"), assistantId: c.req.query("assistantId"), groupId: c.req.query("groupId"), q: c.req.query("q"), before: c.req.query("before"), ...(Number.isFinite(limit) && limit > 0 ? { limit: Math.floor(limit) } : {}) }));
+    const exact = c.req.query("exact") === "1" || c.req.query("exact") === "true";
+    return c.json(await runtime.knowledge.list({ origin: c.req.query("origin"), collection: c.req.query("collection"), kind: c.req.query("kind"), assistantId: c.req.query("assistantId"), groupId: c.req.query("groupId"), ...(c.req.query("topicId") ? { topicId: c.req.query("topicId")! } : {}), ...(exact ? { exact: true } : {}), q: c.req.query("q"), before: c.req.query("before"), ...(Number.isFinite(limit) && limit > 0 ? { limit: Math.floor(limit) } : {}) }));
   });
 
   app.post("/api/knowledge/collections", async (c) => {
