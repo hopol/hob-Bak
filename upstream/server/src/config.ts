@@ -19,9 +19,20 @@ export interface HobConfig {
   /** scrypt 哈希，见 password.ts；明文密码在首次启动时转成它 */
   passwordHash: string;
   cookieSecret: string;
+  apps: AppsConfig;
 }
 
-export const DEFAULT_CONFIG: Omit<HobConfig, "passwordHash" | "cookieSecret"> = {
+/**
+ * 应用从哪个地址提供（见 docs/architecture.md「应用」）。port 不写 = Hob 端口 + 1（在 startHob 里算），false = 不开。
+ * url 不写 = 按用户打开 Hob 的地址算（只在直连时成立）；带 {app} 时每个应用一个子域名。sameOrigin 时应用放在 Hob 的 /apps/<id>/ 下，port 和 url 不用。
+ */
+export interface AppsConfig {
+  port?: number | false;
+  url?: string;
+  sameOrigin: boolean;
+}
+
+export const DEFAULT_CONFIG: Omit<HobConfig, "passwordHash" | "cookieSecret" | "apps"> = {
   host: "127.0.0.1",
   port: 30148,
 };
@@ -52,19 +63,39 @@ export function engineDir(home: string): string {
   return join(home, "system", "engine");
 }
 
+/** 记忆提供者的专属目录（HOB_HOME/system/<id>），各提供者隔离存放配置与状态。 */
+export function memoryProviderDir(home: string, id: string): string {
+  return join(systemDir(home), id);
+}
+
 /** 本地记忆插件的目录（插件在模块加载时就读这个环境变量）。 */
 export function memoryDir(home: string): string {
-  return join(home, "system", "memory");
+  return memoryProviderDir(home, "memory");
 }
 
 /** Lore 连接的目录：Hob 自己的 config.json 在这里，不碰其他 Lore 客户端的那份。 */
 export function loreDir(home: string): string {
-  return join(home, "system", "lore");
+  return memoryProviderDir(home, "lore");
+}
+
+/** Kioku 连接配置与迁移记录目录：Hob 自己的 config.json 在这里，不碰其他客户端的配置。 */
+export function kiokuDir(home: string): string {
+  return memoryProviderDir(home, "kioku");
+}
+
+/** 这个助手的应用：apps.json，一个数组（应用目录在用户指定的地方，这里只记元数据和运行状态）。 */
+export function assistantAppsPath(home: string, id: string): string {
+  return join(assistantDir(home, id), "apps.json");
 }
 
 /** 一个助手的目录。 */
 export function assistantDir(home: string, id: string): string {
   return join(home, "assistants", id);
+}
+
+/** 用户在界面上传的应用图标：存在应用数据里，不写进应用目录（每个应用一张，文件名是应用 id 加扩展名）。 */
+export function assistantAppIconsDir(home: string, id: string): string {
+  return join(assistantDir(home, id), "app-icons");
 }
 
 /** 这个助手的任务目录。 */
@@ -181,7 +212,7 @@ export const LEGACY_MODEL_KEYS = ["routerModel", "routerThinking", "workerModel"
 
 
 /** 里面有密码哈希和 cookieSecret：只给自己读写（和 secrets.json 一样 0600）。 */
-function writeAtomic(path: string, text: string): void {
+export function writeAtomic(path: string, text: string): void {
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, text, { mode: 0o600 });
   renameSync(tmp, path);
@@ -220,6 +251,7 @@ export function loadConfig(home: string, env: NodeJS.ProcessEnv = process.env): 
     passwordHash,
     cookieSecret:
       typeof stored.cookieSecret === "string" && stored.cookieSecret ? stored.cookieSecret : randomBytes(32).toString("hex"),
+    apps: parseAppsConfig(stored.apps, env),
   };
   if (needWrite) writeConfig(home, config);
   return config;
@@ -234,6 +266,40 @@ function hasLegacyModelKeys(home: string): boolean {
   }
 }
 
+/** apps 段：文件里的值，环境变量 HOB_APPS_* 优先；写错了就不启动，并说清哪一项、怎么写。 */
+export function parseAppsConfig(stored: unknown, env: NodeJS.ProcessEnv = process.env): AppsConfig {
+  const file = (stored && typeof stored === "object" ? stored : {}) as Record<string, unknown>;
+  const envPort = env.HOB_APPS_PORT?.trim();
+  const rawPort = envPort !== undefined && envPort !== "" ? envPort : file.port;
+  let port: number | false | undefined;
+  if (rawPort === undefined || rawPort === null || rawPort === "") port = undefined;
+  else if (rawPort === false || rawPort === "off" || rawPort === "false") port = false;
+  else if (/^\d+$/.test(String(rawPort)) && Number(rawPort) > 0 && Number(rawPort) < 65536) port = Number(rawPort);
+  else throw new Error(`apps.port 要填 1–65535 的端口号，或 false（HOB_APPS_PORT 同理，填 off 关闭）。现在是：${String(rawPort)}`);
+  const envSame = env.HOB_APPS_SAME_ORIGIN?.trim();
+  const sameOrigin = envSame !== undefined && envSame !== "" ? ["1", "true"].includes(envSame) : file.sameOrigin === true;
+  const url = (env.HOB_APPS_URL?.trim() || (typeof file.url === "string" ? file.url.trim() : "")) || undefined;
+  if (sameOrigin) return { ...(port !== undefined ? { port } : {}), sameOrigin: true };
+  if (url) checkAppsUrl(url);
+  return { ...(port !== undefined ? { port } : {}), ...(url ? { url } : {}), sameOrigin: false };
+}
+
+/** apps.url：http(s)，{app} 最多一个，且只能在主机名第一段里。 */
+export function checkAppsUrl(url: string): void {
+  const hint = "写法例：https://apps.example.com（固定地址）或 https://{app}.apps.example.com（每个应用一个子域名）";
+  if (url.split("{app}").length > 2) throw new Error(`apps.url 里 {app} 只能出现一次。${hint}`);
+  const probe = url.replace("{app}", "x");
+  let parsed: URL;
+  try { parsed = new URL(probe); } catch { throw new Error(`apps.url 不是合法的地址：${url}。${hint}`); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`apps.url 要以 http:// 或 https:// 开头：${url}。${hint}`);
+  if (url.includes("{app}")) {
+    const host = url.replace(/^https?:\/\//, "").split("/")[0]!;
+    const at = host.indexOf("{app}");
+    if (at < 0 || /[.:]/.test(host.slice(0, at))) throw new Error(`apps.url 的 {app} 必须在主机名第一段里，例如 https://{app}.apps.example.com。现在是：${url}`);
+    if (url.replace(/^https?:\/\/[^/]*/, "").replace(/^\//, "") !== "") throw new Error(`apps.url 的 {app} 只能放在主机名里，路径部分要留空。现在是：${url}`);
+  }
+}
+
 /** 只写已知字段：搬走的旧键（模型、theme、timezone、maxJobs…）不留在文件里。 */
 export function writeConfig(home: string, config: HobConfig): void {
   mkdirSync(systemDir(home), { recursive: true });
@@ -242,6 +308,7 @@ export function writeConfig(home: string, config: HobConfig): void {
     port: config.port,
     passwordHash: config.passwordHash,
     cookieSecret: config.cookieSecret,
+    apps: config.apps,
   };
   writeAtomic(join(systemDir(home), CONFIG_FILE), `${JSON.stringify(out, null, 2)}\n`);
 }

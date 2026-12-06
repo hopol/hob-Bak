@@ -1,5 +1,8 @@
+import { AppHost } from "./apps.ts";
+import { appScriptTools } from "./apps-tools.ts";
 import { homedir } from "node:os";
 import { settlePluginCard } from "./actions.ts";
+import { watchLoginCaptures } from "./login-capture.ts";
 import { PluginHost } from "./plugin-host.ts";
 import { ProviderPluginManager, type ProviderPluginManagerOptions } from "./provider-plugins.ts";
 import { ScriptToolCredentials } from "./script-tools.ts";
@@ -7,6 +10,7 @@ import { setLocale, type Locale } from "../../shared/i18n.ts";
 import "./i18n/en/index.ts";
 import type { Bus } from "./bus.ts";
 import { DesktopService } from "./desktop.ts";
+import { createMemoryManager, type MemoryManager } from "./memory/registry.ts";
 import { KnowledgeStore } from "./knowledge.ts";
 import { DesktopControl } from "./desktop-control.ts";
 import { DesktopEvents } from "./desktop-events.ts";
@@ -14,7 +18,6 @@ import { DelegationManager } from "./delegations.ts";
 import type { GroupManager } from "./groups.ts";
 import type { AssistantTopicManager } from "./assistant-topics.ts";
 import type { HobConfig } from "./config.ts";
-import { memoryDir } from "./config.ts";
 import { ModelCatalog } from "./models.ts";
 import type { PiHost } from "./pi.ts";
 import type { ProviderService } from "./providers.ts";
@@ -22,10 +25,12 @@ import type { RouterManager } from "./router.ts";
 import type { JobManager } from "./jobs.ts";
 import type { RoutineScheduler } from "./routines.ts";
 import type { ProactiveService } from "./proactive.ts";
+import type { FeedService } from "./feed.ts";
+import type { HomeSuggestionsService } from "./home-suggestions.ts";
 import type { LegacyModels } from "./settings.ts";
 import type { SettingsStore } from "./settings.ts";
 import type { Store } from "./store.ts";
-import type { PushSender, PushService } from "./push.ts";
+import type { PushDefer, PushSender, PushService } from "./push.ts";
 import type { UsageService } from "./usage.ts";
 import { Bus as BusImpl } from "./bus.ts";
 import { seedDevTeam, seedHacker, migrateProductOwnerDuty } from "./dev-team.ts";
@@ -37,6 +42,8 @@ import { ProviderService as ProviderServiceImpl } from "./providers.ts";
 import { RouterManager as RouterManagerImpl } from "./router.ts";
 import { RoutineScheduler as RoutineSchedulerImpl } from "./routines.ts";
 import { ProactiveService as ProactiveServiceImpl } from "./proactive.ts";
+import { FeedService as FeedServiceImpl } from "./feed.ts";
+import { HomeSuggestionsService as HomeSuggestionsServiceImpl } from "./home-suggestions.ts";
 import { SettingsStore as SettingsStoreImpl } from "./settings.ts";
 import { Store as StoreImpl } from "./store.ts";
 import { UsagePrices as UsagePricesImpl } from "./usage-prices.ts";
@@ -85,6 +92,8 @@ export interface HobRuntime {
   providerPlugins: ProviderPluginManager;
   /** 界面可改的设置（settings.json），每次现读所以改完立即生效 */
   settings: SettingsStore;
+  /** 统一记忆管理器（off / local / kioku / lore 及可扩展适配器的注册与会话生命周期） */
+  memory: MemoryManager;
   desktop: DesktopService;
   desktopControl: DesktopControl;
   desktopEvents: DesktopEvents;
@@ -104,12 +113,18 @@ export interface HobRuntime {
   routines: RoutineScheduler;
   /** 主动看一眼（按间隔、忙时和每天上限）、安静时段的推迟 */
   proactive: ProactiveService;
+  /** 首页动态：每个助手的动态这一轮、存储和用户反应 */
+  feed: FeedService;
+  /** 首页推荐：从手上正在发生的事里想，后台生成、落盘 */
+  homeSuggestions: HomeSuggestionsService;
   /** Web Push：VAPID 密钥和订阅在 HOB_HOME/push.json，可见性只在内存里 */
   push: PushService;
   /** 消耗：从会话文件统计用量，单价从 models.dev 拉 */
   usage: UsageService;
   /** 版本检查：查 npm 上 hob-bot 最新版本，结果只放内存，定时由 main.ts 启动 */
   update: UpdateChecker;
+  /** 应用：进程、记录和对外地址（见 apps.ts） */
+  apps: AppHost;
   /** 插件更新检查：定时拉插件源并比对已安装插件版本，定时由 main.ts 启动 */
   pluginUpdates: PluginUpdateChecker;
 }
@@ -124,17 +139,34 @@ export interface CreateRuntimeOptions {
   legacyModels?: LegacyModels;
   /** 测试注入的推送发送器（不碰网络） */
   pushSender?: PushSender;
+  /** 测试注入的延迟推送计时（不真等两分钟） */
+  pushDefer?: PushDefer;
   /** 测试注入假的服务商接口（拉模型列表用）和价格表接口（价格用） */
   fetchImpl?: typeof fetch;
+  /** 可注入隔离的环境变量（供记忆部署态/导入隔离测试） */
+  env?: NodeJS.ProcessEnv;
+  /** 可注入自定义记忆管理器实例 */
+  memory?: MemoryManager;
   /** 测试用：覆盖供应商插件的 Bun 下载地址、闲置超时等 */
   providerPlugins?: Pick<ProviderPluginManagerOptions, "bunOptions" | "hostIdleMs" | "hostScriptPath">;
 }
 
 /** 建出全部服务（不包含 HTTP 和定时器启动），测试和 startHob 共用。 */
 export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
-  // 本地记忆插件在模块加载时就把记忆目录定下来：直接覆盖（启动入口已经指过一次，测试单独建运行时也要对）
-  process.env.PI_MEMORY_DIR = memoryDir(options.home);
-  const store = new StoreImpl(options.home);
+  let settings: SettingsStoreImpl | undefined;
+  const memory: MemoryManager = options.memory ?? createMemoryManager({
+    home: options.home,
+    getProvider: () => (settings ? settings.memory().provider : memory.resolveProvider(undefined, options.home)),
+    getLocale: () => settings?.settings.general.locale ?? "zh-CN",
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.env ? { env: options.env } : {}),
+  });
+  // 记忆提供者环境变量统一对齐到 options.home（启动入口已经指过一次，测试单独建运行时也要对）
+  memory.applyBootEnv(options.home, options.env ?? process.env);
+  // 统一实例注入：PiHost / Store / SettingsStore / PluginHost 共用同一份 runtime.memory
+  options.pi.home = options.home;
+  options.pi.memory = memory;
+  const store = new StoreImpl(options.home, memory);
   store.init();
   store.validate();
   store.ensurePrimary();
@@ -152,8 +184,10 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   // 登记表要在读设置之前建好：设置里指着一套自己设计的或插件装的系列时才认得，不会被当成无效退回火苗
   const avatarSeries = new AvatarSeriesRegistry(options.home, avatars, faces);
   avatarSeries.refresh();
-  const settings = new SettingsStoreImpl(options.home, {
+  settings = new SettingsStoreImpl(options.home, {
     ...(options.legacyModels ? { legacyModels: options.legacyModels } : {}),
+    memory,
+    ...(options.env ? { env: options.env } : {}),
   });
   applyNetworkProxy(settings.settings.general.proxy, settings.settings.general.noProxy);
   // 思考档只看 Hob 自己的设置（默认规则 + 每个模型的自定义档位），不看引擎注册表里自带的映射
@@ -171,6 +205,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     const { proxy, noProxy } = settings.settings.general;
     return { proxy, noProxy };
   });
+  plugins.memory = memory;
   try { plugins.migrationErrors = plugins.store.migrateLegacy(); plugins.store.migrateEmailService(); plugins.migrationErrors.push(...plugins.store.migrateProfiles()); }
   catch (error) { plugins.migrationErrors = [error instanceof Error ? error.message : String(error)]; }
   // models.dev 的价格和模型上限：消耗页算钱，供应商插件没给上下文/输出上限时也从这里补
@@ -204,13 +239,15 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     plugins,
     providerPlugins,
     settings,
-    desktop: new DesktopService(options.home, settings),
+    memory,
+    desktop: new DesktopService(options.home, settings, options.env),
     providers,
     models,
   } as HobRuntime;
   runtime.desktopControl = new DesktopControl(runtime);
   runtime.desktopEvents = new DesktopEvents(runtime);
   runtime.router = new RouterManagerImpl(runtime);
+  runtime.apps = new AppHost(runtime, (app) => appScriptTools(runtime, app));
   plugins.onToolsChanged = () => runtime.router.releaseSessions();
   plugins.settleCard = (cardId, settlement) => settlePluginCard(runtime, cardId, settlement);
   runtime.groups = new GroupManagerImpl(runtime);
@@ -242,10 +279,13 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   runtime.delegations = new DelegationManager(runtime);
   runtime.routines = new RoutineSchedulerImpl(runtime);
   runtime.proactive = new ProactiveServiceImpl(runtime);
+  runtime.feed = new FeedServiceImpl(runtime);
+  runtime.homeSuggestions = new HomeSuggestionsServiceImpl(runtime);
   runtime.push = new PushServiceImpl({
     home: options.home,
     email: () => runtime.settings.settings.push.email,
     ...(options.pushSender ? { sender: options.pushSender } : {}),
+    ...(options.pushDefer ? { defer: options.pushDefer } : {}),
   });
   runtime.usage = new UsageServiceImpl({
     home: options.home,
@@ -264,5 +304,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   });
   plugins.store.onChanged = () => runtime.pluginUpdates.refresh();
   plugins.store.sources.onChanged = () => runtime.pluginUpdates.refresh();
+  // 自己登录卡挂着的时候盯着浏览器，抓用户手动登录的密码（只放内存）
+  watchLoginCaptures(runtime);
   return runtime;
 }

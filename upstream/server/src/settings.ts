@@ -23,14 +23,16 @@ import { checkEmbeddingSettings, normalizeEmbeddingSettings } from "./embedding.
 import { checkThinkingMap, isThinkingLevel } from "./models.ts";
 import { normalizeThinkingMap } from "../../shared/thinking.ts";
 import type { ModelScores } from "../../shared/types.ts";
-import { isMemoryProvider, LORE_PLUGIN_VERSION, loreConnection, resolveMemoryProvider } from "./memory.ts";
+import { createDefaultMemoryAdapters, memoryRegistry, MemoryRegistry } from "./memory/registry.ts";
 import { checkProvider } from "./providers.ts";
 import { checkTimezone } from "./time.ts";
 import { systemDir } from "./config.ts";
 import { checkPrice } from "./usage-prices.ts";
 import { checkProxy, DEFAULT_NO_PROXY, normalizeNoProxy, normalizeProxy } from "./network-proxy.ts";
 import { DEFAULT_PROACTIVE, isClockTime, isProactiveDailyLimit, isProactiveInterval, proactiveSettings } from "../../shared/proactive.ts";
-import type { ProactiveSettings } from "../../shared/types.ts";
+import { DEFAULT_FEED, feedSettings, isFeedDailyLimit } from "../../shared/feed.ts";
+import { backgroundSettings, BACKGROUND_SWITCHES, DEFAULT_BACKGROUND } from "../../shared/background.ts";
+import type { BackgroundSettings, FeedSettings, ProactiveSettings } from "../../shared/types.ts";
 import { DEFAULT_AVATAR_SERIES, isAvatarSeriesId } from "../../shared/avatar-series.ts";
 import type { Locale } from "../../shared/i18n.ts";
 
@@ -94,7 +96,7 @@ export function systemTimezone(): string {
 
 export function defaultSettings(timezone = systemTimezone(), models: ModelSettings = seedModels()): Settings {
   return {
-    general: { theme: "system", timezone, showPage: true, avatarBackground: true, avatarSeries: DEFAULT_AVATAR_SERIES, proxy: "", noProxy: DEFAULT_NO_PROXY, aboutYou: { name: "", language: "", notes: "" }, proactive: { ...DEFAULT_PROACTIVE } },
+    general: { theme: "system", timezone, showPage: true, avatarBackground: true, avatarSeries: DEFAULT_AVATAR_SERIES, proxy: "", noProxy: DEFAULT_NO_PROXY, aboutYou: { name: "", language: "", notes: "" }, proactive: { ...DEFAULT_PROACTIVE }, feed: { ...DEFAULT_FEED }, background: { ...DEFAULT_BACKGROUND } },
     providers: [],
     models,
     image: { source: "off" },
@@ -173,9 +175,7 @@ function normalizeModels(raw: unknown, base: ModelSettings): ModelSettings {
   const rawSuggest = input.suggest;
   const rawSuggestRef = rawSuggest && typeof rawSuggest === "object" && !Array.isArray(rawSuggest) ? (rawSuggest as Partial<ModelPick>).ref : undefined;
   const suggestRef = typeof rawSuggestRef === "string" ? rawSuggestRef.trim() : "";
-  const suggest = rawSuggest === null
-    ? null
-    : suggestRef ? pick(rawSuggest, base.conversation) : rawSuggest === undefined ? base.suggest : undefined;
+  const suggest = suggestRef ? pick(rawSuggest, base.conversation) : rawSuggest === undefined ? base.suggest : undefined;
   const thinking = input.thinking === undefined ? undefined : normalizeThinking(input.thinking);
   return {
     roster,
@@ -235,6 +235,27 @@ function normalizeProactive(raw: unknown, base: ProactiveSettings): ProactiveSet
   };
 }
 
+/** 首页动态：格式不对的项退回已有的值（手改坏文件不影响启动）。 */
+function normalizeFeed(raw: unknown, base: FeedSettings): FeedSettings {
+  const input = (raw ?? {}) as Partial<FeedSettings>;
+  return {
+    enabled: typeof input.enabled === "boolean" ? input.enabled : base.enabled,
+    dailyLimit: isFeedDailyLimit(input.dailyLimit) ? input.dailyLimit : base.dailyLimit,
+  };
+}
+
+/** 后台功能：旧设置缺的项按开，认不出的值也按开；开关只有一个值的只有布尔。 */
+function normalizeBackground(raw: unknown, base: BackgroundSettings): BackgroundSettings {
+  const input = (raw ?? {}) as Partial<BackgroundSettings>;
+  return {
+    followUp: typeof input.followUp === "boolean" ? input.followUp : base.followUp,
+    homeSuggestions: typeof input.homeSuggestions === "boolean" ? input.homeSuggestions : base.homeSuggestions,
+    sedimentHint: typeof input.sedimentHint === "boolean" ? input.sedimentHint : base.sedimentHint,
+    topicName: typeof input.topicName === "boolean" ? input.topicName : base.topicName,
+    lookEmblem: typeof input.lookEmblem === "boolean" ? input.lookEmblem : base.lookEmblem,
+  };
+}
+
 /** 把读到的（或补丁里的）内容规整成合法设置：不合法的项退回默认值，时区不合法直接报错。 */
 function normalize(raw: unknown, base: Settings): Settings {
   const input = (raw ?? {}) as Partial<Settings>;
@@ -262,6 +283,8 @@ function normalize(raw: unknown, base: Settings): Settings {
         notes: text(about.notes, base.general.aboutYou.notes),
       },
       proactive: normalizeProactive(general.proactive, proactiveSettings(base.general)),
+      feed: normalizeFeed(general.feed, feedSettings(base.general)),
+      background: normalizeBackground(general.background, backgroundSettings(base.general)),
     },
     models: normalizeModels(input.models, base.models),
     providers: normalizeProviders(input.providers ?? base.providers),
@@ -315,22 +338,45 @@ function legacySeed(home: string): SettingsPatch {
   return seed;
 }
 
+/**
+ * 旧数据把「推荐提问」关掉记成 models.suggest = null。现在开关在 general.background，模型只记用哪个：
+ * 遇到 null 就删掉（跟随对话模型），并把三个当时跟着它一起停的功能记成关。迁过要立刻落盘。
+ */
+function takeLegacySuggestOff(raw: unknown): boolean {
+  const settings = raw as { general?: { background?: Record<string, unknown> }; models?: { suggest?: unknown } } | undefined;
+  if (!settings?.models || settings.models.suggest !== null) return false;
+  delete settings.models.suggest;
+  settings.general = {
+    ...(settings.general ?? {}),
+    background: { ...(settings.general?.background ?? {}), followUp: false, homeSuggestions: false, topicName: false },
+  };
+  return true;
+}
+
 export interface SettingsStoreOptions {
   /** config.json 里还没搬走的模型设置 */
   legacyModels?: LegacyModels;
+  /** 运行时记忆注册表/管理器（与 runtime.memory 共用同一实例，避免双轨分裂） */
+  memory?: MemoryRegistry;
+  /** 可注入自定义环境变量（未显式传 memory 时用于构造隔离的默认注册表） */
+  env?: NodeJS.ProcessEnv;
 }
 
 export class SettingsStore {
   private file: SettingsFile;
   /** 没有 models 节时的兜底（迁移只发生一次，之后以 settings.json 为准） */
   private readonly base: Settings;
-  /** 用户在设置里选过的记忆提供者；没选过就是 undefined（按有没有配好 Lore 决定） */
+  private readonly memoryRegistry: MemoryRegistry;
+  /** 用户在设置里选过的记忆提供者；没选过就是 undefined（由注册表按部署/配置自动选型） */
   private memoryProvider?: MemoryProvider;
 
   constructor(
     readonly home: string,
     options: SettingsStoreOptions = {},
   ) {
+    this.memoryRegistry =
+      options.memory ??
+      (options.env ? new MemoryRegistry(createDefaultMemoryAdapters({ home, env: options.env })) : memoryRegistry);
     this.base = defaultSettings(systemTimezone(), seedModels(options.legacyModels));
     const path = join(systemDir(home), FILE);
     if (!existsSync(path)) {
@@ -344,7 +390,10 @@ export class SettingsStore {
     } catch (error) {
       throw new Error(`读取 ${path} 失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
-    if (isMemoryProvider(stored.memory?.provider)) this.memoryProvider = stored.memory.provider;
+    if (this.memoryRegistry.isProvider(stored.memory?.provider)) this.memoryProvider = stored.memory.provider;
+    // 旧版的「推荐提问模型：关闭」是一个 null：现在开关和模型分开，
+    // 迁移成「推荐提问关」，首页推荐和话题起名当时也跟着它没跑，一并记成关。
+    const migratedSuggestOff = takeLegacySuggestOff(stored.settings);
     const legacyLocale = !stored.settings?.general?.locale
       && (existsSync(join(this.home, "system", "seeded.json")) || existsSync(join(this.home, "rules.json")));
     const normalized = normalize(stored.settings, this.base);
@@ -352,8 +401,8 @@ export class SettingsStore {
       revision: Number.isFinite(stored.revision) ? Number(stored.revision) : 1,
       settings: legacyLocale ? { ...normalized, general: { ...normalized.general, locale: "zh-CN" } } : normalized,
     };
-    // 旧文件没有 models 节，或旧安装还没有 locale：迁移结果立即落盘。
-    if (!stored.settings?.models || legacyLocale) this.write();
+    // 旧文件没有 models 节、旧安装还没有 locale，或者刚迁完 suggest：迁移结果立即落盘。
+    if (!stored.settings?.models || legacyLocale || migratedSuggestOff) this.write();
   }
 
   private write(): void {
@@ -375,26 +424,22 @@ export class SettingsStore {
     return this.get().settings;
   }
 
-  /** 记忆提供者 + Lore 连接状态（Token 从不返回）。 */
+  /** 记忆提供者 + 连接状态 + 本地记忆摘要（Token / API Key 从不返回）。 */
   memory(): MemoryConfig {
-    const lore = loreConnection(this.home);
-    return {
-      revision: this.file.revision,
-      provider: resolveMemoryProvider(this.memoryProvider, lore.configured),
-      providerExplicit: this.memoryProvider !== undefined,
-      lore,
-      lorePlugin: LORE_PLUGIN_VERSION,
-    };
+    return this.memoryRegistry.buildConfig(this.home, this.file.revision, this.memoryProvider);
   }
 
   /**
-   * 改记忆提供者（同一份 revision 做 CAS）。选 Lore 但连接没配好 → 报错，绝不静默回退。
+   * 改记忆提供者（同一份 revision 做 CAS）。选未配好的外部提供者 → 报错，绝不静默回退。
    */
   setMemoryProvider(revision: number, provider: unknown): MemoryConfig | undefined {
     if (revision !== this.file.revision) return undefined;
-    if (!isMemoryProvider(provider)) throw new Error("记忆来源无效：可选值为 local、lore 或 off。");
-    if (provider === "lore" && !loreConnection(this.home).configured) {
-      throw new Error("Lore 尚未配置完成：请填写服务地址与 Token，并通过连接测试。");
+    if (!this.memoryRegistry.isProvider(provider)) {
+      throw new Error(`记忆来源无效：可选值为 ${this.memoryRegistry.providerIds().join(", ")}。`);
+    }
+    const adapter = this.memoryRegistry.get(provider);
+    if (!adapter?.isConfigured(this.home)) {
+      throw new Error(adapter?.notConfiguredError?.() ?? "记忆来源尚未配置完成。");
     }
     this.memoryProvider = provider;
     this.file = { ...this.file, revision: this.file.revision + 1 };
@@ -430,6 +475,21 @@ export class SettingsStore {
       }
       if (proactive.quietEnd !== undefined && !isClockTime(proactive.quietEnd)) {
         throw new Error("安静时段的结束时间要写成 HH:MM，例如 08:00。");
+      }
+    }
+    if (general.feed !== undefined) {
+      const feed = general.feed as unknown as Record<string, unknown>;
+      if (feed.enabled !== undefined && typeof feed.enabled !== "boolean") {
+        throw new Error("动态开关无效。");
+      }
+      if (feed.dailyLimit !== undefined && !isFeedDailyLimit(feed.dailyLimit)) {
+        throw new Error("每天最多发几条动态只能是 3、5 或 10。");
+      }
+    }
+    if (general.background !== undefined) {
+      const background = general.background as unknown as Record<string, unknown>;
+      for (const key of BACKGROUND_SWITCHES) {
+        if (background[key] !== undefined && typeof background[key] !== "boolean") throw new Error("后台功能的开关只能是开或关。");
       }
     }
     if (models.thinkingChoice !== undefined && models.thinkingChoice !== "auto" && models.thinkingChoice !== "fixed") {

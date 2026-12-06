@@ -1,0 +1,334 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { Type } from "typebox";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { APP_ICON_PRESET_NAMES } from "../../shared/app-icons.ts";
+import { t } from "../../shared/i18n.ts";
+import type { Approval, AppAccess } from "../../shared/types.ts";
+import { newId } from "./ids.ts";
+import { iconFromArg } from "./app-icon.ts";
+import { assistantFilesDir } from "./config.ts";
+import { boundKnowledge } from "./knowledge-tools.ts";
+import { pluginCommandToolsForAssistant, pluginToolsForAssistant } from "./plugin-host.ts";
+import { buildRouterTools } from "./router-tools.ts";
+import { scriptToolList, type ScriptTool } from "./script-tools.ts";
+import { agoText } from "./time.ts";
+import { expandHome, isInside, validateWorkspaceCwd } from "./workspace.ts";
+import type { AppRecord } from "./apps.ts";
+import type { AppStats, Place } from "../../shared/types.ts";
+import type { HobRuntime } from "./runtime.ts";
+
+const STATUS_TEXT = { running: "运行中", stopped: "已停止", failed: "出错停下" } as const;
+
+/** 随不随 Hob 启动，工具返回里的一句。 */
+function autostartText(rec: AppRecord): string {
+  return rec.autostart ? "是，Hob 重启后会自动拉起来" : "否，Hob 重启后是已停止，要用时手动启动";
+}
+
+/** 随不随 Hob 启动，工具返回里单独的一句。 */
+function autostartLine(rec: AppRecord): string {
+  return rec.autostart ? "随 Hob 启动自动运行。" : "不随 Hob 启动（Hob 重启后要手动启动）。";
+}
+
+function ok(text: string, details?: unknown) {
+  return { content: [{ type: "text" as const, text }], details };
+}
+
+function fail(text: string) {
+  return { content: [{ type: "text" as const, text }], details: undefined, isError: true };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const START_DESCRIPTION = `启动一个应用：一个由 Hob 一直替用户跑着的程序。dir 是应用的目录，代码和数据都放在这里。command 是在 dir 里启动它的命令；进程退出了 Hob 会自己重启它。web 为 true 表示它有网页：程序从环境变量 PORT 读端口，监听 127.0.0.1:$PORT；网页只有静态文件、不需要后端时不填 command，Hob 直接提供 dir 里的文件，index.html 是首页。网页里的链接和请求用相对路径。程序里要调用你的工具，用 node 运行 JS，全局对象 tools 就是你能用的工具；tools.$notify(文字) 把一句话发到对话提醒用户，tools.$handoff(文字) 把它交给你处理。改了代码或参数，传 app 填它的 id 重启。access 选谁能打开：换成 key 或 public 会请用户确认。`;
+
+const ACCESS_DESCRIPTION = "谁能打开：private 只有登录 Hob 的用户（默认），key 有访问密钥的人，public 任何拿到地址的人。换成 key 或 public 会请用户确认";
+
+/** icon 参数怎么填：工具说明只写这个，不说什么时候值得生图（那个交给模型按情况判断）。 */
+const ICON_DESCRIPTION = `应用的图标：一个预设图标的名字（${APP_ICON_PRESET_NAMES.join("、")}），或者一张图片：应用目录里的相对路径（如 icons/app.png），或者 generate_image 返回的绝对路径。不填就用应用自带的图标，也没有时是通用的「应用」预设`;
+/** 工具返回里「谁能打开」的说法。 */
+const WHO_CAN_OPEN: Record<AppAccess, string> = { private: "只有登录 Hob 的用户能打开", key: "有访问密钥的人能打开", public: "任何拿到地址的人都能打开，不用登录" };
+
+const STOP_DESCRIPTION = "停掉一个应用，它不再运行，目录和设置都留着，之后可以用 start_app 再启动。";
+/** 换图标：不改应用的运行状态。 */
+const SET_ICON_DESCRIPTION = "换一个已有应用的图标，应用照常运行。用户在界面上选过的图标也会被换掉。";
+const SHOW_DESCRIPTION = "不填 app 列出你的应用（主助手列出全部）：名字、id、状态、地址、谁能打开。填了 app 看一个应用：启动命令、目录、这次运行了多久、重启过几次、最近 50 行输出；再填 card 为 true，就把这个应用的卡片发到当前对话给用户。";
+const DELETE_DESCRIPTION = "停掉并删除一个应用：它从列表里消失，地址打不开了。目录里的文件留着。";
+
+/**
+ * 应用的五个工具（助手和任务都有，前提是开着执行命令）。应用归属记助手和 place；
+ * 任务里启动的，place 是任务所在的会话。cwd 是这个会话的工作目录，相对的 dir 按它算。
+ */
+/**
+ * 应用目录：会话工作目录下面的都可以。助手没绑定工作目录时，它的工作目录（assistants/<id>/work）本来就在数据目录里，
+ * 应用放在那下面是正常用法；别处的照工作目录的规矩查（不能是数据目录或它的上级）。
+ */
+function appDir(raw: string, home: string, cwd: string): string {
+  const target = resolve(cwd, expandHome(raw.trim()));
+  if (raw.trim() && existsSync(target) && statSync(target).isDirectory() && isInside(realpathSync(cwd), realpathSync(target))) return target;
+  return validateWorkspaceCwd(raw, home, { allowRelative: true, base: cwd });
+}
+
+export function appTools(runtime: HobRuntime, assistantId: string, place: Place | undefined, cwd: string): ToolDefinition<any, any>[] {
+  const { store, router, apps } = runtime;
+  const canManage = (rec: AppRecord) => rec.assistantId === assistantId || !!store.assistant(assistantId)?.primary;
+  const owned = (given: unknown): AppRecord => {
+    const id = typeof given === "string" ? given.trim() : "";
+    const rec = id ? apps.get(id) : undefined;
+    if (!rec) throw new Error(`没有这个应用：${id || "（没填 app）"}。用 show_app 看看你有哪些应用。`);
+    if (!canManage(rec)) throw new Error(`应用「${rec.name}」（${rec.id}）不是这个助手的，不能由你操作。`);
+    return rec;
+  };
+  const addressLine = (rec: AppRecord): string => {
+    const address = apps.address(rec);
+    return address.url ?? (rec.web ? `（${address.unavailable}）` : "（后台应用，没有网页）");
+  };
+  const whoCanOpen = (rec: AppRecord) => ({ private: "只有登录 Hob 的用户", key: "有访问密钥的人", public: "任何拿到地址的人" })[rec.access];
+  const isAccess = (value: unknown): value is AppAccess => value === "private" || value === "key" || value === "public";
+
+  /** icon 参数落在哪个应用上：助手用 generate_image 生成的那张图允许，它不在应用目录里，要复制进应用数据。 */
+  const iconArg = (rec: Pick<AppRecord, "id" | "dir">, value: unknown) => iconFromArg(value, {
+    dir: rec.dir,
+    seed: rec.id,
+    imagesDir: assistantFilesDir(runtime.home, assistantId, "images"),
+    cwd,
+  });
+
+  /** 把图标存到记录上：图不在应用目录里的（生成的那张）读出来存进应用数据，不引用原路径。 */
+  const applyIcon = (rec: AppRecord, arg: ReturnType<typeof iconArg>): void => {
+    if (!arg.ok) throw new Error(arg.error);
+    if ("image" in arg) apps.saveIconImage(rec, readFileSync(arg.image.file), arg.image.ext, "assistant");
+    else apps.setIcon(rec, arg.choice);
+  };
+
+  const startApp = {
+    name: "start_app",
+    label: "启动应用",
+    description: START_DESCRIPTION,
+    parameters: Type.Object({
+      name: Type.String({ description: "应用名，用户在列表和卡片上看到的，如「每日打卡」" }),
+      summary: Type.String({ description: "一句话说它做什么" }),
+      dir: Type.String({ description: "应用目录。相对路径按当前工作目录算" }),
+      command: Type.Optional(Type.String({ description: "在 dir 里启动它的命令；只有静态网页时不填" })),
+      web: Type.Optional(Type.Boolean({ description: "有没有网页" })),
+      access: Type.Optional(Type.Union([Type.Literal("private"), Type.Literal("key"), Type.Literal("public")], { description: ACCESS_DESCRIPTION })),
+      autostart: Type.Optional(Type.Boolean({ description: "Hob 重启后要不要自动把它拉起来，默认要。用户只是偶尔打开用一下、平时不用一直开着的，填 false" })),
+      icon: Type.Optional(Type.String({ description: ICON_DESCRIPTION })),
+      app: Type.Optional(Type.String({ description: "已有应用的 id：按新参数重启它" })),
+    }),
+    execute: async (_id: string, params: any) => {
+      try {
+        const name = String(params.name ?? "").trim();
+        const summary = String(params.summary ?? "").trim();
+        if (!name) throw new Error("应用名不能为空。");
+        if (!summary) throw new Error("一句话说明不能为空。");
+        const command = typeof params.command === "string" && params.command.trim() ? params.command.trim() : undefined;
+        const web = params.web === true;
+        if (!web && !command) throw new Error("没有网页也没有命令，应用没有东西可以跑。要么填 command，要么 web 填 true。");
+        const existing = params.app !== undefined && params.app !== "" ? owned(params.app) : undefined;
+        let dir: string;
+        try { dir = appDir(String(params.dir ?? ""), runtime.home, cwd); }
+        catch (error) { throw new Error(`应用目录不对：${errorText(error)}`); }
+        if (web && !command && !existsSync(join(dir, "index.html"))) throw new Error(`静态网页的目录里没有 index.html：${dir}。首页要叫 index.html；需要后端的，填 command。`);
+
+        const now = new Date().toISOString();
+        const autostart = typeof params.autostart === "boolean" ? params.autostart : undefined;
+        const rec: AppRecord = existing
+          ? { ...existing, name, summary, dir, command, web, ...(autostart === undefined ? {} : { autostart }) }
+          : { id: apps.uniqueId(name), name, summary, assistantId, ...(place ? { place } : {}), dir, command, web, access: "private", running: false, status: "stopped", since: now, autostart: autostart ?? true, createdAt: now };
+        const icon = params.icon === undefined || params.icon === "" ? undefined : iconArg(rec, params.icon);
+        if (icon && !icon.ok) throw new Error(icon.error);
+        if (existing) apps.stop(existing);
+        // 用户在界面上设过的图标不会被助手重启应用时覆盖；助手没填 icon 时保持原样
+        if (icon?.ok && rec.icon?.by !== "user") applyIcon(rec, icon);
+        // 第一次启动落一张卡片到对话里；重启不再发（要在别的对话里给用户看，用 show_app 带 card）
+        const firstCard = !rec.itemId;
+        if (firstCard) rec.itemId = (await router.addItem(assistantId, { kind: "app", appId: rec.id }, place)).id;
+        // 换回只有登录的用户不用确认；换成 key 或 public 只发确认卡，用户选了才改（卡片答完之前照旧）
+        let pending: AppAccess | undefined;
+        const access = params.access;
+        if (isAccess(access)) {
+          if (access === "private") rec.access = "private";
+          else if (access !== rec.access) {
+            pending = access;
+            await askAccess(runtime, rec, assistantId, place, access);
+          }
+        }
+        apps.save(rec);
+        const child = await apps.run(rec);
+        const address = apps.address(rec);
+        const who = pending ? `已请用户确认（${WHO_CAN_OPEN[pending]}），确认之前${WHO_CAN_OPEN[rec.access]}` : WHO_CAN_OPEN[rec.access];
+        if (child && rec.web) {
+          const up = await apps.waitReady(rec.id, child);
+          if (!up) {
+            const tail = apps.logs(rec.id).slice(-20).map((line) => line.text).join("\n");
+            if (child.exitCode !== null || child.signalCode !== null) {
+              return fail(`启动后 15 秒内 127.0.0.1:${apps.port(rec.id)} 没有响应，进程已退出（退出码 ${child.exitCode ?? child.signalCode}）。最后 20 行输出：\n${tail || "（没有输出）"}\n程序要监听环境变量 PORT 给的端口。改好后用 start_app 带 app 重启。`);
+            }
+            return fail(`启动后 15 秒内 127.0.0.1:${apps.port(rec.id)} 没有响应，进程还在跑。最后 20 行输出：\n${tail || "（没有输出）"}\n程序要监听环境变量 PORT 给的端口。用 show_app 看输出，改好后用 start_app 带 app 重启。`);
+          }
+        }
+        const lines = [`已启动「${rec.name}」（${rec.id}），${rec.web ? `地址 ${addressLine(rec)}，${who}。` : "在后台一直跑，没有网页。"}${autostartLine(rec)}`];
+        if (rec.access === "key") lines.push("带密钥的链接在 Hob 的应用页复制，发给要用的人。");
+        if (address.unavailable) lines.push(`用户那边的地址还没配好：${address.unavailable}`);
+        if (child && rec.web) lines.push(`本机试用：curl http://127.0.0.1:${apps.port(rec.id)}/（直连程序，不用登录）。`);
+        lines.push(firstCard ? "对话里已经发了这个应用的卡片。" : "这次是重启，没有新发卡片：卡片还在第一次启动它的那个对话里。要在这个对话里给用户看卡片，用 show_app 带 app 和 card。");
+        return ok(lines.join("\n"), { app: rec.id });
+      } catch (error) {
+        return fail(errorText(error));
+      }
+    },
+  };
+
+  const stopApp = {
+    name: "stop_app",
+    label: "停止应用",
+    description: STOP_DESCRIPTION,
+    parameters: Type.Object({ app: Type.String({ description: "应用 id" }) }),
+    execute: async (_id: string, params: any) => {
+      try {
+        const rec = owned(params.app);
+        apps.stop(rec);
+        return ok(`已停止「${rec.name}」（${rec.id}），目录和设置都留着，之后可以用 start_app 再启动。`);
+      } catch (error) { return fail(errorText(error)); }
+    },
+  };
+
+  const showApp = {
+    name: "show_app",
+    label: "查看应用",
+    description: SHOW_DESCRIPTION,
+    parameters: Type.Object({
+      app: Type.Optional(Type.String({ description: "应用 id；不填列出全部" })),
+      card: Type.Optional(Type.Boolean({ description: "true：把这个应用的卡片发到当前对话，用户点卡片就能打开。要填 app" })),
+    }),
+    execute: async (_id: string, params: any) => {
+      try {
+        if (params.app === undefined || params.app === "") {
+          const all = apps.list().filter((rec) => canManage(rec));
+          if (!all.length) return ok("还没有应用。");
+          return ok(all.map((rec) => `- ${rec.name}（${rec.id}）· ${STATUS_TEXT[rec.status]} · ${addressLine(rec)} · 谁能打开：${whoCanOpen(rec)} · ${autostartLine(rec)}`).join("\n"));
+        }
+        const rec = owned(params.app);
+        if (params.card === true) await router.addItem(assistantId, { kind: "app", appId: rec.id }, place);
+        const stats = apps.statsOf(rec);
+        const runningFor = rec.status === "running" ? `这次运行了 ${Math.max(0, Math.round((Date.now() - Date.parse(rec.since)) / 60_000))} 分钟` : `${STATUS_TEXT[rec.status]}（${rec.since}）`;
+        const out = apps.logs(rec.id).slice(-50).map((line) => line.text).join("\n");
+        return ok([
+          `${rec.name}（${rec.id}）：${rec.summary}`,
+          `状态：${STATUS_TEXT[rec.status]}，${runningFor}`,
+          `数据：${statsText(rec, stats, runtime.settings.settings.general.timezone)}`,
+          `目录：${rec.dir}`,
+          `启动命令：${rec.command ?? "（静态网页，直接提供目录里的文件）"}`,
+          `地址：${addressLine(rec)}，谁能打开：${whoCanOpen(rec)}`,
+          `随 Hob 启动：${autostartText(rec)}`,
+          `最近输出：\n${out || "（没有输出）"}`,
+          ...(params.card === true ? ["这个应用的卡片已经发到这个对话。"] : []),
+        ].join("\n"));
+      } catch (error) { return fail(errorText(error)); }
+    },
+  };
+
+  const setIconTool = {
+    name: "set_app_icon",
+    label: "换应用图标",
+    description: SET_ICON_DESCRIPTION,
+    parameters: Type.Object({
+      app: Type.String({ description: "应用 id" }),
+      icon: Type.String({ description: ICON_DESCRIPTION }),
+    }),
+    execute: async (_id: string, params: any) => {
+      try {
+        const rec = owned(params.app);
+        applyIcon(rec, iconArg(rec, params.icon));
+        return ok(`已换「${rec.name}」（${rec.id}）的图标，应用照常运行。`);
+      } catch (error) { return fail(errorText(error)); }
+    },
+  };
+
+  const deleteApp = {
+    name: "delete_app",
+    label: "删除应用",
+    description: DELETE_DESCRIPTION,
+    parameters: Type.Object({ app: Type.String({ description: "应用 id" }) }),
+    execute: async (_id: string, params: any) => {
+      try {
+        const rec = owned(params.app);
+        apps.remove(rec);
+        return ok(`已删除「${rec.name}」（${rec.id}）。它从列表里消失，地址打不开了，目录里的文件留着。`);
+      } catch (error) { return fail(errorText(error)); }
+    },
+  };
+
+  return [startApp, stopApp, showApp, setIconTool, deleteApp].map((tool) => tool as unknown as ToolDefinition<any, any>);
+}
+
+/**
+ * show_app 的一行数据（给模型看）：访问、请求、出错、最近一次访问、7 天重启。只写事实，不加评价。
+ * 后台应用没有网页，也就没有访问和请求。
+ */
+function statsText(rec: AppRecord, stats: AppStats, timezone: string): string {
+  const parts: string[] = [];
+  if (rec.web) {
+    parts.push(stats.week.visits
+      ? `最近 7 天 ${stats.week.visits} 次访问、${stats.week.visitors} 个人，今天 ${stats.today.visits} 次`
+      : "还没有人访问");
+    if (stats.lastVisitAt) parts.push(`最近一次访问 ${agoText(timezone, new Date(stats.lastVisitAt))}`);
+    if (stats.month.requests) parts.push(stats.month.errors ? `30 天里请求 ${stats.month.requests} 次，出错 ${stats.month.errors} 次` : `30 天里请求 ${stats.month.requests} 次`);
+  }
+  parts.push(`7 天里重启过 ${stats.restartsWeek} 次`);
+  return parts.join("；");
+}
+
+/** 换成 key 或 public 要用户确认：一张选择卡，选 A 才改；卡片答完之前应用照旧。 */
+async function askAccess(runtime: HobRuntime, rec: AppRecord, assistantId: string, place: Place | undefined, access: AppAccess): Promise<void> {
+  const open = access === "public";
+  const approval: Approval = {
+    id: newId("q-"),
+    assistantId,
+    title: open ? t("公开应用「{name}」吗？", { name: rec.name }) : t("让有访问密钥的人打开「{name}」吗？", { name: rec.name }),
+    detail: open
+      ? t("公开以后，拿到地址的人都能打开，不用登录，所以应用里不要有你不想给别人看的东西。你选之前它还是只有登录的用户能打开。")
+      : t("有访问密钥的人不用登录 Hob 就能打开。Hob 会生成一个访问密钥，你把带密钥的链接发给要用的人，没有密钥的人打不开；所以应用里不要有你不想给他们看的东西。你选之前它还是只有登录的用户能打开。"),
+    options: [
+      { key: "A", label: open ? t("公开") : t("生成访问密钥") },
+      { key: "B", label: open ? t("先不公开") : t("先不用") },
+    ],
+    source: "router",
+    status: "pending",
+    createdAt: new Date().toISOString(),
+    app: { id: rec.id, access },
+    ...(place?.groupId ? { groupId: place.groupId } : {}),
+    ...(place?.topicId ? { topicId: place.topicId } : {}),
+  };
+  runtime.store.saveApproval(approval);
+  await runtime.router.addItem(assistantId, { kind: "question", approvalId: approval.id }, place);
+  runtime.bus.emit({ type: "approval", approval });
+}
+
+/**
+ * 应用里 tools.xxx() 能调的工具：和定时检查脚本一样的一批（助手能用的），加上 $notify 和 $handoff。
+ * 应用停掉或删掉，令牌作废（AppHost 负责）。
+ */
+export async function appScriptTools(runtime: HobRuntime, app: AppRecord): Promise<ScriptTool[]> {
+  const builtin = buildRouterTools(runtime, app.assistantId, app.place, app.dir);
+  const reserved = new Set(builtin.map((tool) => tool.name));
+  const plugins = pluginToolsForAssistant(runtime.plugins, app.assistantId, reserved);
+  for (const tool of plugins) reserved.add(tool.name);
+  const commands = pluginCommandToolsForAssistant(runtime.plugins, app.assistantId, reserved);
+  const knowledge = !!(await boundKnowledge(runtime, app.assistantId)).length;
+  const relay = (name: string, handoff: boolean): ScriptTool => ({
+    name,
+    label: name,
+    description: handoff ? "把一句话交给助手处理" : "把一句话发到对话提醒用户",
+    parameters: Type.Object({ text: Type.String() }),
+    execute: async (_id: string, params: any) => {
+      runtime.apps.relay(app.id, String(params.text ?? ""), handoff);
+      return ok("已收到");
+    },
+  }) as unknown as ScriptTool;
+  return [...scriptToolList(builtin, knowledge, plugins, commands), relay("$notify", false), relay("$handoff", true)];
+}

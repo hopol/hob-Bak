@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
   knowledge: { category: "all", q: "", kind: "", assistantId: "", entries: [{ id: "k-1", name: "测试文档.md", kind: "markdown", path: "/mock/test.md", size: 100, updatedAt: "2026-01-01T00:00:00Z", collections: [] }], collections: [], loading: false, hasMore: false, error: null },
 }));
 vi.mock("./store.ts", () => ({
+  panelLogin: () => null, finishLoginDesktop: vi.fn(), closeLoginDesktop: vi.fn(),
   loadDesktopWidth: () => undefined,
   saveDesktopWidth: vi.fn(),
   loadSideWidth: () => undefined,
@@ -21,14 +22,14 @@ vi.mock("./store.ts", () => ({
   fetchFileMeta: vi.fn(), setNotice: vi.fn(), togglePreviewFull: vi.fn(),
   clearNotice: vi.fn(), start: vi.fn(), tick: vi.fn(), openKnowledge: vi.fn(), closeKnowledge: vi.fn(), jumpToItem: vi.fn(), loadKnowledge: vi.fn(), openFilePreview: vi.fn(), openJob: vi.fn(), setKnowledgeFilter: vi.fn(),
 }));
-vi.mock("./components/Sidebar.tsx", () => ({ Sidebar: () => <aside className="side" /> }));
+vi.mock("./components/Sidebar.tsx", () => ({ Sidebar: () => <aside className="side" />, Rail: () => <nav className="rail" /> }));
 vi.mock("./components/Chat.tsx", () => ({ Chat: () => <main className="chat"><input defaultValue="草稿" /></main>, ChatPage: () => null }));
 vi.mock("./components/CommandPalette.tsx", () => ({ CommandPalette: () => null }));
 vi.mock("./components/Panel.tsx", () => ({ Panel: () => <div>右栏</div> }));
 vi.mock("./components/JobDetail.tsx", () => ({ JobOverlay: () => <div className="jd-embedded">任务详情</div> }));
 vi.mock("./components/AssistantMenu.tsx", () => ({ AssistantMenu: () => null }));
 vi.mock("./components/Login.tsx", () => ({ Login: () => null }));
-vi.mock("./components/Mobile.tsx", () => ({ MobileList: () => null, Sheet: () => null }));
+vi.mock("./components/Mobile.tsx", () => ({ MobileRoot: () => null, Sheet: () => null }));
 vi.mock("./components/Settings.tsx", () => ({ SettingsPage: () => null }));
 vi.mock("./components/Markdown.tsx", () => ({ Markdown: () => null }));
 vi.mock("./pwa.ts", () => ({ applyUpdate: vi.fn() }));

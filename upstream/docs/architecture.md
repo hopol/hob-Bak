@@ -22,7 +22,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 ## 进程和底座
 
 - 单个 Node 22 进程：`server/`（Hono + WebSocket 实时事件，连不上时退回 SSE）+ `web/`（Vite + React，构建后由 server 静态托管）。入口是 `server/src/boot.ts`。
-- 底座是 pi SDK `@earendil-works/pi-coding-agent@1.5.2`（引擎），在进程内 `createAgentSession`。界面、提示词、错误信息里不出现 pi：用户不需要知道它。
+- 底座是 pi SDK `@earendil-works/pi-coding-agent@1.7.0`（引擎），在进程内 `createAgentSession`。界面、提示词、错误信息里不出现 pi：用户不需要知道它。
   - 服务商和凭据全归 Hob 自己管：引擎目录是 `HOB_HOME/system/engine`（`authPath` 在这里，模型配置 `modelsPath` 是 `HOB_HOME/system/engine/models.json`），不读不写任何别的工具的配置。
   - Hob 为每个 Router 和 Worker 会话显式设置 `cacheWarming: "streaming"`。1.5.1 的默认值改为 `idle`，只对模型声明了 prompt cache 生命周期且预计节省达到阈值的请求生效；Hob 同时维护许多可独立空闲的会话，idle 会在两轮之间额外发刷新请求，因此保留升级前只在活动运行期间预热的行为。
   - 启动时和每次服务商变动，把设置里的服务商套进引擎：内置服务商 `setRuntimeApiKey` / `removeRuntimeApiKey`，兼容接口 `registerProvider` / `unregisterProvider`。
@@ -47,11 +47,12 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 | 变量 | 启动时怎么处理 | 为什么 |
 |---|---|---|
 | `PI_CODING_AGENT_DIR` | 强制改成 `HOB_HOME/system/engine` | 引擎的 bin（rg / fd）、凭据、资源都在这里；否则会往用户自己的目录里下载和写文件 |
-| `PI_MEMORY_DIR` | 强制改成 `HOB_HOME/system/memory` | 本地记忆插件在模块加载时就读它；`createRuntime` 也会再指一次 |
-| `LORE_HOME` | 强制改成 `HOB_HOME/system/lore` | Lore 插件读写自己的连接配置 |
+| `PI_MEMORY_DIR` | 强制改成 `HOB_HOME/system/memory` | 本地记忆适配器由 `memoryRegistry.applyBootEnv` 写入；插件在模块加载时就读它 |
+| `LORE_HOME` | 强制改成 `HOB_HOME/system/lore` | Lore 适配器读写自己的连接配置 |
 | `LORE_BASE_URL`、`LORE_API_TOKEN`、`API_TOKEN`、`LORE_CLIENT_TYPE`、`LORE_SKILLS_ENABLED` | 删掉 | 从 shell 继承的可能是用户别的客户端；Hob 只用自己的配置，也免得任务里的 bash 读到用户的 Token |
+| `KIOKU_SERVER_URL`、`KIOKU_API_KEY`、`KIOKU_API_KEY_FILE`、`KIOKU_CONFIG_DIR` | 删掉（保留 `HOB_KIOKU_*` 供 Hob 部署态使用；任务/浏览器的子进程 shell 再经 `memoryRegistry.scrubShellEnv` 清洗 `HOB_KIOKU_*`） | 防止继承用户本机 Kioku 客户端凭据，同时避免子进程命令读到 Hob 部署密钥 |
 | `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`XAI_API_KEY`、`GROQ_API_KEY`、`MISTRAL_API_KEY`、`CLAUDECODE`、`CLAUDE_CODE_*` | 删掉（`CLAUDE_CODE_` 按前缀删） | 从启动终端继承的是用户别的客户端的模型凭据，任务里跑的命令能直接读到；Hob 的服务商 Key 只来自自己的 `secrets.json`，删掉后模型列表、服务商、任务都照常 |
-| `HOB_LOCAL_PI_DIR`、`HOB_LOCAL_LORE_HOME` | 记下原值（原 `PI_CODING_AGENT_DIR` / `LORE_HOME`，没设就是 `~/.pi/agent` 和 `~/.lore`；用户自己设了这两个就尊重） | 「从本机导入」要读的目录，只记路径、不记密钥 |
+| `HOB_LOCAL_PI_DIR`、`HOB_LOCAL_KIOKU_CONFIG_DIR`、`HOB_LOCAL_LORE_HOME` | 记下原值（原 `PI_CODING_AGENT_DIR` / `KIOKU_CONFIG_DIR` / `LORE_HOME`，没设就是 `~/.pi/agent`、`~/.config/kioku` 和 `~/.lore`；用户自己设了就尊重） | 「从本机导入」要读的目录，只记路径、不记密钥 |
 
 结果：任务里跑 pi 命令用的是 Hob 的引擎目录，子进程继承的是 Hob 的变量，没有任何外部客户端的凭据。
 - 数据目录 `HOB_HOME`（默认 `~/.hob`），按归属放：系统的东西在 `system/`，能重建的在 `cache/`，助手自己的东西在 `assistants/<id>/`。全部是 JSON / JSONL 文件，原子写（写临时文件再 rename）：
@@ -61,14 +62,18 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
   layout.json                {"version": 2}：有它说明已经是这个布局（迁移最后一步才写）
   rules.json                 全局规则 Rule[]（首次启动或升级时初始化；空数组保留）
   system/                    配置、凭据和引擎内部状态：/api/files 和读文件工具整个挡住
-    config.json              启动项：端口、host、密码哈希、cookie 签名密钥（0600）
+    config.json              启动项：端口、host、密码哈希、cookie 签名密钥、apps（应用端口、地址、同源）（0600）
     settings.json            界面可改的设置（主题、时区、网络代理、不走代理的地址、关于你、服务商、模型、并发、卡住判定、推送邮箱），带 revision，写入走 CAS
     secrets.json             密钥（0600，原子写），接口只写不读回：provider:<id>、imageApiKey
     push.json                Web Push：VAPID 密钥 + 订阅设备（0600，原子写）
     proactive.json           主动联系：上次看过的时间、列过的条目和它们的指纹、今天真的说了几次、安静时段推迟的跟进投递
+    background-usage.jsonl   后台功能单独调模型的用量：一行一次调用，带来源（推荐提问 / 首页推荐 / 话题起名 / 头像标志物）、助手、服务商、模型和 token
+    suggestions.json        推荐提问：各助手主对话/话题/群的最近一轮那几句，重启后读回来
+    home-suggestions.json   首页推荐：从事实清单和最近对话里想出来的胶囊，材料的指纹和结果
     seeded.json              首次启动建过的内置内容（devTeam: true = 敏捷团队已建）
     engine/                  引擎目录：auth.json、models.json、bin（rg / fd）、资源；旧 mcp.json 迁移后保留为 mcp.json.bak
     plugins.json             已装插件、来源、开关、助手范围、工具开关和非敏感配置
+    kioku/                   Kioku 连接（config.json，格式 { base_url, api_key, server_profile? }，0700/0600 原子写）与 migrated-local.json（本地记忆迁入幂等记录）
     lore/                    Lore 连接（config.json，格式 { base_url, api_token }，0600、原子写）
     memory/                  本地记忆（捆绑的本地记忆插件）
     moves.json               v1 → v2 迁移记下的「旧路径 → 新路径」；会话里的老路径按最长前缀解析
@@ -102,6 +107,9 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
     skills/                  本助手的技能（含 .history/、.archive/、skills.json），各话题共用
     spill/                   主对话/单聊里大工具结果的全文
     approvals.json           这个助手提的审批 Approval[]（含主对话、群和助手话题）
+    apps.json                这个助手的应用 AppRecord[]（名字、目录、命令、谁能打开、访问密钥、所在会话 place、要不要随 Hob 启动、运行意图、用户或助手设过的图标）；进程输出只在内存里
+    app-icons/<应用 id>.<扩展名>  用户在界面上传的，或者助手交给 Hob 的那张图标（Hob 自己发这张图，不写进应用目录；用了默认或删掉应用时一起删）
+    app-stats/<应用 id>.json  这个应用的访问和重启数据 AppDayStats[]（按天分桶，留 30 天；每分钟写一次）
     routines.json            这个助手的定时定义 Routine[]（topicId 指定到主对话或某个助手话题）
     routines/<rid>/          定时检查脚本的工作目录
     jobs/<jobId>/            这个助手的任务
@@ -169,6 +177,45 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 - **Routine（定时）**：cron 表达式或具体时间（`croner` 库），带 `groupId`（群综合或群话题）、`topicId`（助手话题）和 `pausedBy?: "topicClosed"`（见下文“定时”）。定时任务保存「要做的事」是谁写的（`instructionBy`：`"user"` 或助手 id）；到点时区分标明。
 - **Draft（新助手草稿）**：提议创建助手时生成，可带 `cwd` 与 `topics?: boolean`（建成多话题助手）。点"创建"才真正建助手，在新助手对话开头写一行"X月X日 由 X 创建"。
 
+## 应用（`apps.ts`、`apps-serve.ts`、`apps-tools.ts`）
+
+助手替用户挂着的后台程序（一直在跑，带网页或不带）。它和定时、任务的分工见 `.scratch/v2/design-apps.md` 第一节：要一直开着才能做成的才是应用。
+
+- **运行**：`AppHost`（`runtime.apps`）用 `bash -c <command>` 在应用目录里起进程，环境里有 `PORT`（Hob 分配的空闲端口，程序监听 `127.0.0.1:$PORT`），以及和定时检查脚本一样的工具桥（`HOB_TOOLS_URL` 加一个只属于这次运行的令牌）。输出保留最近 500 行。没有命令、只有 `index.html` 的静态网页，不起进程，由 Hob 直接提供目录里的文件。
+- **守护**：进程退出就重启，2 秒、10 秒、60 秒退避（每次退出后等的时间）；10 分钟内第 4 次退出就停在「出错」，并以 `[hob-event]` 送到应用所在的会话（带最后 20 行输出）。`AppRecord.running` 记着用户想要它跑；关机杀掉子进程但不改这个意图。
+- **归属**（`AppRecord.place`，`AppSummary.place`）：应用记着创建它的会话，和任务一样——`{}` 是助手的主对话，`{ topicId }` 是助手话题，`{ groupId }` 是群或群话题；卡片、`$notify` / `$handoff` 和出错事件都回到那里。右栏的「应用」页签按它分：助手主对话只列 `place` 为空的，话题只列 `place.topicId` 是它的，群列 `place.groupId` 是这个群的（综合连它的话题一起，每行带助手名）；没有应用时不出现页签。应用页（全部应用）每行写它在哪：助手名，话题里的加「· 话题名」，群里的写群名；左栏可以按助手筛（列出它的全部应用，含话题里的），也可以按群筛。群归档时（连它的话题一起），在里面建的应用归回建它的那个助手的主对话（`place` 清空、写盘、推 `app` 事件），照常运行；助手话题只会关闭、可以重新打开，应用留在话题里。
+- **自动启动**（`AppRecord.autostart`，默认 `true`，旧记录没写时当作 `true`）：Hob 启动时只拉起 `running && autostart` 的应用；`autostart` 为假的记成「已停止」（`running` 置假并写盘），不算出错、不发事件，要用时在应用页点「启动」。用户在应用页切「Hob 启动时自动运行」（`PUT /api/apps/:id/autostart`），助手在 `start_app` 里填 `autostart`（不填时新建的用默认值，已有的保持原样）。出错后的自动重启（退避那一套）和它无关。
+- **图标**（`app-icon.ts`，`AppSummary.icon`）：服务端算好，列表、打开的应用、对话里的卡片、右栏和首页都用它。顺序是用户或助手设过的（`AppRecord.icon`，`AppIconChoice`：一个预设，或者一张图片；`by` 记着谁设的）> 带网页的应用自己的图标 > 通用的「应用」预设。预设放在 `shared/app-icons.ts`（前后端共用）：30 个名字各对应一幅 24×24 的线条画（线宽和圆角跟 `web/src/icons.tsx` 一样，白色线条），底色从 8 个预设色里取，没指定时按应用 id 挑一个（`appIconTint`，同一个应用每次都一样）。自己带的图标按这个顺序找：应用目录里 `index.html` 的 `<link rel="apple-touch-icon">` / `<link rel="icon">` 指的文件、`manifest` 里 `sizes` 最大的那张（src 按 manifest 自己的目录算）、根目录的 `apple-touch-icon.png` / `favicon.png` / `favicon.svg` / `favicon.ico`。只认应用目录里的文件，路径按 `serveStatic` 的规矩检查、不许跑出目录；带后端（`command`）的应用读不到它运行时的页面，跳过这一步，不去请求它的端口。图片由 Hob 从 `GET /api/apps/:id/icon` 发（登录后才能取，`cache-control: private, max-age=31536000, immutable`），地址里带 `?v=<mtime>-<size>`，文件变了地址跟着变。用户上传的图、以及助手把 `generate_image` 生成的那张交过来的图都存在 `assistants/<id>/app-icons/`（后者复制进来，不引用原路径），不写进应用目录。
+- **记录**：`assistants/<id>/apps.json`，只存元数据和意图。应用 id 全局唯一，小写字母、数字和连字符，≤63 字符，由名字推出，推不出来随机一个。老记录的 `public: true` 读进来记成 `access: "public"`，其余 `"private"`，下次保存就是新格式。
+- **谁能打开**（`AppRecord.access`，`AppSummary.web.access` 同步）：三档。`private` 只有登录 Hob 的用户能打开；`key` 有访问密钥的人能打开；`public` 任何拿到地址的人都能打开。访问密钥（`AppRecord.key`，`randomBytes(24)` 的 base64url）在换成 `key` 时生成，换回别的档位留着，再换回来发出去的链接照样能用；「换一个密钥」让旧链接和已进来的访客全部失效。密钥不进 `AppSummary`、事件、工具返回和日志（模型的上下文会发给模型服务商），只有登录的用户从 `GET /api/apps/:id/key` 拿。
+- **访问数据**（`app-stats.ts`）：转发给应用的请求记一次请求数，应用回 5xx 或者连不上记一次出错。打开页面的请求（GET，且带 `Sec-Fetch-Dest: document`；没有这个头时看 `Accept` 里有没有 `text/html`）记一次访问；页面里的接口、图片、脚本只算请求。访客按浏览器算：第一次来时 Hob 种一个 `hob-app-vid`（随机值，一年有效，Path 和 `hob-app-<id>` 一样，转发时和 `hob-app-*` 一起在两个方向剥掉），只存它的哈希，不存 IP 和 User-Agent；登录了 Hob 的用户也算一个访客。按设置时区分天存在 `assistants/<id>/app-stats/<应用 id>.json`：每天一个桶（`visits`、`requests`、`errors`、`restarts`、访客哈希（每天最多 5000 个，满了只加次数）和这一天最后一次访问的时间），留 30 天，更早的丢掉；内存里攒着每分钟写一次，Hob 正常退出时再写一次，删除应用时文件一起删。重启次数也记在这里，按天。
+  - `GET /api/apps/:id/stats`（`AppStats`）：今天、最近 7 天、最近 30 天的访问次数、访问人数（按访客哈希跨天去重）、请求数和出错数，最近一次访问，最近 14 天每天的访问次数，7 天重启次数。
+  - `AppSummary.visitsToday` 只在今天有访问时带，列表每行写「今天 N 次访问」；`show_app` 的返回里有一行数据（访问、人数、今天、请求、出错、最近一次访问、7 天重启）。运行了多久用 `since` 算，不另算在线占比。
+- **工具**（助手和任务开着执行命令时有）：`start_app`（新建或按新参数重启，第一次启动在对话里落一张 `app` 卡片；重启不发，返回里如实写没发；可选参数 `icon` 设图标，填预设的名字或一张图片的路径）、`stop_app`、`show_app`（`card: true` 时把这个应用的卡片发到当前对话，用来在别的对话里给用户看已有的应用）、`set_app_icon`（换已有应用的图标，不重启；会换掉用户在界面上选的）、`delete_app`。`icon` 的图片可以是应用目录里的相对路径，也可以是 `generate_image` 刚生成的那张（它的绝对路径，落在 `assistants/<id>/files/images/` 里才认，按真实路径检查、跑出去的不认），后者复制进应用数据。`start_app` 重启时不覆盖用户在界面上设过的图标。目录按 `validateWorkspaceCwd` 检查（不能是数据目录或它的上级）。`access` 换成 `key` 或 `public` 不直接改，发一张选择卡（`Approval.app` 记着要换成的档位），卡上写清给谁看（有访问密钥的人 / 任何拿到地址的人），用户选了才改；换回 `private` 不用确认。工具返回写现在谁能打开，`key` 时说带密钥的链接在 Hob 的应用页复制。
+- **应用发来的消息**：应用里 `tools.$notify(text)` 落一行提醒（前面标上应用名），`tools.$handoff(text)` 作为 `[hob-event]` 交给助手。同一句 10 分钟内只送一次，每个应用每小时最多 20 条，超了落一行说明。
+- **地址**（`config.json` 的 `apps`，环境变量 `HOB_APPS_PORT`（数字或 `off`）、`HOB_APPS_URL`、`HOB_APPS_SAME_ORIGIN=1` 优先）：
+  - 默认独立端口：Hob 端口 + 1（`sameOrigin` 时应用走 Hob 自己的地址，`port` 不写就不开），`http://<打开 Hob 的主机名>:<端口>/<id>/`；
+  - `apps.url` 固定地址：应用在它下面按 `/<id>/` 分；带 `{app}` 的（如 `https://{app}-apps.example.com`）每个应用一个子域名，id 从主机名第一段按模板前后缀取出；
+  - `sameOrigin: true`：应用放在 Hob 的 `/apps/<id>/` 下（不隔离，设置页要写明）。
+  - 启动时检查：`apps.url` 不是 http(s)、`{app}` 不在主机名第一段、应用端口和 Hob 端口相同，都不启动并报出原因；应用端口被占用时 Hob 照常启动，应用标成不可用（`AppSummary.unavailable`）。
+  - 反代后面（请求带 `X-Forwarded-Proto: https`）又没配 `apps.url` 时不猜地址，地址处和 `start_app` 的返回都说明怎么配。
+- **请求分流**（`appsResponse`，两个端口共用）：Host 对得上 `apps.url` 的归应用；应用端口上其余请求按 `/<id>/`；Hob 端口上只有 sameOrigin 的 `/apps/<id>/` 和 `/apps-auth` 归应用，其余是 Hob 的。应用的主机名上不提供 Hob 的页面和接口。应用页面里写了从根算起的地址（`fetch("/api/data")`）时，请求会跑出 `/<id>/`：这类请求按 Referer 认出是哪个应用的页面，307 带回它的前缀下（方法和请求体不变，登录在那里照常检查）。子域名方式没有前缀，不受影响；同源方式下根路径是 Hob 自己的，带不回去。
+- **隔离（代码挡住的）**：转发前删掉请求里 Hob 的 cookie（`hob`、`hob-app-<id>` 和访问密钥的 `hob-app-key-<id>`），程序设的这几类 Set-Cookie 也删掉；私有应用的登录走一次跳转握手：应用源上没登录的跳到 Hob 的 `/apps-auth?app=…&next=…`，Hob 已登录就发 60 秒、只能用一次、绑定应用的令牌，跳到应用源的 `/.hob/auth`，换成自己的 `hob-app-<id>` cookie（签名、带过期）再跳回原页面；没登录 Hob 的先去 `/?next=…` 登录，登录页登录后回到握手。`/.hob/ping` 不要登录，允许 Hob 的源跨源读。
+- **访问密钥**（`key` 档位的应用，在 `allowed` 那一档之外多一条路）：
+  - **带密钥的链接**：地址带上 `?hob_key=<密钥>`（原来就有查询参数时跟在后面）。对得上就种一个这个应用自己的 cookie（`hob-app-key-<id>`，值是 HMAC(cookieSecret, 应用 id + 密钥)，HttpOnly、SameSite=Lax，https 时带 Secure，30 天；Path 按方式取：独立端口和另一个域名 `/<id>/`，子域名 `/`，同源 `/apps/<id>/`），再 302 回同一个地址并去掉 `hob_key`。换了密钥 HMAC 就对不上，旧 cookie 自然失效。对不上、或者应用不是 `key` 档位，也先去掉 `hob_key` 再走：应用程序收不到这个参数。
+  - **填密钥**：没有有效 cookie 也没登录 Hob 的人，Hob 直接回一页填密钥的网页（`GET /.hob/key`，照登录页的样子，不引外部资源，不跳 Hob 的登录页）：应用名、一个输入框一个按钮，表单 POST 到 `<应用地址>/.hob/key`，对了种 cookie、跳回原来的页面（`next` 只认应用自己源上的地址），错了回到这一页写「密钥不对」。比较用 `timingSafeEqual`；同一个 IP 对同一个应用 10 分钟内错 10 次就回 429（过了反代按 `X-Forwarded-For` 分桶）。登录了 Hob 的用户照握手进来，不用填密钥：应用源先跳 Hob 的 `/apps-auth`，没登录的人由它跳回应用的 `/.hob/key`（Hob 的地址还不知道时应用源直接跳过去）。
+  - `/.hob/key` 不转给应用；不是 `key` 档位的应用没有这一页。
+- **Origin 检查**：Hob 的改动类 `/api` 请求和 WebSocket 握手，Origin 的主机不是 Hob 自己的（Host，或反代带的 `X-Forwarded-Host`）就 403；GET 不管。Vite 开发代理同样转发 `X-Forwarded-Host`。
+- **界面**（`web/src/components/Apps.tsx`、`AppsSettings.tsx`，地址的显示和能不能嵌在 `web/src/app-url.ts`）：`GET /api/apps`、`GET /api/apps/settings`（`AppsSettings`：现在的方式、端口、对外地址、探测地址、算不出地址或端口没打开的原因）、`/api/apps/:id/log`、`/api/apps/:id/stats`，`POST /api/apps/:id/{start,stop,restart}`，`PUT /api/apps/:id/access`（body `{ access }`，用户在界面上自己改，不用确认卡），`GET /api/apps/:id/key`（`{ key, url }`，url 是带密钥的完整链接，只有登录的用户能调），`POST /api/apps/:id/key/reset`，`PUT /api/apps/:id/autostart`，`DELETE /api/apps/:id`；应用有变化推 `app` 事件，删掉推 `app_removed`。
+  - 图标：`GET /api/apps/:id/icon` 是那张图片（地址由 `AppSummary.icon.url` 给）；`POST /api/apps/:id/icon` 是「换图标」用的，表单里 `kind` 是 `preset`（`name` 一个预设的名字、`color` 底色，认不出来时按应用 id 挑）、`image`（`file` 一张图，2 MB 以内，只收 PNG / JPG / WebP / GIF / SVG / AVIF）或 `default`（用默认）。用户设的记成 `by: "user"`，助手在 `start_app` 里填的 `icon` 不会覆盖它（`set_app_icon` 是明确要换，会换掉）。
+  - 打开的应用里「谁能打开」是三段（只有我 / 有密钥的人 / 任何人）；选「有密钥的人」时下面多一组：复制带密钥的链接（复制后提示已复制）、密钥本身（等宽字、默认打码、点眼睛显示）、换一个密钥（先确认发出去的链接都会失效）。应用列表和对话里的应用卡上，「公开」和「凭密钥」都有标记。
+  - 打开的应用最上面一行是「图标」（现在的图标和「换图标」），弹层里是预设图标网格（每个都画成最终的样子）、一行底色、上传一张图片和「用默认」；应用列表、右栏、首页应用模块和对话里的应用卡都用同一个小方块（`web/src/components/AppIcon.tsx`）：图片 `object-fit: cover` 填满圆角，预设是白色线条画在带色的方块上。
+  - 应用列表（`#/apps`）、打开的应用、对话里的 `app` 卡片和助手资料欄的「应用」都用 `AppSummary.url` 显示和打开，不再写死 `/apps/<id>/`。
+  - 地址打不开（`unavailable`，或者打开列表／设置页时探 `/.hob/ping` 探不通）时不放一个点了打不开的链接，也不嵌 iframe：按钮换成「地址打不开」，点了去设置 → 应用。
+  - 嵌着打开时 iframe 带 `allow-scripts allow-forms allow-same-origin`：私有应用要用自己的 cookie 和 localStorage。应用地址和 Hob 不在同一个站点（主机名最后两段不同）时不嵌，改成新窗口打开，跳站的 iframe 里的 cookie 会被浏览器当第三方 cookie 拦掉。
+  - 设置 → 应用只显示，不能改：现在的方式、应用端口、对外地址、探测结果和探不通时的可能原因，四种方式各一段 `config.json`，Caddy 和 nginx 各一段反代样例；同源方式一直显示那句提醒。
+  - 打开的应用在地址和输出之间有一组「数据」（浅灰圆角底色，小标题灰字）：今天 / 7 天 / 30 天三列写访问次数和人数，下面一行小字写最近一次访问、请求数和出错数（出错为 0 时不写）、这次运行了多久、7 天重启次数，再下面是一条手写的 14 天访问柱状图（CSS，不加图表库）。没有数据时不画柱子，写「还没有人访问过」；没有网页的应用只显示运行数据。
+
 ## 归档助手
 
 助手可以收起，也可以归档（`POST /api/assistants/:id/archive`）。归档不往主助手转任何东西。
@@ -185,7 +232,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 - **多话题助手会话隔离与生命周期（`server/src/assistant-topics.ts`）**：
   - 单会话助手在设置里调用 `POST /api/assistants/:id/topic-mode` 单向转为多话题（无损、幂等，主助手拒绝）：原 `router.jsonl` 直接成为主对话并在末尾追加分隔提示「已开启多话题，这里是主对话」后释放会话句柄；`PATCH /api/assistants/:id` 忽略 `topics` 字段。
   - 每个助手话题使用独立的 `assistants/<id>/topics/<tid>/router.jsonl`、`state.json`、`todos.json`、`rule-overrides.json` 和 `spill/`，上下文、未读、待办和流式与主对话及其他话题互不干扰。
-  - 创建话题未填标题时，首句生成临时标题并标 `nameAuto: true`，发第一条消息后后台用轻量模型生成不超过 12 字的标题（仅当仍为 `nameAuto` 时替换，用户或助手改名后清除 `nameAuto`）。
+  - 创建话题未填标题时，首句生成临时标题并标 `nameAuto: true`，发第一条消息后后台用轻量模型生成不超过 12 字的标题（仅当仍为 `nameAuto` 时替换，用户或助手改名后清除 `nameAuto`）；开关是 设置 → 后台功能 → 话题自动起名，关着时不调模型。
   - 关闭话题后拒绝发消息（HTTP 400），同时暂停名下启用中的定时任务、清空话题待办，并把关闭结论通过 `router.remember` 写入主对话上下文（不触发主对话新一轮）。已关闭的助手话题收到任务结果、提问卡答案、转交结果或群话题结论时，由 `reopenForResult` 自动重开（并发共享同一次重开）并在时间线落一行说明后再投递事件。
 
 - 会话最后一轮结束满 6 小时、当前上下文超过 150,000 token，且这份会话没有正在回复的回合、进行中的任务、转交或待答问题时，Router 会调用引擎的 `session.compact()` 整理一次。6 小时和 150,000 是代码常量，不进入设置；正在做事的会话不因这条规则压缩，引擎原有的接近窗口上限的自动压缩仍照常工作。
@@ -226,6 +273,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 | `send_file(path)` | 把文件作为文件卡片发到对话；相对路径以当前工作目录为准。页面只读得到 Hob 自己的目录和任务工作目录，范围外的文件先复制到 `assistants/<id>/files/sent/` 再发；密钥类文件照样拒绝 |
 | `generate_image(prompt, size?, refs?)` | 配置图像生成且助手能力开启时可直接生图，结果自动显示在对话 |
 | `show_page(title, summary, html)` | 助手写正文 HTML 片段，Hob 套上自带样式（亮暗跟随）和离线 CSP 存为单页，发页面卡后结束本轮；对话生成时通过实时事件展示草稿（助手话题带 `topicId`）；群会话不注册；通用设置可关闭 |
+| `start_app(name, summary, dir, command?, web?, access?, autostart?, app?)` / `stop_app(app)` / `show_app(app?, card?)` / `delete_app(app)` | 应用：一直替用户跑着的程序（见下文「应用」）。助手和任务开着执行命令时都有；归属记助手和 `Place`，任务里启动的归任务所在的会话。`app` 填已有应用的 id 就是按新参数重启；第一次启动由代码在对话里落一张 `app` 卡片，重启不再发（要在当前对话出卡片用 `show_app` 带 `card`）；`access` 换成 `key` 或 `public` 只发确认卡（`Approval.app`），用户选了才改；`autostart` 是 Hob 重启后要不要自动拉起来（默认要），返回里写明现在随不随 Hob 启动 |
 | `search_history(query, ...)` | 检索单聊/主对话、群/群话题和助手话题（`ConversationRef` 为 `topic`）的历史消息 |
 | `web_search(query, depth?, max?)` / `web_fetch(url, raw?)` | 已启用联网搜索时可直接搜索或读取网页，搜索服务商按设置的优先级使用 |
 
@@ -329,29 +377,66 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
   - 话题重新打开时，只恢复 `!active && pausedBy === "topicClosed"` 的定时，不覆盖用户手动暂停的项；若用户在话题关闭期间显式修改 `active: false`，会清掉 `pausedBy` 使其重开时不再自动恢复。重开恢复时若所有执行时间均已过去，按 `stopReason: "finished"` 停止。
   - 话题关闭期间到点直接跳过，且拒绝新建、手动启用（`active: true`）或立即运行（`runNow`）。
 
+## 后台功能（`shared/background.ts`、`server/src/background-usage.ts`）
+
+用户没开口、Hob 自己在后台调用模型的功能都归到设置 → 后台功能一处，一行一个开关：动态、主动联系、推荐提问、首页推荐、任务结束提示沉淀技能、话题自动起名、新建助手时选头像标志物、头像自动生成（记忆自动记那一行只跳到记忆设置）。`settings.general.background`（`BackgroundSettings`）存这五个新开关，旧设置缺的字段按开补；旧数据里 `models.suggest === null`（以前用推荐模型兼做开关）迁成推荐提问关，并把当时跟着停的首页推荐、话题起名一起记成关；模型设置里的推荐模型只管用哪个模型。
+
+- **在调用模型之前判断**：`FeedService.runRound`、`ProactiveService.look`、`Router.generateSuggestionsFor`、`HomeSuggestionsService.refresh`、`AssistantTopicsService.autoName`、`AssistantLookManager.writeInBackground`、`assistantJobResultEvent` 的沉淀提示各查自己那一项；关掉以后不排、不起会话、不发请求，不是调了再丢结果。动态关掉时 `runRound` 直接返回，不再出现「这一轮不要发」那种轮次。设置页上手动点「让模型写」或任务详情里手动回顾是用户自己开口，不受这些开关影响。
+- **关掉时已有的结果**：推荐提问和首页推荐清空不显示（切开关时立即清并写回文件，重启后关着也不显示）；动态已经发出去的保留；沉淀提示关掉后结果里不再带那一句。
+- **花费**：`system/background-usage.jsonl` 一行一次单独调用的用量，推荐提问、首页推荐、话题起名、头像标志物写这里；动态每一轮的会话文件（`assistants/<id>/feed/*.jsonl`）算「动态」；主动联系是主对话里带 `proactive` 标记的一轮，按事件标记从对话里分出来。设置里每行右侧写最近 7 天的花费（没有调用就不写），消耗页有「按来源」一节（见下文“消耗”）。
+
 ## 主动联系（`server/src/proactive.ts`）
 
-- **设置**：`settings.general.proactive`（`ProactiveSettings`）：`enabled`、`intervalMinutes`（30 / 60 / 120 / 240 分钟）、`dailyLimit`（1 / 2 / 3 / 5，0 = 不限）、`quietStart` / `quietEnd`。默认开、每小时一次、每天最多 3 次、安静时段 22:00–08:00；旧设置缺这一节时按默认补上，老版本存的 `times` 读的时候丢掉、用默认间隔。设置 → 通知里改，保存后立即重排。
+- **设置**：`settings.general.proactive`（`ProactiveSettings`）：`enabled`、`intervalMinutes`（30 / 60 / 120 / 240 分钟）、`dailyLimit`（1 / 2 / 3 / 5，0 = 不限）、`quietStart` / `quietEnd`。默认开、每小时一次、每天最多 3 次、安静时段 22:00–08:00；旧设置缺这一节时按默认补上，老版本存的 `times` 读的时候丢掉、用默认间隔。设置 → 后台功能 → 主动联系里改（开着时开关下面展开这几项），保存后立即重排。
 - **主动看一眼**：按 `intervalMinutes` 起 cron，整点对齐（30 分钟是每个整点和半点，2 / 4 小时从 0 点起每隔几个小时），按 `general.timezone` 算。范围是所有助手主对话/单聊、进行中的助手话题、群的综合和进行中的群话题。事实清单有六类：没做完的待办（带多久没动）、在等用户回答/确认的卡片和任务（带等了多久）、受阻或失败且用户还没看到的任务、今天和明天要到点的单次定时和跟进、上次主动看之后定时检查命中的、问过用户超过半天没回的对话。每条都带所在对话。清单为空就不调用模型。
   - 这一轮要不要跳过：在安静时段里直接跳过（不推迟、不补送，结束后的第一轮自然把攒下的列出来）；用户最近 15 分钟内在任何对话（单聊、话题、群）里发过消息也跳过，清单里的条目不记成列过，下一轮照样列；当天真的说出了话的次数到了 `dailyLimit`，剩下的轮次不收集、不调用模型。模型回 `NO_REPLY` 或报错的一轮不算次数，按 `general.timezone` 的日历日算。
   - 有新的就作为 `[hob-event]` 送进主助手主对话，模型判断是否值得说、可以回 `NO_REPLY`。列过的条目记一个指纹：状态，加上跨过的时间档（等待和没动分半天 / 一天 / 三天 / 一周，截止分明天 / 今天）。指纹没变的不再列（5 小时变 6 小时不算变），变了才列并写明上次列出时的样子；条目本身不在时（待办做完、卡片答了、任务结束且用户看过了）记录删掉。只要这一轮把它送给了模型就算列过，不管模型最后说没说。
 - **安静时段**：只推迟助手自己设的跟进：到点时若在安静时段内，记一条推迟记录，到安静时段结束再送；同一条已经排着就不重复记。推迟记录持久化在 `system/proactive.json`，启动时补送还没到的和已经到点的。主动看一眼在安静时段内直接跳过；用户自己在界面上设的定时、任务结果和对话里的回复不推迟。
 - **助手自己设的跟进**：用现有单次定时，`instructionBy` 是助手 id、`once: true`；不新增对象。定时列表、对话时间线照旧显示，列表里多一个「跟进」标记。什么时候设由系统提示词讲，代码只按 `instructionBy` 和 `once` 认定。
 
-## 记忆（长期记忆）
+## 首页推荐（`server/src/home-suggestions.ts`）
+
+- **是什么**：首页输入框下面（手机上「有事跟 Hob 说」下面）那排胶囊。先放这里从手上的事里想出来的推荐，再补各助手最近一轮的推荐提问（`AssistantSummary.suggestions`，一个助手一句、最近说过话的在前）；不够也不再按职责拼「帮我看看…」。只有完全新的用户（哪个助手都没说过话）才用主助手的通用例子；凑不满四颗就少放。点一颗就是把那句话原样发给那个助手（进它的主对话），所以每颗都带 `assistantId`。
+- **材料**：主动联系那张事实清单（`collectFacts`，每条带所属助手、在哪个对话、现在什么样），加上各助手主对话和进行中的话题最后 6 句（每句截到 240 字，只看最近 7 天说过的，最多 8 段对话）。清单空、对话也没有可说的，就不调模型、不出推荐，已有的推荐清掉。
+- **生成**：后台每 30 分钟看一次；不看安静时段，也不占主动联系每天说几句话的名额。材料和模型的 ref 一起算指纹，指纹没变不调模型（重启后照样不回退）。用推荐提问那个模型（`followUpPick`；模型只管用哪个，开关是 设置 → 后台功能 → 首页推荐，关着时 `refresh` 不跑、已有推荐清空）。一次纯生成，系统提示词 `HOME_SUGGESTIONS_SYSTEM_PROMPT`（和 `FOLLOW_UP_SYSTEM_PROMPT` 放在一起，同一套道理：为什么短、什么时候不给、不替用户编事实和拍板、用用户的语言；另讲首页的不同：用户还没进任何对话，在看全局，推荐要指向一件具体的事而不是一个领域）。模型回一个 JSON 数组，每项 `{assistantId, text}`；代码挡掉材料里没有的助手、超过 `HOME_MAX_SUGGESTION_WIDTH`（34 显示宽度，约 15 个汉字或 34 个字母；对话里的推荐提问仍是 24）的、重复的，最多留 4 条。
+- **存储和推送**：结果和指纹在 `system/home-suggestions.json`，原子写，启动时读回；换了就推 `home-suggestions` 事件（换整份），bootstrap 里也带 `homeSuggestions`，前端 store 合并。已经归档的助手提出的不再显示。
+- **推荐提问也落盘**：对话里的推荐提问（Router 的 `generateSuggestionsFor`）存在 `system/suggestions.json`，启动时读回；用户发消息、这一轮开始跑照旧清掉，并写回文件。
+
+## 首页动态（`server/src/feed.ts`）
+
+- **设置**：`settings.general.feed`（`FeedSettings`）：`enabled`、`dailyLimit`（3 / 5 / 10）。默认开、每天最多 5 条；旧设置缺这一节时按默认补上。设置 → 后台功能 → 动态里改（开着时开关下面展开条数），保存后立即重排。关掉以后 `runRound` 直接返回，不再跑新的一轮，动态页只剩已经发过的。
+- **存储**：动态本身和用户反应在 `HOB_HOME/feed/posts.jsonl`，一行一条：`id`、`assistantId`、`at`、`text`、可选的链接块、`reaction`（`less`）、`seen`、`chats`。收藏不另存，读 `system/stars.json` 里 `conversation.kind === "feed"` 的条目；`unread` 由 `seen` 反推。每一轮的会话记录在 `assistants/<id>/feed/<时间>.jsonl`，不进对话、不进任务列表。
+- **调度**：和主动联系共用 `general.proactive` 的间隔和安静时段（`server/src/proactive.ts` 的 `intervalCron`、`isQuiet`）。每个最近 7 天和用户说过话的助手每天最多一轮；一次 tick 只让一个助手做一轮，先排最久没轮的，自然错开。当天所有助手一共发满 `dailyLimit` 条就不再跑；安静时段里不跑。轮过的助手记在 `HOB_HOME/feed/state.json`，失败也算一轮，不在同一小时里反复重试。
+- **动态这一轮**：独立后台会话，用这个助手的任务模型（`jobModel`）。系统提示词是票 342 设计 8 的原文，加上助手的身份、职责、用户信息、规则和本地记忆。带给模型的事实由代码整理：用户最近 14 天对这个助手的原话（太长截掉最早的）、这个助手最近 30 条动态和每条的反应（不感兴趣 / 收藏了 / 拿去聊过 / 看过没反应 / 还没看）、现在几点、今天还能发几条。工具只有 `web_search`、`web_fetch` 和 `post_feed`；没有可用的联网搜索时这一轮不跑。
+- **`post_feed`**：`{text, url?}`。链接块的网站名、标题和分享图由代码去取（`og:site_name` / `og:title` / `og:image`，退回 `title` 和域名），取不到就挡下并告诉模型原因；同一个网址 30 天内只发一次；当天发满也挡下。返回「已发出，今天还能发 N 条。」。
+- **用户反应**：`POST /api/feed/:id/reaction {reaction: "less" | null}` 标不感兴趣或撤销；`POST /api/feed/:id/seen {chat?}` 记看过（点「聊聊」时 `chat: true`，下一轮知道这条被拿去聊过）。收藏走现有 `/api/stars`，会话是 `{kind: "feed", id: 发这条的助手}`，`itemId` 是动态 id。反应变化和新动态都推 `feed` 实时事件，打开着的动态页重拉。
+- **对话里的一句**：所有助手的系统提示词里都有 `FEED_LINE`：动态是什么、想多看或少看哪类用 `set_rule` 记规则、整个关掉或改条数去设置里调。
+
+## 记忆（长期记忆，`server/src/memory/`）
 
 记忆是所有助手共用的一份（关于用户的事实、偏好、约定），不属于某个助手；助手的职责写在职责和详细职责里，做事方式放在规则或技能里。
 
-- 设置 → 记忆三选一：**本地记忆**（捆绑 `pi-memory` 0.4.2）/ **Lore**（捆绑 Lore 的 pi 插件正式版）/ **关闭**。两个插件随 Hob 固定版本，绝不安装任何东西，**绝不同时加载**（加载时断言）。
-  - `pi-memory` 在 package.json 钉死版本。
-  - Lore 插件只发在 GitHub Release（`lore-pi.zip`），不在 npm 上。`vendor/lore-pi-extension/` 里放的是某个正式版的原样内容，按路径加载，不手改。换版本用 `npm run update-lore -- <版本号>`（`scripts/update-lore.mjs` 下载那一版的 `lore-pi.zip` 换进来），测试通过后随 Hob 一起发布。当前版本在设置 → 记忆里显示（`GET /api/memory` 的 `lorePlugin`）。
-- 加载方式：Router 和 Worker 会话各开一份 pi 会话时，`PiHost` 用 `DefaultResourceLoader` 只挂当前提供者的那一个插件入口（`noExtensions: true`，用户自己装的扩展一份都不加载），工具放行按插件工具名（`memory_*` / `scratchpad` / `lore_*`）。本地记忆强制 `PI_MEMORY_EXIT_SUMMARY=0`，`memory_search` 在注册前过滤掉（没带 qmd，只会报错）。本地记忆目录是 `HOB_HOME/system/memory`（插件在模块加载时就读 `PI_MEMORY_DIR`，所以 `createRuntime` 在打开任何会话之前把它指好）。
-- 缺省解析：从没选过时，看 Hob 自己的 `HOB_HOME/system/lore/config.json`（启动时 `LORE_HOME` 指到这里，插件读的也是它）——地址和 Token 都有 → Lore，否则本地记忆；选过就按选过的。存在 `settings.json` 的顶层 `memory.provider`。
-- Lore 连接只读写 `HOB_HOME/system/lore/config.json`（0600、原子写、保留不认识的键），不读环境变量、不碰其他 Lore 客户端的配置；函数显式收 `home`。Token 只写不读，接口只报 `tokenConfigured`；换地址不换 Token 时旧 Token 清掉。明文 http 只允许本机 / 局域网 / Tailscale / IPv6 ULA 与 link-local / `.local`，公网必须 https。
-- 选 Lore 但连接没配好 → 接口 400（fail-closed），**绝不静默回退到本地记忆**。连不上也不回退，测试连接把原因（地址无效 / 公网用了 http / 缺 Token / Token 被拒 / 连不上）原样显示。
-- 切换生效：新会话立即生效；空闲的 Router 立刻释放，在回复的等这一轮跑完再释放，下一轮按新提供者重新打开。
-- 提示词里的「记忆」一节按当前提供者逐轮生成（本地记忆讲 `memory_read`/`memory_write`，Lore 讲在 Lore 里查/记），关闭时不出这一节。
-- 写成功：对话里不出提示行。记下了什么只给模型；对话里只放用户要看的东西（老数据里的「记忆已更新」行前端滤掉，见 `Items.tsx` 的 `visibleItems`）。
+- **适配器架构（`MemoryProviderAdapter` + `MemoryRegistry` / `MemoryManager`）**：
+  - 后端在 `server/src/memory/` 定义统一适配器接口（`types.ts`）、共享远程安全原语（`http-utils.ts`：公网禁明文 HTTP、禁 3xx 重定向跟随、防符号链接 0700/0600 原子写）、进程级注册表 `MemoryRegistry` 与运行时管理器 `MemoryManager`（`registry.ts`，挂载在 `runtime.memory`）。
+  - 内置 4 个适配器（`server/src/memory/providers/{off,local,kioku,lore}.ts`）：**本地记忆**（`pi-memory` 0.4.2）、**Kioku**（原生 HTTP/MCP 集成，零外部依赖）、**Lore**（捆绑 Lore 的 pi 插件正式版）、**关闭**。核心引擎（`boot.ts`、`pi.ts`、`prompt.ts`、`router.ts`、`groups.ts`、`jobs.ts`、`router-activity.ts`、`transcript.ts`、`skills.ts`、`http.ts`）零提供者字面量硬编码，全部经 `MemoryRegistry` / `MemoryManager` 调度：环境隔离、扩展加载、工具放行与分类（`JobStep.toolCategory: "memory"`）、提示词段落、会话生命周期钩子（`onSessionOpen` / `getCustomTools` / `onBeforeTurn` / `onTurnEnd` / `onSessionCompacted` / `close`）及自注册 HTTP 路由均由适配器自描述。
+  - 前端在 `web/src/components/memory/registry.ts` 维护对称的 `MEMORY_PROVIDER_PANELS` 注册表（`local` / `lore` / `kioku` / `off`，支持可选 `renderStatusExtra` 状态行扩展钩子），`Settings.tsx` 的 `MemorySection` 仅为 provider 无关薄外壳、`SkillsSection` 仅消费 `/api/skills` 返回的 `loreActive`/`loreError`；新增提供者时后端新增适配器、前端新增 Panel 并在注册表登记 1 行即可。
+- **插件隔离与加载**：
+  - `pi-memory` 在 `package.json` 钉死版本；Lore 插件放在 `vendor/lore-pi-extension/`（用 `npm run update-lore -- <版本号>` 升级）。本地记忆与 Lore 扩展**绝不同时加载**（加载时断言）；Kioku 不加载外部扩展，而是由 `KiokuMemoryAdapter.getCustomTools` 注入无状态 `kioku_*` 工具（直连 `POST /v1/mcp`，支持 JSON / SSE 载荷）。
+  - `PiHost` 通过 `DefaultResourceLoader` 只挂当前适配器的扩展入口（`noExtensions: true`）；本地记忆强制 `PI_MEMORY_EXIT_SUMMARY=0` 并过滤 `memory_search`，数据落在 `HOB_HOME/system/memory`。
+- **缺省解析与 fail-closed**：
+  - 用户未显式选择提供者（`providerExplicit === false`）时按优先级自动解析：部署环境变量接管的 Kioku > 已配置的 Lore > 已配置的 Kioku > 本地记忆（避免隐式 Lore 老用户在试用配置 Kioku 时被静默切走）；选过就按 `settings.json` 顶层的 `memory.provider`。
+  - 选 Kioku 或 Lore 但连接未配好 → 接口 400（fail-closed），**绝不静默回退到本地记忆**；连不上也不回退，测试连接原样返回原因。
+- **Kioku 特性**：
+  - **配置来源与安全**：支持部署环境变量接管（同时设置 `HOB_KIOKU_URL` 与 `HOB_KIOKU_API_KEY` 或 `HOB_KIOKU_API_KEY_FILE`，此时前端设置卡呈只读态且写接口拒绝覆盖）与 UI 配置（`HOB_HOME/system/kioku/config.json`，0700/0600 原子写、禁符号链接、API Key 只写不读回，换地址清空旧 Key）。
+  - **浏览器设备码授权**：Hob 服务端代理 `/v1/device/authorize` 与 `/v1/device/token`，`deviceCode` 与签发的明文 API Key 全程停留在服务端落盘并刷新 `/v1/whoami`，永不发给浏览器；前端复用共享组件 `DeviceCodeLoginCard`（`web/src/components/DeviceCodeCard.tsx`）。
+  - **提示词缓存友好生命周期**：`onSessionOpen` 拉取 `/v1/boot` 后严格拆分稳态 `stablePrompt`（仅 `entries` + `omittedItems`，无动态时间戳）进系统提示词、近期 `episodes` 仅作为非 Worker 会话首轮 `initialContext` 注入；`onBeforeTurn` 调 `prompt.submit` 召回（短超时、失败静默降级、跳过无信号寒暄）；`onTurnEnd` 按 `sessionId` 串行上报，写操作或会话压缩后自动失效 Boot 缓存；按 `/v1/whoami` 返回的 `canWrite` / `canResolveCredentials` 裁剪工具与引导。
+  - **本地记忆迁入**：仅读取 `HOB_HOME/system/memory/MEMORY.md`，经 `kioku_create` 幂等迁入 Kioku，已迁条目哈希记录在 `system/kioku/migrated-local.json`，原本地目录永久只读保留，随时可切回。
+- **Lore 连接与远程技能**：
+  - 只读写 `HOB_HOME/system/lore/config.json`（0600、原子写、保留不认识的键），Token 只写不读；Lore 适配器声明 `skillsCapability`，仅当其激活时 `/api/skills` 才发现并展示 Lore 远程技能。
+- **切换生效与界面展示**：
+  - 新会话立即生效；空闲 Router 立刻释放，回复中的等本轮结束后释放，下一轮按新提供者重开。
+  - 提示词里的「记忆」段落按当前适配器逐轮生成，关闭时不出；写记忆成功不在对话时间线产生噪音行；任务步骤图标直接消费后端 `JobStep.toolCategory === "memory"`，无前端正则硬编码。
+- **后台功能里的那一行**：设置 → 后台功能里的「记忆自动记」一行只显示并提供跳到这一节，开关仍是这里的提供者选择。
 
 ## 技能
 
@@ -375,7 +460,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 设置页可从 pi、Claude Code、Codex 的本机技能目录复制到 Hob，限制大小并跳过越界链接；覆盖已存在的同名技能算一次新版本（旧的进历史）。设置页删除和助手删技能一样移到归档。
 
-任务完成后不自动沉淀；助手判断事情定下来后，用 `review_job` 让原任务回顾，也可从任务详情手动触发。助手自己做成的事也可以直接用 `save_skill` 保存。新建默认归这个助手（群里归本群），`general: true` 存成通用；改已有技能时不填 `general` 就保留原范围。
+任务完成后不自动沉淀；助手判断事情定下来后，用 `review_job` 让原任务回顾，也可从任务详情手动触发。助手自己做成的事也可以直接用 `save_skill` 保存。新建默认归这个助手（群里归本群），`general: true` 存成通用；改已有技能时不填 `general` 就保留原范围。任务结束的结果事件里那句「可以用 review_job 回顾一遍」由 设置 → 后台功能 → 任务结束提示沉淀技能 控制，关掉后不再提醒，手动回顾照旧。
 
 回顾是任务的又一轮：在任务自己的会话（`worker.jsonl`）接着发回顾消息，模型、思考档位、系统提示词和工具沿用原任务。任务在工作目录写好草稿，用 `save_skill` 整份保存或替换已有文本，每次调用校验后提交一个版本，保留最近五版并记录来源；一次回顾可以保存多份。任务状态、轮次和任务结果不变，过程和用量照常记录。保存时按调用顺序串行提交，同名只读技能不能修改。
 
@@ -455,13 +540,14 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 ## 从本机导入（可选）
 
-用户主动点才导入；只读来源文件，绝不写回、不改它们的权限和时间戳。任何接口都不返回 Key / Token 明文。来源目录是启动时记下的 `HOB_LOCAL_PI_DIR` / `HOB_LOCAL_LORE_HOME`。
+用户主动点才导入；只读来源文件，绝不写回、不改它们的权限和时间戳。任何接口都不返回 Key / Token 明文。来源目录是启动时记下的 `HOB_LOCAL_PI_DIR` / `HOB_LOCAL_KIOKU_CONFIG_DIR` / `HOB_LOCAL_LORE_HOME`。
 
 - **服务商**（`server/src/imports.ts`）：读 `HOB_LOCAL_PI_DIR/models.json` 和 `auth.json`。
   - `models.json` 的 `providers.<id>` → 兼容接口：回显示名用 id；模型里 `id / name / input / reasoning / contextWindow / maxTokens` 映射成设置的字段，`thinkingLevelMap` 进 Hob 的自定义思考档（`settings.models.thinking[<ref>]`），其它字段（`compat`、`cost`、模型级 `api`…）原样进模型的 `extra`；服务商级的 `compat`、`headers`、`authHeader` 等进 `CustomProviderSettings.extra`，注册进引擎时原样透传（模型级同名字段优先，和引擎的规则一致）。界面不编辑 extra。
   - Key：字面值直接用；值是环境变量引用（`$NAME` / `${NAME}`）时取变量值，变量不存在就不带 Key；`!` 开头的是命令，**不执行**，导入时不带 Key。
   - `auth.json` 里 `type: "api_key"` 的条目 → 内置服务商（引擎认识这个 id 才列出）；`oauth` 的列出来但不可选。
   - 同一 id 只列一次（models.json 先）；导入同 id 覆盖，Key 写进 `secrets.json` 的 `provider:<id>`，然后套进引擎。
+- **Kioku 配置**：读 `HOB_LOCAL_KIOKU_CONFIG_DIR`（默认 `~/.config/kioku`）中的 profile 配置（接口仅列 profile 名、地址与 `keyPresent`，不带明文 Key），导入所选 profile 写入 `HOB_HOME/system/kioku/config.json`，来源文件不动。
 - **Lore 连接**：读 `HOB_LOCAL_LORE_HOME/config.json` 的 `base_url` / `api_token`，写进 `HOB_HOME/system/lore/config.json`（和保存 Lore 连接同一条路径），来源文件不动。
 
 ## 图像生成
@@ -482,7 +568,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 - **谁写的**：`face.emblemBy` 记标志物是模型写的还是用户写的（让模型选的那几条路记 `model`，网页上改的记 `user`）；老数据没有这项，当成用户写的。预设头像自带的不存来源，由 `lookOf` 推。`lookOf` 返回的 `emblemSource` 是 `model` / `user` / `prop`，界面据此注「模型写的」「来自火苗的道具」；模型写的那张在头像详情页的生成卡片上显示、能当场改，点「重新生成」时先重写。
 - **不进任何给模型的上下文**：不进系统提示词、主助手看到的助手名单、群里的成员说明、任务说明；`show_assistant` 的返回不带；`create_assistant` / `update_assistant` 没有这项参数。能读到它的只有网页的接口和画头像的代码。测试（`server/test/assistant-look.test.ts`）把写了定义前后的提示词、名单、工具返回逐字对比锁住。
 - **让模型选标志物**：标志物缺的时候（自画头像、没有可推的标志物）用全局的对话模型单独调一次（`reasoning: "off"`、45 秒超时，和写画风同样的取法），提示词是票里的原文（`LOOK_PROMPT`，真实评测后用户同意换成只写标志物的这一版）。解析取第一个非空行，去掉「标志物：」这类前缀、加粗符号和首尾的引号、标点（名字后面加括号说明的只取前面的名字）；超过 6 个字截断不算失败，空的算失败并把原因记在助手的 `faceError` 上（设置页显示）。
-- **什么时候选**：新建助手以后在后台选一次（`createFromDraft` → `assistantLook.writeInBackground`，标志物能从火苗的道具推出来就不调；不挡建助手；没配对话模型时不写、不报错；选失败不影响助手）；老助手不批量补，设置页上点「让模型写」；改了职责不自动重选。用户写过的标志物不会被覆盖，点「重新写」才换。主助手没有标志物，也就没有可写的。
+- **什么时候选**：新建助手以后在后台选一次（`createFromDraft` → `assistantLook.writeInBackground`，标志物能从火苗的道具推出来就不调；不挡建助手；没配对话模型时不写、不报错；选失败不影响助手）；开关是 设置 → 后台功能 → 新建助手时选头像标志物，关着时后台这一次不调模型，设置页上手动点「让模型写」照旧。老助手不批量补，设置页上点「让模型写」；改了职责不自动重选。用户写过的标志物不会被覆盖，点「重新写」才换。主助手没有标志物，也就没有可写的。
 - **接口**：`PATCH /api/assistants/:id { look: { emblem? } }` 整份换（设置页编辑，空字符串算清掉，主助手不存标志物；没带 `emblemBy` 就是用户写的）；`POST /api/assistants/:id/look { rewrite? }` 让模型选，返回 `{ assistant, written, error? }`（选失败也是 200，原因在 `error` 里并记在 `look.error`；没配模型 400、正在写 409）。实时事件 `assistant-look { assistantId, writing }` 只说正在写与否，结果在 `assistant` 事件里。
 - **设置页**：助手设置的「头像特征」一块（`Panel.tsx` 的 `AssistantLook`）：标志物和代表色两行；代表色只显示，改颜色走上方的头像选择器；从火苗道具推出来的标志物旁注「来自火苗的道具」，模型写的旁注「模型写的」；主助手只显示代表色和「主助手没有标志物」，没有按钮。
 
@@ -557,11 +643,11 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 ## 填写登录
 
-Hob 首次启动会安装自带的「密码库」插件，默认对所有助手开启，不需要账号。密码库把登录记录写入 `HOB_HOME/plugin-data/vault/vault.json`，用同目录随机生成的 32 字节 `vault.key` 以 AES-256-GCM 加密，两个文件都是 0600 并原子写入；`system/seeded.json` 记下只安装一次，用户停用或卸载后不会自动补回。Bitwarden 等外部插件可以同时启用，Hob 按同一凭据协议分别查找。
+Hob 首次启动会安装自带的「密码库」插件，默认对所有助手开启，不需要账号。密码库把登录记录写入 `HOB_HOME/plugin-data/vault/vault.json`，用同目录随机生成的 32 字节 `vault.key` 以 AES-256-GCM 加密，两个文件都是 0600 并原子写入；条目里的备注和密码一起加密存着。`system/seeded.json` 记下只安装一次，用户停用或卸载后不会自动补回。Bitwarden 等外部插件可以同时启用，Hob 按同一凭据协议分别查找。密码库的 `save_login` 卡片有「备注」（多行，选填，助手可以预填这个账号用来做什么），`list_logins` 只把登录概况交给助手、不出卡片，也不返回备注，`credentials_secret` 返回 `notes`。
 
-所有声明 `list` 角色的凭据提供者都会在插件详情页显示登录列表。列表只通过 app-only 的 `list` 角色读取概况；密码显示、复制、编辑、删除和 CSV 导入分别调用 `secret`、`save`、`delete`，密码只在这一次请求和界面内存中经过，不写入 Hob 文件、事件、日志或会话。详情页支持 Bitwarden、Chrome 和 1Password 的 CSV 表头，文件只在浏览器内存里解析，重复的名称、用户名和网址会跳过。
+所有声明 `list` 角色的凭据提供者都会在插件详情页显示登录列表。列表只通过 app-only 的 `list` 角色读取概况；密码显示、复制、编辑、删除和 CSV 导入分别调用 `secret`、`save`、`delete`，密码只在这一次请求和界面内存中经过，不写入 Hob 文件、事件、日志或会话。详情页支持 Bitwarden、Chrome 和 1Password 的 CSV 表头（备注列认 `notes`、`Notes`、`note`），文件只在浏览器内存里解析，重复的名称、用户名和网址会跳过。编辑登录时备注从 `secret` 取，和密码一样只在这一次请求和界面内存里经过。
 
-密码管理插件可以在 MCP 工具的 `_meta["hob/credentials"]` 上声明 `list`、`secret`、`generate`、`save` 四个角色；这些工具同时带 `_meta.ui.visibility: ["app"]`，不进入助手和任务的模型工具列表。Hob 按角色调用它们，`list` 只拿登录概况，`secret` 只在一次填写操作中拿账号、密码和可选的当前两步验证码，`delete` 是只给界面用的 app-only 角色；模型只看到插件提供的 `list_logins` 和 `save_login`。`list` 返回的每条登录的 `uris` 既可以是纯字符串（兼容老插件和自带密码库），也可以是 `{ uri, match }`，其中 `match` 沿用 Bitwarden 取值：`0` 基础域名、`1` 主机（主机名加端口）、`2` 开始于、`3` 精确、`4` 正则、`5` 从不；不带 `match` 或为 `null` 时按基础域名（`0`）判断。默认匹配方式由凭据服务商插件自己决定并在返回每条网址时填进 `match`（例如 Bitwarden 插件在自身配置里提供「默认匹配方式」）。
+密码管理插件可以在 MCP 工具的 `_meta["hob/credentials"]` 上声明 `list`、`secret`、`generate`、`save` 四个角色；这些工具同时带 `_meta.ui.visibility: ["app"]`，不进入助手和任务的模型工具列表。Hob 按角色调用它们，`list` 只拿登录概况，`secret` 只在一次填写操作中拿账号、密码、备注和可选的当前两步验证码，`delete` 是只给界面用的 app-only 角色；模型只看到插件提供的 `list_logins` 和 `save_login`。凭据协议里 `save` 接受可选的 `notes`（不传就保留原来的），`secret` 可以返回 `notes`，`list` **不返回备注**：用户常把恢复码、密保答案写在备注里，模型和列表都看不到。`list` 返回的每条登录的 `uris` 既可以是纯字符串（兼容老插件和自带密码库），也可以是 `{ uri, match }`，其中 `match` 沿用 Bitwarden 取值：`0` 基础域名、`1` 主机（主机名加端口）、`2` 开始于、`3` 精确、`4` 正则、`5` 从不；不带 `match` 或为 `null` 时按基础域名（`0`）判断。默认匹配方式由凭据服务商插件自己决定并在返回每条网址时填进 `match`（例如 Bitwarden 插件在自身配置里提供「默认匹配方式」）。
 
 网址匹配逻辑统一收口在 `server/src/uri-match.ts`，供候选查找、页面核对、填写前复查和 `fill_new_password` 共用：
 
@@ -572,21 +658,25 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 - **正则（`4`）**：把保存的网址作为正则表达式去匹配页面完整网址；正则语法无效时仅视为该条不匹配，不报错也不中断登录。
 - **从不（`5`）**：该条网址不参与匹配。
 
-登录只有一个工具 `login(site, reason, account?, self?)`，单聊、群和任务里都有；该出哪张卡由 Hob 看过页面和密码管理器以后决定（这两件事只有 Hob 知道），助手只管「登录这个网站」。没有云桌面或助手没有凭据提供者时，`login` 直接出一张自己登录卡（标题「需要登录：网站」、助手写的 reason、「去登录」打开云桌面、用户点「完成」后回助手 `用户已在「{site}」完成登录。`），没有 `account` 参数。
+登录只有一个工具 `login(site, reason, account?, self?)`，单聊、群和任务里都有；该出哪张卡由 Hob 看过页面和密码管理器以后决定（这两件事只有 Hob 知道），助手只管「登录这个网站」。没有云桌面或助手没有凭据提供者时，`login` 直接出一张自己登录卡（标题「需要登录：网站」、助手写的 reason、「去登录」打开云桌面并启动、聚焦这个助手的浏览器（`POST /api/desktop/browser`）、用户点「完成」后回助手；右上角关闭只是关掉，卡还挂着，不算登完、不回助手 `用户已在「{site}」完成登录。`），没有 `account` 参数。
 
-有凭据提供者时，`login` 先读取当前显示的云桌面页面（`login.ts` 的 `prepareLogin`，获取页面完整网址、主机名和端口），再按顺序决定：
+有凭据提供者时，`login` 先读取当前显示的云桌面页面（`login.ts` 的 `pageInfo`，看页面的所有 frame，含跨域的进程外 iframe：最外层有账号或密码框就用最外层，没有就用第一个有可见密码框的 frame，再没有就用第一个有可见用户名框的 frame；网址、主机名和端口都按装着登录框的那个 frame 算，填写时在同一个 frame 里按同样的下标找回输入框），再按顺序决定：
 
-0. `self` 是 true（用户说要自己登录）→ 不读页面、不找候选，直接出自己登录卡。
-1. 页面上有验证码框（`autocomplete="one-time-code"`，或页面上没有密码框且某个输入框的 name/id 含 otp、totp、2fa、mfa、verification、code）→ 自己登录卡，reason 显示在卡上。
-2. 从助手启用的凭据提供者里按网站名称、保存的网址（用统一匹配函数，全设为「从不」的条目不参与匹配）和可选用户名找候选，主机名/端口完全一致的排在前面。有候选但当前页面对不上 → 不填，出「没有填写密码」卡（当前页面、保存的网址、「可能是仿冒的页面」），不去密码库取密码。
+0. `self` 是 true（用户说要自己登录）→ 不读页面、不找候选，直接出自己登录卡。没有凭据提供者时也走这条。出卡前 Hob 把 `site`（是网址时）在助手的浏览器里打开并提到最前：当前页面已经在这个网站上（同一主机、子域名或最后两段相同）就不动，空白页直接用，否则开新标签页，不冲掉助手正在看的页面；打不开时卡照出，原因写进回模型的那句。
+1. 页面上有验证码框（`autocomplete="one-time-code"`，或页面上没有密码框且某个输入框的 name/id 含 otp、totp、2fa、mfa、verification、code）→ 自己登录卡，reason 显示在卡上。验证码框、两步登录的先后两步、`fill_new_password` 的密码框识别和填写都按选中的那个 frame 来。
+2. 从助手启用的凭据提供者里按网站名称、保存的网址（用统一匹配函数，全设为「从不」的条目不参与匹配）和可选用户名找候选，主机名/端口完全一致的排在前面。有候选但当前页面对不上：页面上没有账号密码框（起始页、别的网站的普通页面，骗不走密码）→ 回「当前页面（网址）不是 {site} 的登录页…先打开登录页再调 login」，不出卡；有框 → 不填，出「没有填写密码」卡（当前页面、保存的网址、「可能是仿冒的页面」），不去密码库取密码。
 3. 候选和网址对得上：页面上没有可见的用户名框也没有密码框 → 回「没有账号密码框」那句（见下）；设了这个网站以后都允许、或 10 分钟内批准过 → 直接填，不出卡；其余 → 批准卡。
 4. 没有候选：页面上有用户名框或密码框且有提供者带 `save` 角色 → 录入卡；没有能存的提供者 → 自己登录卡；页面上没有账号密码框 → 同一个助手 10 分钟内对同一主机第一次回「当前页面（网址）上没有账号密码框。先打开登录表单再调 login；…再调一次 login，Hob 会请用户自己登录。」，第二次就出自己登录卡（助手看过页面，确认只能用别的方式登录才会再调）。
 
 三种卡都用提问卡外壳和同一套样式（`web/src/components/Items.tsx` 的 `FillLoginCard` / `LoginEntryCard` / `LoginCard`）：
 
-- 批准卡：标题「在 {主机名} 登录」，白底行组里「网站」带绿色「和保存的网址一致」、「账号」带提供者和文件夹（几个候选时是单选）；按钮左边文字按钮「我自己登录」，右边「不允许」「这次允许」「这个网站以后都允许」。用户允许后，Hob 再次核对页面，通过 CDP 填可见的用户名和密码输入框（密码优先 `autocomplete="current-password"` 的那个）；密码只在这次内存调用和页面填写之间经过，报错原因里出现了密码也换成「[已隐藏]」。只有用户名框时先填用户名，十分钟内同一匹配作用域、同一账号再次调用不重复询问，等用户进入密码步骤后再填密码。自动填写设置（`system/login-auto.json`）和 10 分钟内批准记录只保存提供者、条目 id、匹配作用域（基础域名记主机名，主机匹配带端口如 `host:port`，开始于/精确记对应前缀或完整网址）、用户名和时间，插件详情页可以改回每次询问。
-- 录入卡（`login.entry`）：密码管理器里没有这个网站的账号时用。标题「在 {主机名} 登录」，白底行组里「网站」、用户名输入框（预填 `account`）、密码输入框（`type=password`，可显示隐藏）；有两个以上带 `save` 的提供者时多一行「存到」下拉，自带密码库排第一当默认。按钮左边「我自己登录」，右边「不登录」「保存并登录」（用户名和密码都填了才能点）。提交后密码只在这一次请求里经过：Hob 调提供者 `save`（`name` 用助手写的网站名、`uris: ["https://{主机名}"]`），再照批准卡的办法核对并填进当前页面（两步登录只填用户名并记 10 分钟）；审批记录只留提供者、用户名和结果。没存上：接口回原因，卡上 toast 显示，表单保持可填，不回模型；存上了没填上：卡片和回助手的话都写明已存进哪个提供者、为什么没填。
+- 批准卡：标题「在 {主机名} 登录」，白底行组里「网站」带绿色「和保存的网址一致」、「账号」带提供者和文件夹（几个候选时是单选）；按钮左边文字按钮「我自己登录」，右边「不允许」「这次允许」「这个网站以后都允许」。用户允许后，Hob 再次核对页面，通过 CDP 在装着登录框的那个 frame 里填可见的用户名和密码输入框（密码优先 `autocomplete="current-password"` 的那个）；密码只在这次内存调用和页面填写之间经过，报错原因里出现了密码也换成「[已隐藏]」。只有用户名框时先填用户名，十分钟内同一匹配作用域、同一账号再次调用不重复询问，等用户进入密码步骤后再填密码。自动填写设置（`system/login-auto.json`）和 10 分钟内批准记录只保存提供者、条目 id、匹配作用域（基础域名记主机名，主机匹配带端口如 `host:port`，开始于/精确记对应前缀或完整网址）、用户名和时间，插件详情页可以改回每次询问。
+- 录入卡（`login.entry`）：密码管理器里没有这个网站的账号时用。标题「在 {主机名} 登录」，白底行组里「网站」、用户名输入框（预填 `account`）、密码输入框（`type=password`，可显示隐藏）、选填的「备注」（多行）；有两个以上带 `save` 的提供者时多一行「存到」下拉，自带密码库排第一当默认。按钮左边「我自己登录」，右边「不登录」「保存并登录」（用户名和密码都填了才能点）。提交后密码只在这一次请求里经过：Hob 调提供者 `save`（`name` 用助手写的网站名、`uris: ["https://{主机名}"]`、`notes` 是用户写的备注），再照批准卡的办法核对并填进当前页面（两步登录只填用户名并记 10 分钟）；审批记录只留提供者、用户名和结果，备注不写进审批。没存上：接口回原因，卡上 toast 显示，表单保持可填，不回模型；存上了没填上：卡片和回助手的话都写明已存进哪个提供者、为什么没填。
 - 批准卡、录入卡上点「我自己登录」（`POST /api/approvals/:id { self: true }`）：同一张卡换成自己登录卡的样子（标题改成「需要登录：网站」），还挂着等用户登完，不另发卡、不回模型；用户点「完成」后照自己登录卡回答。卡片收起后保留网站、账号两行，下面写「已登录 · 这次允许」/「已拒绝」/「已存进{提供者}并填好」/「没有登录」/「已选择自己登录」等结果。
+
+自己登录卡挂着的时候（直接出的，或用户在批准卡、录入卡上点了「我自己登录」），如果助手有带 `save` 角色的凭据提供者，Hob 用自己的 CDP 会话盯着这个助手的浏览器（`server/src/login-capture.ts`）：`Target.setAutoAttach`（含 `flatten`，标签页那一层再挂一次才能拿到进程外的 iframe）挂上所有 frame，在每个 frame 的隔离世界（`Page.addScriptToEvaluateOnNewDocument` 带 `worldName`；当前已经加载的文档用 `Page.createIsolatedWorld` 再跑一遍）里装一段只读脚本，`Runtime.addBinding` 也只加在这个隔离世界里；页面自己的脚本和助手的 `playwright-cli eval`（主世界）都碰不到这个绑定。脚本在表单提交、在密码框里按回车、点提交按钮（`type=submit` 或文字像登录的按钮）时，把这个 frame 里可见密码框和用户名框的值交给绑定；两步登录先提交只有用户名的那一页时按主机名记住，密码那一页没有用户名框也能配对。Hob 只把最近一次的 {frame 网址、用户名、密码} 存在进程内存里，按审批 id 放，10 分钟过期；不写审批、事件、日志、会话、`HOB_HOME`。抓到的密码也进 `rememberFilledSecret` 那份清单，助手浏览器命令的输出照样抹成「••••」。卡结束（用户点「完成」、卡收起、过期）就断开这个 CDP 会话、丢掉内存里的密码。
+
+抓到以后这张自己登录卡当场多出一块（`login.capture = { host, username, providers, existing? }`，不带密码）：「检测到你在 {主机名} 登录了 {用户名}」，用户名可改、备注选填，有两个以上能存的提供者时多一行「存到」；密码管理器里已经有这个主机、这个用户名的条目时按钮是「更新密码」（存回同一条，保留原来的备注；提交的密码和存着的一样时不出这一块），没有就是「存进 {提供者}」，旁边是「不用」。用户点保存（`POST /api/approvals/:id/capture`）：服务端用内存里的密码调提供者的 `save`（`name` 用助手写的网站名，`uris: ["https://{主机名}"]`，`notes` 是用户写的备注，没写就不传），结果写在这一块上（已存进、已更新或失败原因，失败可以重试），不回模型、不结束这张卡；用户照常点「完成」回助手。没抓到（扫码、验证码、第三方登录）就没有这一块。密码不进审批记录：这一块只有主机名、用户名、提供者和结果。
 
 回给模型的文字都在 `login.ts` 的 `loginCard` / `prepareLogin` 里：出卡的三种情况都结束这一轮（`terminate`），用户在卡上作答后作为 `[hob-event]` 回到助手（任务里回到任务）。
 
@@ -594,7 +684,7 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 
 `fill_new_password` 只在同时有 `list`、`secret`、`generate` 和 `save` 四种角色时提供。它先检查当前页面的可见密码框和主机名，再判断凭据列表里同一主机名、同一用户名是否已有条目：有则更新原条目（修改密码），没有则新建（注册）。用户批准后按给出的长度和字符种类调用 `generate`，先用 `save` 写入密码管理器，再重新核对页面，通过 CDP 填 `autocomplete="new-password"` 的全部输入框；没有这类标记时注册页填全部可见密码框，修改密码页有三个密码框时保留第一个旧密码框（填原来的密码）并填其余新密码框，只有两个框就都填新密码。用户名框为空时一并填入。批准卡只保存生成规则、网站、用户名、条目和文件夹等元数据；生成的密码不进审批、会话、事件、日志或 `HOB_HOME`。注册后 30 分钟内同一网站同一用户名再次调用（网站不接受密码后的重试）仍是注册，批准卡照样出，但更新刚存的那一条，不多存；列表里那条不是这次流程存的才算修改密码。失败若已保存会明确告诉助手已存进哪一条。
 
-端到端测试（`server/test/fill-login-e2e.test.ts`）不需要真的云桌面：云桌面的地址和令牌本来就来自部署环境变量 `HOB_DESKTOP_URL` / `HOB_DESKTOP_TOKEN`（见 `DesktopService`），测试把它们指向 `server/test/fixtures/fake-desktopd.mjs`——一个只实现 desktopd 的 `/api/health`、`/api/events`、`/api/screens/:id/browser/start` 和 `/cdp/:id` WebSocket 转发的小服务，`/cdp/:id` 原样转给本机 Chrome 的 `--remote-debugging-port`。假网站在 `fake-sites.mjs`（一步登录、两步登录、注册、改密码、仿冒页、几个没存账号的站、只有第三方登录按钮的页、登录后出验证码的页），Chrome 用 `--host-resolver-rules` 把这几个主机名指到它；假密码管理插件在 `credentials-fixture.mjs`（密码库是一个 JSON 文件，`HOB_FAKE_FAIL_FILE` 指向的文件内容决定哪一步报错，跑着的时候能切换）。本机找不到 Chrome（也没设 `HOB_TEST_CHROME`）时整组跳过。
+端到端测试（`server/test/fill-login-e2e.test.ts`）不需要真的云桌面：云桌面的地址和令牌本来就来自部署环境变量 `HOB_DESKTOP_URL` / `HOB_DESKTOP_TOKEN`（见 `DesktopService`），测试把它们指向 `server/test/fixtures/fake-desktopd.mjs`——一个只实现 desktopd 的 `/api/health`、`/api/events`、`/api/screens/:id/browser/start` 和 `/cdp/:id` WebSocket 转发的小服务，`/cdp/:id` 原样转给本机 Chrome 的 `--remote-debugging-port`。假网站在 `fake-sites.mjs`（一步登录、两步登录、注册、改密码、仿冒页、几个没存账号的站、只有第三方登录按钮的页、登录后出验证码的页、登录框在另一个主机的跨域 iframe 里的门户页、表单用 XHR 提交不跳页的日志站），Chrome 用 `--host-resolver-rules` 把这几个主机名指到它；假密码管理插件在 `credentials-fixture.mjs`（密码库是一个 JSON 文件，`HOB_FAKE_FAIL_FILE` 指向的文件内容决定哪一步报错，跑着的时候能切换）。自己登录的抓取在真 Chrome 里用 CDP（主世界）模拟用户输入和提交，断言卡上出现那一块、存进假密码管理器的密码对、审批和事件里没有密码、助手命令输出里是「••••」。本机找不到 Chrome（也没设 `HOB_TEST_CHROME`）时整组跳过。
 
 
 ## 云桌面
@@ -603,9 +693,9 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 
 登录态是跨屏幕共享的。desktopd 在 `/data/shared-login/cookies.json` 保存公共 cookie 快照，在 `/data/shared-login/state.json` 记每个 profile 是否完成首次迁移；每个 profile 启动时通过 CDP 合并旧 profile 的 cookie 并导入公共快照。每个带调试口的浏览器每 5 秒检查 cookie 变化，只把新增、变更和退出登录的 cookie 合进公共快照，再推给其他开着的浏览器；推送后刷新同一网站的页面，同一浏览器同一网站 60 秒最多刷新 3 次，浏览器正被任务或助手使用时延后到空闲再刷。localStorage、IndexedDB 和已保存密码不复制；依赖这些状态的网站由用户在桌面上完成登录。多个助手仍可同时操作各自屏幕，同一网站是否因新登录使旧会话失效由网站决定。
 
-接管状态按屏幕隔离。Hob 监听 desktopd 的 `/api/events`，断线时清空快照并退避重连，屏幕变化经 Hob 实时事件推送；服务端在 `DesktopToolSession` 占用或释放屏幕时按 `Place` 追踪屏幕使用者 `DesktopScreenUser { assistantId, jobId?, place }`（`desktopScreenUsers`），随 `GET /api/desktop/screens`（返回 `screens`、`profiles`、`users`）及 `desktop-screens` 实时事件推送；`POST /api/desktop/screens/:id/start` 只允许已存在助手的屏幕。VNC 经登录保护的 `/api/desktop/vnc?screen=…&client=…` 代理，上游握手设 5 秒总时限（含慢速滴流响应）并在浏览器侧断连/异常时清理上游，避免浏览器同源 WebSocket 握手排队堵住实时连接；只看时过滤键鼠输入。Hob 每次请求把设置里的 IANA 时区通过请求头传给 desktopd，之后新起的屏幕和浏览器用这个时区，语言照 `DESKTOP_LANG`。
+接管状态按屏幕隔离。Hob 监听 desktopd 的 `/api/events`，断线时清空快照并退避重连，屏幕变化经 Hob 实时事件推送；服务端在 `DesktopToolSession` 占用或释放屏幕时按 `Place` 追踪屏幕使用者 `DesktopScreenUser { assistantId, jobId?, place }`（`desktopScreenUsers`），还挂着的登录卡也算它所在会话的使用者（助手在等用户到这块屏幕上登录），登录卡出现或答完时重新推送，随 `GET /api/desktop/screens`（返回 `screens`、`profiles`、`users`、`connected`；`connected` 是 Hob 当刻有没有连着 desktopd，没连上时分不清「屏幕都休眠」和「连不上」）及 `desktop-screens` 实时事件推送；`POST /api/desktop/screens/:id/start` 只允许已存在助手的屏幕。VNC 经登录保护的 `/api/desktop/vnc?screen=…&client=…` 代理，上游握手设 5 秒总时限（含慢速滴流响应）并在浏览器侧断连/异常时清理上游，避免浏览器同源 WebSocket 握手排队堵住实时连接；只看时过滤键鼠输入。带 `preview=1` 的是右栏预览，Hob 把标记转给 desktopd：照常推画面，但不算观看者、不刷新最近活动时间，屏幕到点照样回收并断开预览；全屏、接管、在侧栏展开用不带标记的连接，算在看。Hob 每次请求把设置里的 IANA 时区通过请求头传给 desktopd，之后新起的屏幕和浏览器用这个时区，语言照 `DESKTOP_LANG`。
 
-右栏由 `panelDesk`（`web/src/panel-stack.ts`）按当前会话（`Place`）决定云桌面呈现状态（`active` / `elsewhere` / `idle` / `off`）与自动展开列表（`activeWatch`）：仅当屏幕正在运行且当前使用者匹配本会话（`active`）时才内嵌小屏并自动展开（群综合汇总本群及全部话题，多话题助手主对话汇总主对话及全部助手话题，群话题与助手话题仅匹配自身 `Place`）；屏幕被其他会话占用时（`elsewhere`）不自动展开，由 `desktopUserWhere` 显示「「…」正在用」；已接入但没人用（`idle`）显示空闲；未接入（`off`）不显示。普通接管和登录卡接管都只改变输入互斥状态，浏览器和原有页面继续运行，用户直接在助手的浏览器里登录；用户点“好了”或交还时，Hob 同步一次 cookie 并推给其他开着的浏览器。浏览器启动参数关闭自动化标记、统一系统信息和 WebGL 信息，并禁止 WebRTC 使用非代理 UDP；不改 `navigator`、不伪造指纹。
+右栏由 `panelDesk`（`web/src/panel-stack.ts`）按当前会话（`Place`）决定云桌面呈现状态（`active` / `elsewhere` / `idle` / `asleep` / `off`）与自动展开列表（`activeWatch`）：屏幕没休眠就内嵌小屏，不管是当前会话在用（`active`，角上标「实时」）、别处在用（`elsewhere`，由 `desktopUserWhere` 标「「…」正在用」）还是没人用（`idle`，标「空闲」）；小屏用预览连接，不算在看。自动展开只看 `active`：仅当屏幕正在运行且当前使用者匹配本会话时才把右栏展开（群综合汇总本群及全部话题，多话题助手主对话汇总主对话及全部助手话题，群话题与助手话题仅匹配自身 `Place`）。屏幕休眠了或从没开过（`asleep`，仅连着云桌面时）收成一行「云桌面 · 已休眠」，点开照旧是全屏入口；连不上或没配置（`off`）不显示。点「在侧栏展开」、全屏、接管换成普通连接，算在看。登录卡的「去登录」在电脑上把右栏展开成这个助手的屏幕、就地接管（`panelLogin`，`DesktopView` 的 `embedded`），左边对话不动；手机上仍是全屏。普通接管和登录卡接管都只改变输入互斥状态，浏览器和原有页面继续运行，用户直接在助手的浏览器里登录；用户点“好了”或交还时，Hob 同步一次 cookie 并推给其他开着的浏览器。浏览器启动参数关闭自动化标记、统一系统信息和 WebGL 信息，并禁止 WebRTC 使用非代理 UDP；不改 `navigator`、不伪造指纹。
 
 网页截图由 `playwright-cli screenshot` 保存为文件，助手用 `read` 查看、用 `send_file` 发送，任务通过 `report.files` 交回。任务的整屏 `desktop_screenshot` 仍保存到任务工作目录的 `screenshots/`，最多保留最近 20 张；旧助手截图随数据迁移保留。官方 CLI 的 `kill-all` 会按进程名终止其他会话的守护进程，Hob 启动器拒绝该命令并提示使用 `close` / `close-all`。
 
@@ -645,9 +735,11 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 
 ## 消耗
 
-不另外记账，直接从会话文件里的 assistant 消息统计（每条 assistant 消息算一次请求，带 `provider`、`model`、`timestamp` 和 `usage` 的 input / output / cacheRead / cacheWrite）：助手自己的对话（`router.jsonl`，含 `archive/assistants/` 里的）算「对话」，任务会话（`worker.jsonl`，按 `job.json` 归到所属助手）算「任务」。花费是按 token 数和单价自己算的，不用会话里的 `usage.cost`（自定义服务商那里都是 0）。
+不另外记账：对话、任务、动态和主动联系直接从会话文件里的 assistant 消息统计（每条 assistant 消息算一次请求，带 `provider`、`model`、`timestamp` 和 `usage` 的 input / output / cacheRead / cacheWrite），后台功能单独调模型的那几种把服务商回的 usage 记到 `system/background-usage.jsonl`。花费是按 token 数和单价自己算的，不用会话里的 `usage.cost`（自定义服务商那里都是 0）。
 
-- 统计（`server/src/usage.ts`）：每个会话文件按大小和修改时间缓存；文件变长时只读追加的那一段，规则是会话文件只往后写。第一次扫描是异步流式读，不把几百 MB 的 jobs 目录塞进一次同步读里，服务照常响应。按设置时区把时间戳归到哪一天。
+- 来源（`UsageSource`）：助手自己的对话（`router.jsonl`，含 `archive/assistants/` 里的）算「对话」（`chat`），任务会话（`worker.jsonl`，按 `job.json` 归到所属助手）算「任务」（`job`）；动态每一轮的会话（`assistants/<id>/feed/*.jsonl`，归档助手也算）算「动态」（`feed`）；主对话里带 proactive 标记的那一轮从对话里分出来算「主动联系」（`proactive`）：读 `router.jsonl` 时看 `hob.event` 的 `details.proactive`，后面跟着的 assistant 消息算主动联系，用户再说一句或来了别的事件就回到对话。推荐提问、首页推荐、话题起名、头像标志物各记一行（`follow-up` / `home` / `topic-name` / `look`），带助手 id。
+- 统计（`server/src/usage.ts`）：每个会话文件按大小和修改时间缓存；文件变长时只读追加的那一段，规则是会话文件只往后写（主动联系的分段状态跟着上次读到的位置接着算）。第一次扫描是异步流式读，不把几百 MB 的 jobs 目录塞进一次同步读里，服务照常响应。后台用量文件不大，变了就整份重读。按设置时区把时间戳归到哪一天。
+- 消耗页按模型、按来源、按助手分开：按来源把对话、任务和每一种后台功能各列一行；按助手写对话 / 任务 / 后台各占多少。设置 → 后台功能每行右侧写最近 7 天的花费（没有调用就不写；模型没定价时写「—」）。
 - 价格（`server/src/usage-prices.ts`）：默认单价从 `https://models.dev/api.json` 拉（美元 / 百万 token，四项），存 `HOB_HOME/cache/usage-prices.json`，一天最多更新一次；拉不到就留上次的并在页面写清原因，失败后 10 分钟内不重试（不然每次打开页面都要等一次超时）。服务商 id 是用户自己起的，所以按模型 id 匹配：先找完全一样的，多个服务商都有时优先模型厂商自己那家（`canonical_model_id` 指回自己，或在厂商名单里），再取第一个。匹配不上的记「未定价」，花费不计。
 - 自定价格存在 `settings.json` 的 `settings.usage.prices`（键是模型 id），`PUT /api/usage/price` 写一个模型（`price: null` 恢复默认）。用订阅的服务商（如 Claude Code）按 models.dev 的价格算出来是等价的接口价，页面说明里写了以服务商账单为准。
 
@@ -673,7 +765,9 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
   - 助手话题会话与配置：`GET /api/assistants/:id/topics/:tid/items?before&limit`、`POST /api/assistants/:id/topics/:tid/messages {text, quote?, files?}`（已关闭回 400）、`POST /api/assistants/:id/topics/:tid/read`、`POST /api/assistants/:id/topics/:tid/stop`、`GET /api/assistants/:id/topics/:tid/config`（`TopicConfigView`）、`PATCH /api/assistants/:id/topics/:tid/config {models?}`（更新模型覆盖，`null` 恢复跟随）、`POST /api/assistants/:id/topics/:tid/rules`、`PUT /api/assistants/:id/topics/:tid/rules/:rid`、`DELETE /api/assistants/:id/topics/:tid/rules/:rid`、`POST /api/assistants/:id/topics/:tid/rules/:rid/reset`
   - `GET /api/groups`（群和话题，话题带 `parentId`、`overrides`、`pinnedAt` 和 `todos`）、`GET /api/groups/:id/profile`（`GroupProfile`：合成规则、`hiddenRules`、`replyMode` 来源、群/话题默认模型与各成员模型）、`POST /api/groups {name, purpose, ownerId, members, cwd?}`、`PATCH /api/groups/:id`（群忽略旧 `workflow` 字段；群话题支持改名、`pinned`、`replyMode`、`models` 和 `{ rule }` 写入话题覆盖层）、`PATCH /api/groups/:id/members/:assistantId/models {work}`（仅接受 `work`，`null` 恢复跟随，传 `conversation` 回 400）、`DELETE /api/groups/:id/rules/:rid`、`POST /api/groups/:id/rules/:rid/reset`（群话题单条规则恢复跟随）、`POST /api/groups/:id/archive`（群按组归，话题用关闭）、`POST /api/groups/:gid/topics {title, cwd?}`（开话题）、`POST /api/groups/:tid/close {note?}`、`POST /api/groups/:tid/reopen`
   - `GET /api/groups/:id/items?before&limit` → 群条目 + 引用到的 approvals/jobs；`POST /api/groups/:id/messages`、`POST /api/groups/:id/read`、`POST /api/groups/:id/stop`（停群里正在说话的成员，不停任务）
-  - `GET /api/memory`、`PUT /api/memory {revision, provider}`、`PUT /api/memory/lore {baseUrl, token?}`、`POST /api/memory/lore-test`（记忆提供者与 Lore 连接，见上文“记忆”）、`GET /api/memory/lore/import`（本机的 Lore 连接，不带 Token）、`POST /api/memory/lore/import`（导进 Hob 自己的配置）
+  - `GET /api/memory`、`PUT /api/memory {revision, provider}`（记忆提供者四选一与状态总览）；提供者路由由各自适配器经 `runtime.memory.registerRoutes` 自注册：
+    - Kioku：`PUT /api/memory/kioku {baseUrl, apiKey?}`、`POST /api/memory/kioku-test`、`POST /api/memory/kioku/device/start`、`GET /api/memory/kioku/device/:id`、`POST /api/memory/kioku/device/:id/cancel`、`GET /api/memory/kioku/import`、`POST /api/memory/kioku/import {profile?}`、`POST /api/memory/kioku/migrate-local`
+    - Lore：`PUT /api/memory/lore {baseUrl, token?}`、`POST /api/memory/lore-test`、`GET /api/memory/lore/import`、`POST /api/memory/lore/import`
   - `GET /api/image`（Key 配没配）、`PUT /api/image {revision, image, apiKey?}`（Key 只写不读，留空 = 沿用）、`POST /api/image/test {image?, apiKey?}`（试一张，失败也是 200，原因在 `error` 里）
   - `GET /api/push`（publicKey + 已订阅设备）、`POST /api/push/subscribe {subscription, label}`、`DELETE /api/push/subscribe {endpoint}`、`POST /api/push/test {endpoint?}`（推送，见下文“PWA 与推送”）
   - `POST /api/visibility {clientId, visible, target?}`（页面是否在前台及当前查看的会话 `"assistant:<id>"` / `"group:<id>"` / `"topic:<tid>"` / `null`，只存内存；实时连接断开即视为不可见）
@@ -681,11 +775,12 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
   - `POST /api/approvals/:id {key}` 或 `{text}`（用户没选选项、自己写的一段，空白和超长都是 400）、`POST /api/drafts/:id/create {topics?}`（可选覆盖草稿的多话题开关）、`POST /api/drafts/:id/dismiss`
   - `POST /api/routines`（支持 `groupId` / `topicId` 指定归属会话）、`PATCH /api/routines/:id`、`DELETE /api/routines/:id`、`POST /api/routines/:id/run`
   - `POST /api/jobs/:id/reply {text}`、`POST /api/jobs/:id/stop`
+  - `GET /api/feed` → 动态（新的在前，带反应、收藏和未读）；`POST /api/feed/:id/reaction {reaction: "less" | null}`、`POST /api/feed/:id/seen {chat?}`（见上文“首页动态”）
   - `GET /api/jobs?assistantId&groupId&topicId&exact&status&before&limit` → 工作记录：全部任务，新的在前，分页；`groupId` 默认含该群及其话题，带 `exact=1|true` 仅精确匹配该群/话题，`topicId` 精确筛选助手话题任务
   - `GET /api/knowledge?origin&collection&kind&assistantId&groupId&topicId&exact&q&before&limit` → 知识库列表；支持与 `/api/jobs` 同口径的 `groupId` / `topicId` / `exact` 筛选
   - `GET /api/jobs/:id/transcript` → 任务过程（步骤列表，从 `worker.jsonl` 推导；单步输出超 20KB 时截断并给出全文路径）
   - `POST /api/uploads?assistantId=`（multipart，存进这个助手的 `files/uploads/`，没传或助手不存在就 400/404）；`POST /api/uploads?groupId=` 存进 `groups/<gid>/files/uploads/`；`GET /api/files?path=`（数据目录里除 `system/` 和 `backup-*` 以外的文件，以及任务工作目录和绑定工作目录里的文件；符号链接解不开的不给，`.bak`、密钥类文件不给）
-- 实时：`GET /api/events/ws`（WebSocket，同样要登录 cookie，带 Origin 时必须同源；服务端每 25 秒 ping，收不到 pong 就断开）和 `GET /api/events`（SSE）推同一份事件。服务端在 `main.ts` 的 `attachWebSockets` 里统一分发 `/api/events/ws` 和 `/api/desktop/vnc` 的升级请求，未匹配路径一律回 404 并销毁 socket（同时接住错误事件避免客户端 RST 引发未处理异常）。每个页面只开一条实时连接（`web/src/api.ts` 的 `events`），其他模块经 `store.ts` 的 `subscribeEvents` / `subscribeConnection` 订阅，不自己建连接：HTTP/1.1 下同一源最多 6 条并发连接，长连接多了会把普通请求堵住。前端先连 WebSocket（不占 HTTP 连接池），断线按 1–15 秒退避重连、`online` 时立刻重连；这一页一次都没连上（反向代理没配升级）就退回 SSE。连接真正打开后才通知 `open`（还在握手时拉的快照会漏掉推送）；一个订阅者出错只记日志，不拦住其他订阅者和重连补拉。`assistant_topic` 推送助手话题新建或摘要变化；`item`、`delta`、`router-activity`、`page-live` 均带可选 `topicId` 以区分主对话与助手话题；`desktop-screens` 同时携带各屏幕的 `users`（`DesktopScreenUser[]`）。`page-live` 推送对话页面的完整草稿及完成或失败状态；进行中的草稿在内存中，可从对话条目接口恢复。`router-activity` 推送助手对话的思考 / 工具状态和中文标签（思考中的标签是模型当前思考的最后一段，压成一行，节流约 200ms；不进对话记录），文字开始输出、停止或结束时清空；当前状态只存内存，并随助手概要和助手话题概要返回供刷新和重连恢复。Worker 的 `activity` 仍是独立的任务活动流。事件类型见 `HobEvent`。前端断线重连后重新拉 bootstrap 和当前对话。连接上带 `clientId`，断开时服务端把这台客户端的可见性一起清掉，所以连接打开和重连后页面都会强制再报一次可见性和当前查看的会话（`reportVisibility({ force: true })`）。
+- 实时：`GET /api/events/ws`（WebSocket，同样要登录 cookie，带 Origin 时必须同源；服务端每 25 秒 ping，收不到 pong 就断开）和 `GET /api/events`（SSE）推同一份事件。服务端在 `main.ts` 的 `attachWebSockets` 里统一分发 `/api/events/ws` 和 `/api/desktop/vnc` 的升级请求，未匹配路径一律回 404 并销毁 socket（同时接住错误事件避免客户端 RST 引发未处理异常）。每个页面只开一条实时连接（`web/src/api.ts` 的 `events`），其他模块经 `store.ts` 的 `subscribeEvents` / `subscribeConnection` 订阅，不自己建连接：HTTP/1.1 下同一源最多 6 条并发连接，长连接多了会把普通请求堵住。前端先连 WebSocket（不占 HTTP 连接池），断线按 1–15 秒退避重连、`online` 时立刻重连；这一页一次都没连上（反向代理没配升级）就退回 SSE。连接真正打开后才通知 `open`（还在握手时拉的快照会漏掉推送）；一个订阅者出错只记日志，不拦住其他订阅者和重连补拉。`assistant_topic` 推送助手话题新建或摘要变化；`item`、`delta`、`router-activity`、`page-live` 均带可选 `topicId` 以区分主对话与助手话题；`desktop-screens` 同时携带各屏幕的 `users`（`DesktopScreenUser[]`）和 `connected`（Hob 当刻有没有连着 desktopd）。`page-live` 推送对话页面的完整草稿及完成或失败状态；进行中的草稿在内存中，可从对话条目接口恢复。`router-activity` 推送助手对话的思考 / 工具状态和中文标签（思考中的标签是模型当前思考的最后一段，压成一行，节流约 200ms；不进对话记录），文字开始输出、停止或结束时清空；当前状态只存内存，并随助手概要和助手话题概要返回供刷新和重连恢复。Worker 的 `activity` 仍是独立的任务活动流。事件类型见 `HobEvent`。前端断线重连后重新拉 bootstrap 和当前对话。连接上带 `clientId`，断开时服务端把这台客户端的可见性一起清掉，所以连接打开和重连后页面都会强制再报一次可见性和当前查看的会话（`reportVisibility({ force: true })`）。
 
 ## 国际化
 
@@ -698,10 +793,22 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 - 可安装：`web/public/manifest.webmanifest`（Hob，standalone）+ `web/public/icons/` 的图标（192 / 512 any、512 maskable、apple-touch-icon 180、favicon 32）。图标由 `node scripts/make-icons.mjs` 把 hob 像素火苗截图生成，出图提交进仓库。
 - Service worker（`web/public/sw.js`，手写，无依赖）：导航 network-first（断网回退缓存的 index.html），`/assets/*`、`/icons/*`、`/fonts/*` cache-first，`/api/*` 一律不拦不缓存。只在生产构建里注册（`web/src/pwa.ts`）。新版本装好不自动接管，页面提示「有新版本 · 刷新」，点了才 `skipWaiting`。
 - iOS：`env(safe-area-inset-*)` 给列表页、对话页输入框、全屏页头部留出安全区。
-- Web Push：`web-push`，VAPID 密钥首次用时生成，和订阅一起存 `HOB_HOME/system/push.json`（0600、原子写）；subject 是 `mailto:` + 设置 → 通知里填的邮箱，没填用 Hob 的项目主页（Apple 不认 `mailto:…@localhost`）。推送只来自助手：助手出审批（该助手开了“需要我回答或做完时通知我”）、助手回合把一件事做完或失败时发出；任务的提问、结束都只交给助手，不直接推给用户，任务的提问也不计入首页和助手头像的「等你确认」。标题是助手名，点开跳 `/?a=<助手id>`；助手话题跳 `/#/chat/<助手id>/topic/<话题id>`；群里提的问题跳群聊页 `/#/group/<gid>`。只有客户端正聚焦看着对应对话（或兼容未报 target 的旧客户端）才静默推送；推送服务回 404/410 或 Apple 的 `VapidPkHashMismatch`（订阅用的是旧密钥）的订阅自动删掉，其他失败写日志，「发送测试通知」如实显示原因；页面开推送时浏览器里现有订阅的公钥对不上，先退掉再重订。页面里不再用浏览器 `Notification` 提醒。
+- Web Push：`web-push`，VAPID 密钥首次用时生成，和订阅一起存 `HOB_HOME/system/push.json`（0600、原子写）；subject 是 `mailto:` + 设置 → 通知里填的邮箱，没填用 Hob 的项目主页（Apple 不认 `mailto:…@localhost`）。推送只来自助手：助手出审批（该助手开了“需要我回答或做完时通知我”）、助手回合把一件事做完或失败时发出；任务的提问、结束都只交给助手，不直接推给用户，任务的提问也不计入首页和助手头像的「等你确认」。标题是助手名，点开跳 `/?a=<助手id>`；助手话题跳 `/#/chat/<助手id>/topic/<话题id>`；群里提的问题跳群聊页 `/#/group/<gid>`。发不发：客户端正聚焦看着这个对话（或兼容未报 target 的旧客户端）就不推；没有任何客户端在前台时马上推；有客户端在前台但停在别的对话或首页上，先记下来，等 2 分钟（常量 `PUSH_DEFER_MS`，只在内存里，重启丢掉）到点再看一眼，调用方传进来的判断说已经不用了就丢掉——对话看还有没有未读，审批看还是不是 `pending`，交互卡片看还是不是 `open`（`push.ts` 不认对话类型）；等待期间同一个对话又来了新的，只留最新的那条。推送带对话的 target 作 `tag`，`sw.js` 用它作通知的 `tag` 并 `renotify: true`，同一对话在通知中心只留最新一条，替换时照样提醒。iOS 不让静默推送撤回已经显示的通知，所以页面回到前台（启动、`visibilitychange`、重新聚焦）时取 `registration.getNotifications()`，按通知里的地址找回对应的对话（`shared/push-target.ts` 的 `targetOfPushUrl`），已经没有未读的 `close()`，还有未读的和认不出对话的留着（群列表比助手晚到，到了再收一遍）；打开某个对话时也把这个对话的通知收掉。推送服务回 404/410 或 Apple 的 `VapidPkHashMismatch`（订阅用的是旧密钥）的订阅自动删掉，其他失败写日志，「发送测试通知」如实显示原因；页面开推送时浏览器里现有订阅的公钥对不上，先退掉再重订。页面里不再用浏览器 `Notification` 提醒。
 
 ## 前端
 
+- 样式档位写在 `web/src/styles.css` 开头的 `:root` 里，写新样式一律用档位，不写 px 字面值；确实特殊的尺寸（页面级大标题、头像与图标、图表、动画位移）才留在原处，并在那一行注明为什么。
+
+  | 类别 | 档位 | 用在哪 |
+  |---|---|---|
+  | 字号 | `--fs-xs` 11 · `--fs-sm` 12 · `--fs-md` 13 · `--fs-base` 14 · `--fs-lg` 15 · `--fs-xl` 20 | 角标与标签、说明与时间、按钮与列表次要文字、正文与表单、消息正文与区段标题、大数字 |
+  | 间距 | `--sp-1` 2 · `--sp-2` 4 · `--sp-3` 6 · `--sp-4` 8 · `--sp-5` 10 · `--sp-6` 12 · `--sp-7` 14 · `--sp-8` 16 · `--sp-9` 20 · `--sp-10` 24 | padding / margin / gap；主尺是 4·8·12·16·24，中间几档是界面本来就在用的值（并到 4px 网格会让整页挪 2px） |
+  | 圆角 | `--r-sm` 6 · `--r-md` 10 · `--r-lg` 14 · `--r-xl` 18 · `--r-pill` 999 | 标签与小键、按钮与输入框与列表行、卡片与气泡、对话框与底部面板与整块画布、胶囊与开关 |
+  | 墨色透明度 | `--tint-1` 4% · `--tint-2` 7% · `--tint-3` 12% | `color-mix(in srgb, var(--text) var(--tint-n), …)`：悬停底纹、选中、需要看清的描边 |
+  | 层级 | `--z-base` 1 · `--z-float` 20 · `--z-menu` 50 · `--z-dialog` 1200 · `--z-toast` 1300 | 页内层叠、页内浮层与全屏预览、菜单、对话框遮罩、toast 与拖动幽灵 |
+  | 阴影 | `--shadow-xs` / `--shadow-sm`（明暗各一份） | 小件抬起、整块画布的一层薄影；菜单、对话框、toast、右栏的投影强度各不相同，保留字面值 |
+
+  颜色仍是原来那套语义色（`--bg` `--text` `--accent` 等，五套配色 × 明暗），阴影和发丝线跟着明暗走，尺寸档位只有一份。
 - 照 `docs/design/v2/index.html` 做（那是唯一的视觉真相源：CSS 变量、尺寸、组件都直接搬）。截图 `s1~s6.png` 是验收对照。
 - 桌面主区域有**两种界面样式**，在设置 → 外观 →「界面样式」里换，默认是**圆角**：圆角时左栏铺在暖灰外底上，对话区、首页、右栏和设置、插件、知识库、收藏等整页的正文是内嵌的圆角画布（0.5px 发丝描边 + 分层阴影，滚动条平时藏起来、悬停才出现并上下让开 20px 不跑进圆角）；平铺时整页铺满，和以前一样。手机两种样式都是整页平铺。这项只存在这台设备的浏览器（localStorage 的 `hob.layout`），平铺挂在 `<html data-layout="flat">` 上（圆角不挂属性，所以首屏不用等脚本也不会先闪一下平铺），首屏由 `index.html` 里那段脚本先挂好；颜色由配色管，和界面样式互不影响。
 - 头像：所有助手（含主助手）共用当前启用的一套头像，在设置 → 外观 →「头像」里换。**一套头像 = 形象 × 画风**：形象是这套里有哪些角色（`cast` 指向一张角色表，如「动物」；没有 `cast` 的系列自己就是一个形象，如「火苗」）；画风是怎么画（`shared/avatar-styles.ts` 的画风库：id、中英文名、制作方式 `svg` / `image`、生图后是否转成格子）。系列上可选的 `style` 记画风 id；没标 `style`、或者画风库不认识的，画风那一项用系列自己的名字（用户沿用「动物」自己做的那种，比如「毛毡动物」）；既没 `cast` 也没 `style` 的（自己设计的、插件装的）画风显示「原画风」。`groupAvatarSeries` 把登记表按形象归类：`cast` 相同的系列是同一个形象（形象名用角色表的名字），同一形象里的画风按系列在列表里的先后；形象按列表先后排，自带在前（火苗第一），然后是自己设计的、插件装的。数据仍然全在系列上（`HOB_HOME/avatars/user-*/series.json`、插件里声明的 series.json），当前用哪一套存 `general.avatarSeries`（系列 id），不迁移。系列是一份数据（`shared/avatar-series.ts`），三种 `kind`：
@@ -718,11 +825,11 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
   - 眼睛能挪多远按角色算（`eyeReach`）：左、右、上、下四个方向分开算，两只眼睛一起平移时，每个眼睛像素扫过的格子加上移动那一侧要留的一格间隔都得是 eyeBg；眼睛原图里本来就贴着某处（间距 0）的那一侧不要求额外间隔，但也不能再靠近。关键帧的位移点都在横向 ±1.4、纵向 ±1 格的矩形里（`EYE_MOTION_X` / `EYE_MOTION_Y`，改关键帧时跟着改），先每个方向单独算上限，再按四个象限查斜着的组合（左下、左上、右下、右上）：象限的角落放不下时，两轴从各自的上限按同一个比例一起缩，取还放得下的最大比例（保住斜着看的方向，不让一个轴满一个轴空），然后每个方向取所有象限里最紧的那一个；四个象限都从单轴上限起算，不按顺序互相影响，所以对称的画左右算出来也对称。渲染时四个方向各一个变量：`--eye-l` / `--eye-r` / `--eye-u` / `--eye-d`（每 1 个关键帧系数走几格，不超过 size/16）；关键帧里正 x 用 `--eye-r`、负 x 用 `--eye-l`，y 同理。火苗是参照系列：关键帧就是照它调的，道具故意画到脸边，它的步长固定是 size/16，也不查空地；其他像素角色四个方向里至少两个能挪才校验通过，否则报出哪些方向不行、会贴到什么。还有 0 的多半是画的问题：眼睛旁边或下边紧贴着描边（比如狐狸右眼右侧一格就是 `k`），不是算法扣的，改画法把那格留白就能动。生图那批里这种事由 `convert.py` 自己处理：眼睛 3×3 邻域里属于描边色、又跟眼睛连着的那几格改回眼睛底色，眼睛斜角上的孤点也并掉；新做法自己设计时照这个做一遍再跑 `check.ts`。两轴一起收也意味着一条方向会被另一条拖少：脸往上变窄的角色（鹿往上看只剩 0.4 格、松鼠 0.6 格）。这是四个方向共用一套步长换来的；要同时有满格往上和满格左右，得给斜着的关键帧单开变量，现在没做。
   - 助手设置的头像选择器（`web/src/components/Panel.tsx` 的 `SpritePicker`）不再分火苗和别的形象：一个网格，所有头像（预设加自定义），每格画这个头像在当前这一套里的图，没图的画它火苗里的样子、淡一些；当前的高亮；颜色照旧（图片系列不摆）。最后一格「＋」在能生成时出现：新做一个自定义头像（`POST /api/faces { assistantId }`）、指过去、开始画（标志物照新建助手的做法在后台写；没开始画就把原因带回来，面板上可重试）。火苗下没有「＋」。`create_assistant` 的参数不变（`sprite` 仍必填），建好以后按「缺头像时自动生成」那一节处理，工具返回里加一句事实；`set_avatar` 见工具表。
   - 设置 → 外观的「头像」分两行（`web/src/components/AvatarPicker.tsx`）：第一行每个形象一张卡（摆主助手和两三个别的在用头像、形象名、有几种画风），点一下只是切到这个形象看它的画风，不立刻换；第二行是这个形象已经有的画风，每张卡摆主助手在这个画风下的图（按 face 取），点一下就把 `general.avatarSeries` 换成那一套（所有助手一起换），正在用的那张有选中标记。下面两个入口：「看这一套的全部头像」进当前形象的系列详情页，「设计一套新的」进设计页（一句话 → 选角 → 定基准 → 画其余的，见「自己设计一整套系列」）。草稿照样标「设计中」，点了进设计页接着做；没加载的系列在下面说清哪里不对。详情页（`#/settings/appearance/series/<系列 id>`）网格列的是这一套里的头像，不是助手：有助手在用的排前面（主助手的第一），格下写用它的助手名（几个用顿号连、放不下截断）；没人用的排后面不写字；有助手在用、这一套里还没有图的画淡一些的火苗占位，算缺图。点一格弹出 128 的大图：有图的「重画」、缺图的「生成」；这套不能生成就没有按钮，图像生成没配置时换成说明和去设置的链接。底部是「使用」/「正在使用」，有缺图且能生成时加「生成 n 个」。生成过程在对应位置展开进度卡（角色 → 出图 → 规整 → 检查，每步带产物，重画追加一组原因）。
-- 桌面三栏与多话题二级页：左栏首页（置顶大头像可按住拖动换位置，先后存助手的 `pinOrder`，下面是分组列表、收起的助手、底部设置）、中间对话、右栏（正在做 + 定时 / 定时编辑 / 规则 / 模型 / 助手与群设置，可收起）。多话题助手和群共用二级页交互（桌面左栏切为 `AssistantSidebar` / `GroupSidebar`，手机在列表页和对话页之间增加 `"topics"` 话题列表页 `MobileAssistantTopics` / `MobileTopics`），列出主对话/综合、进行中话题（群话题置顶的排前）和已关闭话题；多话题助手新建话题先进入空白输入页、发出首句才真正创建。首页列表不展开话题行，由 `web/src/home.ts` 把主对话与各话题的未读数、忙闲、待答审批和最近一条汇总到首页助手行（单会话助手行为不变）。助手设置页提供单向「对话方式」切换及确认框，草稿卡显示对话方式。
+- 桌面导航与多话题二级页：最左边一条竖栏（照 Slack 电脑版），上面首页、动态、应用、收藏、知识库、插件，最底下设置（插件有可更新、Hob 有新版本时各自带一个绿点）。竖栏的「首页」管对话列表这一栏：左栏是对话列表，右边没打开对话时是首页（`Home`），在列表里点一个对话就换成对话，点竖栏「首页」回到首页，两种情况竖栏都选中「首页」。动态（`FeedPage`，宽屏两列错落排）、应用、收藏、知识库、插件、设置都是整页，不带对话列表，竖栏固定在最左边。左栏只放对话列表（置顶大头像可按住拖动换位置，先后存助手的 `pinOrder`，下面是分组列表、收起的助手），中间对话，右栏（正在做 + 定时 / 定时编辑 / 规则 / 模型 / 助手与群设置，可收起）。多话题助手和群共用二级页交互（桌面左栏切为 `AssistantSidebar` / `GroupSidebar`，手机在列表页和对话页之间增加 `"topics"` 话题列表页 `MobileAssistantTopics` / `MobileTopics`），列出主对话/综合、进行中话题（群话题置顶的排前）和已关闭话题；多话题助手新建话题先进入空白输入页、发出首句才真正创建。首页列表不展开话题行，由 `web/src/home.ts` 把主对话与各话题的未读数、忙闲、待答审批和最近一条汇总到首页助手行（单会话助手行为不变）。助手设置页提供单向「对话方式」切换及确认框，草稿卡显示对话方式。
 - 路由（`web/src/route.ts`）：`#/chat/<aid>[/<右栏页>]`、`#/chat/<aid>/topic/<tid>[/<右栏页>]`、`#/group/<gid>[/<右栏页>]`、`#/settings[/<分栏>]`、`#/plugins[/<id|market|new>]`、`#/knowledge`、`#/stars`；右栏子页支持 `topicRules`、`topicModels` 等。
 - 右栏按当前会话呈现：群综合与多话题助手主对话汇总全部话题（标注话题名），在这里改设置改的是上级；群话题与助手话题右栏仅显示本话题的任务、定时、知识库产出（`exact` / `topicId`）、规则页（`topicRules`，展示跟随/改过/本话题及停用的上级规则并支持恢复跟随）、模型页（`topicModels`）和云桌面状态（`panelDesk`）。群右栏成员行显示头像忙闲圆点与生效的任务模型下拉框；成员详情页（`GroupMemberModels`）只编辑任务模型，对话模型为只读显示及来源提示。
-- 设置页：通用、服务商、模型、记忆、图像生成、联网搜索、技能、任务、消耗、通知、关于都是真页面；MCP 服务从插件页管理，旧的 `#/settings/mcp` 地址跳到 `#/plugins`。
-- 手机（宽 < 768px）：列表页（顶部在跑的任务行 + 助手）、话题二级页（群与多话题助手）和对话页。
+- 设置页：通用、服务商、模型、记忆、图像生成、联网搜索、技能、任务、消耗、后台功能、通知、关于都是真页面；旧地址 `#/settings/push`（动态、主动联系原来在这里）仍打开通知页，页上写一句已移到后台功能；MCP 服务从插件页管理，旧的 `#/settings/mcp` 地址跳到 `#/plugins`。
+- 手机（宽 < 768px）：底部一颗悬浮的玻璃胶囊标签栏，五个标签——首页、对话、动态、应用、我（收藏、知识库、插件、设置），电脑竖栏没有单独的「对话」（并在首页里），手机「我」里的收藏、知识库、插件、设置在电脑竖栏上直接摆出来；切走的那页只是藏起来，回来时滚动位置还在，对话、设置这些整页盖上来时标签栏被盖住。首页是 `PhoneHome`（问候和日期、三个数字方块、一句话入口和推荐胶囊、等你处理横滑卡、进行中和今天的分组），不照搬电脑的模块。标签下面还是列表页（顶部在跑的任务行 + 助手）、话题二级页（群与多话题助手）和对话页。
 - 浅色为主，深色按系统或设置切换（index.html 里的 `.dark` 变量）。
 - 不用 UI 组件库、不用 CSS 框架；React + 手写 CSS。
 

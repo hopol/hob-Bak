@@ -6,8 +6,8 @@ import type { SettingsSection } from "./route.ts";
 export const SECTION_GROUPS: { id: "basics" | "capabilities" | "workspace" | "usage"; items: SettingsSection[] }[] = [
   { id: "basics", items: ["general", "appearance", "rules", "push"] },
   { id: "capabilities", items: ["providers", "models", "memory", "image", "knowledge", "search"] },
-  { id: "workspace", items: ["skills", "desktop", "work"] },
-  { id: "usage", items: ["usage", "about"] },
+  { id: "workspace", items: ["skills", "desktop", "apps", "work"] },
+  { id: "usage", items: ["usage", "background", "about"] },
 ];
 
 export function sectionGroupLabel(id: (typeof SECTION_GROUPS)[number]["id"]): string {
@@ -32,8 +32,10 @@ export function sectionLabel(id: SettingsSection): string {
     case "search": return t("联网搜索");
     case "skills": return t("技能");
     case "desktop": return t("云桌面");
+    case "apps": return t("应用");
     case "work": return t("任务");
     case "usage": return t("消耗");
+    case "background": return t("后台功能");
     case "push": return t("通知");
     case "about": return t("关于");
   }
@@ -53,8 +55,10 @@ export function sectionIcon(id: SettingsSection): IconName {
     case "search": return "globe";
     case "skills": return "book";
     case "desktop": return "monitor";
+    case "apps": return "apps";
     case "work": return "tasks";
     case "usage": return "chart";
+    case "background": return "spark";
     case "about": return "info";
   }
 }
@@ -78,7 +82,7 @@ function sectionKeywords(id: SettingsSection): string {
     case "models":
       return [t("默认模型"), t("任务的思考档"), t("可用模型"), t("添加模型"), t("用途说明"), t("思考强度"), t("对话模型"), t("默认任务模型"), "model roster thinking"].join(" ");
     case "memory":
-      return [t("本地记忆"), t("提供者"), t("部署方式"), t("服务地址"), t("Token"), t("本机配置"), "memory lore"].join(" ");
+      return [t("本地记忆"), t("提供者"), t("部署方式"), t("服务地址"), t("Token"), t("API Key"), t("设备授权"), t("导入本地记忆"), t("本机配置"), "memory kioku lore device auth"].join(" ");
     case "image":
       return [t("图像生成"), t("生成方式"), t("服务地址"), t("模型名称"), t("默认尺寸"), "image openai"].join(" ");
     case "knowledge":
@@ -89,10 +93,14 @@ function sectionKeywords(id: SettingsSection): string {
       return [t("技能"), t("Hob 的技能"), t("Lore 技能"), t("本机技能"), t("导入技能"), "skills claude codex"].join(" ");
     case "desktop":
       return [t("云桌面"), t("启用"), t("连接"), t("地址"), t("令牌"), t("打开桌面"), "desktop vnc browser"].join(" ");
+    case "apps":
+      return [t("应用"), t("应用端口"), t("对外地址"), t("独立端口"), t("另一个域名"), t("子域名"), t("同源"), t("反向代理"), t("能不能连上"), "apps port domain subdomain reverse proxy"].join(" ");
     case "work":
       return [t("任务"), t("最大并行任务数"), t("无响应判定时间"), t("任务记录"), t("查看全部任务"), "jobs work timeout"].join(" ");
     case "usage":
       return [t("消耗"), t("请求"), t("输入 token"), t("输出 token"), t("花费"), t("单价"), t("缓存命中"), "usage token cost"].join(" ");
+    case "background":
+      return [t("后台功能"), t("动态"), t("主动联系"), t("推荐提问"), t("首页推荐"), t("沉淀技能"), t("话题自动起名"), t("头像标志物"), t("记忆"), "background features feed proactive follow-up"].join(" ");
     case "about":
       return [t("关于"), t("Hob 版本"), t("数据目录"), t("有新版本 {version}"), "GitHub about version"].join(" ");
   }

@@ -1,6 +1,7 @@
 // 一个小的外部 store：bootstrap + 当前对话 + jobs/approvals/drafts 按 id 存，SSE 事件合并进来。
 import "./i18n/en/index.ts";
 import { parseRoute, type SettingsSection } from "./route.ts";
+import { homeLayout, type HomeLayout } from "./home.ts";
 import { clampSideWidth, SIDE_WIDTH_MAX, SIDE_WIDTH_MIN } from "./sidebar-resize.ts";
 import { useRef, useSyncExternalStore } from "react";
 import { setGeneratedAvatarCharacters } from "../../shared/avatar-series.ts";
@@ -9,7 +10,13 @@ import { parseSprite } from "../../shared/sprites.ts";
 import { allAvatarSeries, avatarName, getAvatarSeries, registeredAvatarSeries, setExtraAvatarSeries, type AvatarSeries } from "../../shared/avatar-series.ts";
 import { currentLocale, localeFromBrowser, setLocale as setSharedLocale, t, type Locale } from "../../shared/i18n.ts";
 import { conversationTarget } from "../../shared/push-target.ts";
+import { closeReadShownNotifications, closeShownNotificationsOf } from "./push.ts";
 import type {
+  AppAccess,
+  AppLogLine,
+  AppStats,
+  AppSummary,
+  AppsSettings,
   PluginModelOverridePatch,
   StarredMessage,
   ConversationRef,
@@ -22,6 +29,7 @@ import type {
   AvatarGenRun,
   AvatarGenView,
   Face,
+  HomeSuggestion,
   LookPatch,
   Bootstrap,
   ClaudeCodeSettings,
@@ -44,6 +52,11 @@ import type {
   JobsPage,
   JobStatus,
   JobStep,
+  KiokuDevicePollResult,
+  KiokuDeviceStartResult,
+  KiokuImportView,
+  KiokuTestResult,
+  LocalMemoryMigrateResult,
   LoreImportView,
   ModelsView,
   MemoryConfig,
@@ -75,7 +88,7 @@ import type {
 import type { AssistantSkill } from "../../shared/skills.ts";
 import type { KnowledgeCollection, KnowledgeEntry, KnowledgeGroup } from "../../shared/knowledge.ts";
 import { defaultSearch, type SearchProviderName, type SearchSettings } from "../../shared/search.ts";
-import { ApiError, realApi, type AvatarDesignInput, type AvatarDesignRole, type HobApi } from "./api.ts";
+import { ApiError, realApi, type AvatarDesignInput, type AvatarDesignRole, type FeedPost, type HobApi } from "./api.ts";
 import { applyDelta, mergeItems } from "./merge.ts";
 import { shouldOpenLive } from "./page-live.ts";
 import { clearFresh, flashItem, markFresh } from "./motion.ts";
@@ -107,6 +120,8 @@ export interface WorklogState {
 }
 export type PluginPage = "installed" | "market" | "new";
 export type MobilePage = "list" | "topics" | "chat";
+/** 手机底部标签栏：首页、对话、我。切标签不进历史，返回键照旧退对话、退设置这些叠上去的页。 */
+export type MobileTab = "home" | "chats" | "feed" | "apps" | "me";
 export type { SettingsSection } from "./route.ts";
 
 /** 设置分栏下的一层：手机标题栏显示 title，返回回到分栏。 */
@@ -167,6 +182,25 @@ export interface ScrollTarget {
 export interface State {
   stars: StarredMessage[];
   starsError: string | null;
+  /** 页面：助手做出来的网页，定时更新的排在前面 */
+  /** 首页的动态（新的在前）；拉不到就是空的，首页那一块不出现 */
+  feed: FeedPost[];
+  /** 动态拉不到时的原因；首页那一块照实说，不用空列表冒充没有内容 */
+  feedError: string | null;
+  apps: AppSummary[];
+  appsError: string | null;
+  appsFilter: string | null; // 按哪个助手或群筛（id）；null 是全部
+  openAppId: string | null; // 打开着的应用；null 是列表
+  appReturn: PanelPage[] | null; // 从对话里点进应用时记下右栏，返回时回到对话；null 是从列表进的
+  appLog: AppLogLine[] | null; // 打开着的应用最近的输出；null 是还没取到
+  /** 打开着的应用的访问和运行数据；null 是还没取到 */
+  appStats: AppStats | null;
+  appKey: AppKeyInfo | null; // 打开着的应用的访问密钥和带密钥的链接（只有「有密钥的人」档位才取）；null 是还没取到
+  /** 设置 → 应用：现在的方式、端口和地址（只读） */
+  appsSettings: AppsSettings | null;
+  appsSettingsError: string | null;
+  /** 最近一次去应用地址探测的结果；没探过是 null。探不通时应用的「打开」换成「地址打不开」 */
+  appsProbe: AppsProbe | null;
   phase: "loading" | "login" | "ready" | "error";
   error: string | null; // 致命错误（无法连接后端）
   notice: string | null; // 一次性的操作失败提示
@@ -184,11 +218,12 @@ export interface State {
   routines: Routine[];
   approvals: Record<string, Approval>;
   drafts: Record<string, Draft>;
+  homeSuggestions: HomeSuggestion[]; // 首页输入框下面的推荐，服务端后台生成
   cards: Record<string, CardRecord>;
   settings: SettingsFile;
   locale: Locale;
   globalRules: { rules: Rule[] | null; error: string | null; busy: boolean };
-  page: "main" | "settings" | "knowledge" | "plugins" | "stars";
+  page: "main" | "settings" | "knowledge" | "plugins" | "stars" | "apps" | "feed";
   pluginId: string | null;
   pluginPage: PluginPage;
   pluginInstall: Record<string, PluginInstallProgress>;
@@ -237,6 +272,7 @@ export interface State {
   pending: Record<string, PendingMessage[]>; // 发件箱：点了发送还没被服务端那条顶替的消息
   nonce: number; // 让输入框重新聚焦／重新量高度
   mobile: MobilePage;
+  mtab: MobileTab; // 手机根页显示哪个标签（mobile 是 list 时）
   sheet: boolean; // 手机上右栏内容的全屏页
   menu: { id: string; x: number; y: number } | null; // 助手右键 / 长按菜单（视口坐标）
   tick: number; // 定时刷新“进行中 · N 分钟”
@@ -244,6 +280,8 @@ export interface State {
   updateReady: boolean; // 新版本装好了，等用户点「刷新」
   loggingIn: boolean;
   desktopLogin: { approvalId: string; assistantId: string } | null;
+  /** 电脑上在右栏展开里就地接管的屏幕 */
+  deskTake: string | null;
   scrollTarget: ScrollTarget | null;
 }
 
@@ -289,6 +327,15 @@ export function loadSideWidth(): number | undefined {
 
 export function saveSideWidth(width: number | null) {
   saveUi({ sideWidth: width === null ? null : clampSideWidth(width) });
+}
+
+/** 电脑首页的模块排布：存在这台浏览器里，没排过就用默认的。 */
+export function loadHomeLayout(): HomeLayout {
+  return homeLayout(loadUi().homeLayout);
+}
+
+export function saveHomeLayout(layout: HomeLayout) {
+  saveUi({ homeLayout: layout });
 }
 /** 这台页面客户端的标识：上报可见性；SSE 断了服务端就把这台当不可见。 */
 const CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -352,6 +399,11 @@ function saveGroupPrefs(prefs: Record<string, GroupPrefs>) {
 }
 
 const themeFromUrl = params.get("dark") === "1";
+/** 手机打开先看首页；演示和测试可以用 ?tab=chats / ?tab=me 指定。 */
+function initialTab(): MobileTab {
+  const tab = params.get("tab");
+  return tab === "chats" || tab === "feed" || tab === "apps" || tab === "me" ? tab : "home";
+}
 
 /** 打开页面时地址里的 hash；读一次，后面 history 会改写地址。 */
 const bootRoute = parseRoute(location.hash);
@@ -390,12 +442,26 @@ function initial(): State {
     routines: [],
     approvals: {},
     drafts: {},
+    homeSuggestions: [],
     cards: {},
     settings: { revision: 0, settings: EMPTY_SETTINGS },
     locale: initialLocale,
     globalRules: { rules: null, error: null, busy: false },
     stars: [],
     starsError: null,
+    feed: [],
+    feedError: null,
+    apps: [],
+    appsError: null,
+    appsFilter: null,
+    openAppId: null,
+    appReturn: null,
+    appLog: null,
+    appStats: null,
+    appKey: null,
+    appsSettings: null,
+    appsSettingsError: null,
+    appsProbe: null,
     page: "main",
     pluginId: null,
     pluginPage: "installed",
@@ -442,6 +508,7 @@ function initial(): State {
     pending: {},
     nonce: 0,
     mobile: "list",
+    mtab: initialTab(),
     sheet: false,
     menu: null,
     tick: 0,
@@ -449,6 +516,7 @@ function initial(): State {
     updateReady: false,
     loggingIn: false,
     desktopLogin: null,
+    deskTake: null,
     scrollTarget: null,
   };
   if (MOCK) {
@@ -464,6 +532,11 @@ function initial(): State {
     state.theme = ui.dark ? "dark" : "light";
     const key = pendingKeyOf(state);
     if (key && ui.text) state.composerDrafts.set(key, { ...EMPTY_COMPOSER, text: ui.text });
+  }
+  // ?view=feed：演示直接停在动态。电脑上是竖栏「动态」那一整页，手机上是底部「动态」标签。
+  if (params.get("view") === "feed") {
+    state.mtab = "feed";
+    if (!isNarrow()) state.page = "feed";
   }
   const aParam = params.get("a");
   if (aParam) state.sel = aParam;
@@ -487,6 +560,14 @@ function initial(): State {
   }
   if (bootRoute.stars) state.page = "stars";
   if (bootRoute.knowledge) state.page = "knowledge";
+  if (bootRoute.apps) {
+    state.page = "apps";
+    state.openAppId = bootRoute.appId ?? null;
+  }
+  if (bootRoute.feed) {
+    if (isNarrow()) state.mtab = "feed";
+    else state.page = "feed";
+  }
   if (bootRoute.settings) {
     state.page = "settings";
     state.section = bootRoute.section;
@@ -1002,11 +1083,16 @@ export async function testImage(body: {
 /** 结果带成功/失败：记忆页要原样显示失败原因，不能静默回退。 */
 export type MemoryResult =
   | { ok: true; config: MemoryConfig }
-  | { ok: false; error: string };
+  | { ok: false; error: string; conflict?: boolean };
+
+function syncMemoryRevision(config: MemoryConfig): MemoryConfig {
+  set((s) => (config.revision > s.settings.revision ? { settings: { ...s.settings, revision: config.revision } } : {}));
+  return config;
+}
 
 export async function loadMemory(): Promise<MemoryResult> {
   try {
-    return { ok: true, config: await api.memory() };
+    return { ok: true, config: syncMemoryRevision(await api.memory()) };
   } catch (e) {
     return { ok: false, error: t("无法读取记忆设置：{error}", { error: errText(e) }) };
   }
@@ -1014,17 +1100,20 @@ export async function loadMemory(): Promise<MemoryResult> {
 
 export async function saveMemoryProvider(revision: number, provider: MemoryProvider): Promise<MemoryResult> {
   try {
-    const config = await api.putMemory(revision, provider);
-    set((s) => ({ settings: { ...s.settings, revision: Math.max(s.settings.revision, config.revision) } }));
+    const config = syncMemoryRevision(await api.putMemory(revision, provider));
     return { ok: true, config };
   } catch (e) {
-    return { ok: false, error: errText(e) };
+    return {
+      ok: false,
+      error: errText(e),
+      ...(e instanceof ApiError && e.status === 409 ? { conflict: true } : {}),
+    };
   }
 }
 
 export async function saveMemoryLore(body: { baseUrl: string; token?: string }): Promise<MemoryResult> {
   try {
-    return { ok: true, config: await api.putLore(body) };
+    return { ok: true, config: syncMemoryRevision(await api.putLore(body)) };
   } catch (e) {
     return { ok: false, error: errText(e) };
   }
@@ -1050,7 +1139,81 @@ export async function loadLoreImport(): Promise<{ ok: true; view: LoreImportView
 /** 把本机的 Lore 连接导进 Hob 自己的配置。 */
 export async function importLore(): Promise<MemoryResult> {
   try {
-    return { ok: true, config: await api.importLore() };
+    return { ok: true, config: syncMemoryRevision(await api.importLore()) };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
+}
+
+export async function putKioku(body: { baseUrl: string; apiKey?: string }): Promise<MemoryResult> {
+  try {
+    return { ok: true, config: syncMemoryRevision(await api.putKioku(body)) };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
+}
+
+export async function kiokuTest(body: { baseUrl?: string; apiKey?: string }): Promise<
+  { ok: true; result: KiokuTestResult } | { ok: false; error: string }
+> {
+  try {
+    return { ok: true, result: await api.kiokuTest(body) };
+  } catch (e) {
+    return { ok: false, error: t("测试请求失败：{error}", { error: errText(e) }) };
+  }
+}
+
+export async function startKiokuDeviceAuth(body: { baseUrl: string; clientName?: string }): Promise<
+  { ok: true; flow: KiokuDeviceStartResult } | { ok: false; error: string }
+> {
+  try {
+    return { ok: true, flow: await api.startKiokuDeviceAuth(body) };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
+}
+
+export async function pollKiokuDeviceAuth(id: string): Promise<
+  { ok: true; result: KiokuDevicePollResult } | { ok: false; error: string }
+> {
+  try {
+    const result = await api.pollKiokuDeviceAuth(id);
+    if (result.status === "approved") syncMemoryRevision(result.memory);
+    return { ok: true, result };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
+}
+
+export async function cancelKiokuDeviceAuth(id: string): Promise<void> {
+  try {
+    await api.cancelKiokuDeviceAuth(id);
+  } catch {
+    /* 取消失败不阻断页面关闭或切换 */
+  }
+}
+
+export async function kiokuImport(): Promise<{ ok: true; view: KiokuImportView } | { ok: false; error: string }> {
+  try {
+    return { ok: true, view: await api.kiokuImport() };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
+}
+
+export async function importKioku(profile?: string): Promise<MemoryResult> {
+  try {
+    return { ok: true, config: syncMemoryRevision(await api.importKioku(profile)) };
+  } catch (e) {
+    return { ok: false, error: errText(e) };
+  }
+}
+
+export async function migrateLocalMemoryToKioku(): Promise<
+  { ok: true; result: LocalMemoryMigrateResult } | { ok: false; error: string }
+> {
+  try {
+    return { ok: true, result: await api.migrateLocalMemoryToKioku() };
   } catch (e) {
     return { ok: false, error: errText(e) };
   }
@@ -1267,6 +1430,13 @@ export async function login(password: string) {
   }
   set({ loggingIn: false, phase: "loading" });
   await loadBootstrap();
+  // 从别的地址跳来登录的（比如打开私有应用时的登录握手，/?next=/apps-auth?…）：登录后回到那里，只认同一个源
+  const next = new URLSearchParams(window.location?.search ?? "").get("next");
+  if (!next) return;
+  try {
+    const target = new URL(next);
+    if (target.origin === window.location?.origin) window.location.replace(target.href);
+  } catch { /* 不合法的 next 就留在首页 */ }
 }
 
 export async function logout() {
@@ -1279,7 +1449,7 @@ export async function logout() {
   } catch {
     /* 后端没有退出接口时也要能把界面退回登录页 */
   }
-  set({ phase: "login", assistants: [], assistantTopics: [], items: {}, profiles: {}, assistantTopicConfigs: {}, assistantSkills: {}, jobs: {}, routines: [], approvals: {}, drafts: {}, cards: {}, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, composerDrafts: new Map(), scrollTarget: null });
+  set({ phase: "login", assistants: [], assistantTopics: [], items: {}, profiles: {}, assistantTopicConfigs: {}, assistantSkills: {}, jobs: {}, routines: [], approvals: {}, drafts: {}, homeSuggestions: [], cards: {}, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, composerDrafts: new Map(), scrollTarget: null });
 }
 
 let groupRetry: ReturnType<typeof setTimeout> | undefined;
@@ -1290,6 +1460,8 @@ async function loadGroups() {
     const groups = await api.groups();
     // 打开页面、断线重连时，正在说话的成员以服务端为准（之后跟 group-activity 事件）
     set({ groups, groupActivity: Object.fromEntries(groups.flatMap((group) => group.activity ? [[group.id, group.activity]] : [])) });
+    // 群列表到之前认不出群的通知；到了再按服务端的未读收一遍
+    void closeReadShownNotifications(isTargetUnread);
   } catch (e) {
     set({ notice: t("无法加载群：{error}，稍后自动重试", { error: errText(e) }) });
     groupRetry = setTimeout(() => void loadGroups(), 5000);
@@ -1309,6 +1481,7 @@ async function loadBootstrap(reconnect = false) {
       delegations: index(boot.delegations ?? []),
       routines: boot.routines,
       approvals: index(boot.approvals),
+      homeSuggestions: boot.homeSuggestions ?? [],
       cards: {},
       settings: boot.settings,
       update: boot.update ?? null,
@@ -1353,6 +1526,9 @@ async function loadBootstrap(reconnect = false) {
       watchVisibility();
     }
     void loadStars();
+    // 启动就把应用拉下来：对话里的应用卡、右栏「应用」页签都靠这份列表，不拉的话刷新后卡片会显示成「应用已删除」
+    void loadApps();
+    void loadFeed();
     const sel =
       state.sel && boot.assistants.some((a) => a.id === state.sel)
         ? state.sel
@@ -1378,6 +1554,7 @@ async function loadBootstrap(reconnect = false) {
       }
     }
     if (state.page === "knowledge") void loadKnowledge();
+    if (state.page === "apps") { void loadApps(); if (state.openAppId) { void loadAppLog(state.openAppId); void loadAppStats(state.openAppId); } }
     // 刷新前开着的任务页：内容要自己拉
     const top = state.panelStack.at(-1);
     if (top?.kind === "job") void loadTranscript(top.id);
@@ -1399,6 +1576,12 @@ function applyEventState(ev: HobEvent) {
   switch (ev.type) {
     case "stars":
       void loadStars();
+      break;
+    case "feed":
+      void loadFeed();
+      break;
+    case "home-suggestions":
+      set({ homeSuggestions: ev.items });
       break;
     case "rules":
       if (state.page === "settings" && state.section === "rules") void loadRules();
@@ -1550,6 +1733,16 @@ function applyEventState(ev: HobEvent) {
       break;
     case "routine":
       set((s) => ({ routines: upsert(s.routines, ev.routine) }));
+      break;
+    case "app":
+      // 地址、状态、谁能打开都会变；新启动的应用也靠这条进列表
+      set((s) => ({ apps: upsert(s.apps, ev.app) }));
+      break;
+    case "app_removed":
+      set((s) => ({
+        apps: s.apps.filter((app) => app.id !== ev.id),
+        openAppId: s.openAppId === ev.id ? null : s.openAppId,
+      }));
       break;
     case "routine_removed":
       set((s) => ({
@@ -1786,10 +1979,28 @@ function pageVisible(): boolean {
 
 let lastReportedVisibility: { visible: boolean; target: string | null } | null = null;
 
+/** 这个对话还有没有没读的消息（页面回到前台时据此收掉已经读过的通知）；认不出来就先留着。 */
+export function isTargetUnread(target: string): boolean {
+  if (target.startsWith("group:")) {
+    const group = state.groups.find((item) => item.id === target.slice("group:".length));
+    return group ? group.unread > 0 : true;
+  }
+  if (!target.startsWith("assistant:")) return true;
+  const [assistantId, topicId] = target.slice("assistant:".length).split("@");
+  if (topicId) {
+    const topic = state.assistantTopics.find((item) => item.id === topicId && item.assistantId === assistantId);
+    return topic ? topic.unread > 0 : true;
+  }
+  const assistant = state.assistants.find((item) => item.id === assistantId);
+  return assistant ? assistant.unread > 0 : true;
+}
+
 /** 页面在前台且聚焦正看着某个对话时才静默该对话推送（服务端根据这个决定）。状态未变不重复发；force 用于 SSE 重连补报。 */
 export function reportVisibility(opts?: { force?: boolean; visible?: boolean; keepalive?: boolean }): void {
   const visible = opts?.visible ?? pageVisible();
   const target = activeTarget(state);
+  // 换了对话（或刚打开页面）：通知中心里这个对话的通知收掉，用户已经在这儿看着了
+  if (lastReportedVisibility?.target !== target && target) void closeShownNotificationsOf(target);
   const changed =
     !lastReportedVisibility ||
     lastReportedVisibility.visible !== visible ||
@@ -1819,6 +2030,8 @@ function onVisibilityReturn(): void {
     set((s) => ({ groups: s.groups.map((x) => (x.id === g.id ? { ...x, unread: 0 } : x)) }));
     void api.markGroupRead(g.id).catch(() => {});
   }
+  // iOS 不让远程撤回已显示的通知：这台设备回到前台时，把已经读完的对话那几条收掉
+  void closeReadShownNotifications(isTargetUnread);
 }
 
 /** 用户正看着这个助手的主对话/单聊：页面在前台、在主界面，手机上要进了对话页。 */
@@ -2030,6 +2243,7 @@ export async function selectGroup(id: string, nav = true, keepStack = false, for
   const narrow = isNarrow();
   const opensTopics = !forceChat && narrow && Boolean(group && !group.parentId);
   set((s) => ({
+    page: "main",
     gsel: id,
     sel: null,
     tsel: null,
@@ -2073,10 +2287,10 @@ export async function openNoteGroup(id: string) {
   }
 }
 
-/** 回首页：对话、右栏的页、弹层、设置和知识库一次全收起（左栏二级页的返回、设置和知识库的返回、左栏的首页键都走这里）。 */
+/** 回首页：对话、右栏的页、弹层、设置和知识库一次全收起（左侧栏的返回、设置和知识库的返回、竖栏的首页键都走这里）。 */
 export function goHome() {
   for (const page of state.panelStack) if (page.kind === "file" && page.liveId) closedLivePages.add(page.liveId);
-  set({ page: "main", sel: null, gsel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true, panelStack: [], sheet: false, viewer: null, mobile: "list", scrollTarget: null });
+  set({ page: "main", sel: null, gsel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true, panelStack: [], sheet: false, viewer: null, mobile: "list", scrollTarget: null, openAppId: null, appLog: null, appStats: null });
 }
 
 function loadRoutePanelData(panel: PanelPage | undefined, assistantId: string | null) {
@@ -2115,6 +2329,16 @@ export function applyRoute(hash: string) {
   if (route.knowledge) {
     set({ viewer: null, newTopic: null, newTopicBusy: false, newTopicError: null });
     openKnowledge();
+    return;
+  }
+  if (route.apps) {
+    set({ viewer: null, newTopic: null, newTopicBusy: false, newTopicError: null });
+    if (route.appId) openApp(route.appId);
+    else openApps();
+    return;
+  }
+  if (route.feed) {
+    openFeed();
     return;
   }
   if (route.settings) {
@@ -2178,6 +2402,7 @@ export async function select(id: string, nav = true, keepStack = false, forceCha
   const opensTopics = !forceChat && narrow && multiTopic;
   const previous = state.gsel ?? (state.sel ? assistantSessionKey(state.sel, state.tsel) : null);
   set((s) => ({
+    page: "main",
     sel: id,
     gsel: null,
     tsel: null,
@@ -2761,7 +2986,7 @@ export async function switchLoginSelf(approvalId: string) {
 }
 
 /** 录入卡「保存并登录」：密码只在这次请求里经过；没存上时服务端回原因，卡不动，表单保持可填 */
-export async function saveLoginEntry(approvalId: string, input: { username: string; password: string; provider: string }) {
+export async function saveLoginEntry(approvalId: string, input: { username: string; password: string; provider: string; notes?: string }) {
   try {
     await api.answerApproval(approvalId, { key: "B", ...input });
     return true;
@@ -2771,12 +2996,54 @@ export async function saveLoginEntry(approvalId: string, input: { username: stri
   }
 }
 
+/** 自己登录卡上抓到登录以后那块：存进密码管理器或不用。密码不在请求里（服务端内存里那份），结果写回卡上，不回助手。 */
+export async function saveLoginCapture(approvalId: string, input: import("../../shared/types.ts").LoginCaptureAnswer) {
+  try {
+    const result = await api.answerLoginCapture(approvalId, input);
+    if (result.approval) applyEvent({ type: "approval", approval: result.approval });
+    return true;
+  } catch (e) {
+    set({ notice: errText(e) });
+    return false;
+  }
+}
+
+/**
+ * 登录卡的「去登录」：电脑上把右栏展开成这块屏幕就地接管，左边对话还在；手机上全屏。
+ * 同时把这个助手的浏览器拉起来、提到最前（浏览器可能已被空闲回收），用户一进去看到的就是要登录的页面。
+ */
 export function openLoginDesktop(approvalId: string, assistantId: string) {
+  if (!isNarrow()) { closePanelPages(); showNowWide(); }
   set({ desktopLogin: { approvalId, assistantId } });
+  api.openDesktopBrowser(assistantId).catch((e) => set({ notice: t("没能打开云桌面里的浏览器：{error}", { error: errText(e) }) }));
+}
+
+/** 登录视图里点「完成」：用户登完了，卡答「已登录」。 */
+export function finishLoginDesktop() {
+  const login = state.desktopLogin;
+  closeLoginDesktop();
+  if (login && state.approvals[login.approvalId]?.status === "pending") void answer(login.approvalId, { key: "A" });
+}
+
+/** 电脑上点过「去登录」、卡还挂着、右栏展开着：右栏放这块屏幕的登录视图。 */
+export function panelLogin(s: Pick<State, "desktopLogin" | "approvals" | "nowWide" | "collapsed">): { approvalId: string; assistantId: string } | null {
+  const login = s.desktopLogin;
+  return login && s.nowWide && !s.collapsed && s.approvals[login.approvalId]?.status === "pending" ? login : null;
 }
 
 export function closeLoginDesktop() {
   set({ desktopLogin: null });
+}
+
+/** 右栏小屏点「接管」：电脑上把右栏展开成这块屏幕原地接管，左边对话还在。 */
+export function takeDesktopInPanel(screen: string) {
+  closePanelPages();
+  showNowWide();
+  set({ deskTake: screen });
+}
+
+export function closeDesktopTake() {
+  set({ deskTake: null });
 }
 
 export async function createDraft(id: string, options?: { topics?: boolean }) {
@@ -2911,8 +3178,29 @@ export function openAssistant(id: string) {
     .filter((item) => item.status === "pending" && item.assistantId === id && !item.groupId && item.source !== "job")
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
   // 点助手进的是它的对话：有等用户回答的问题卡就停在卡上。任务在等（多半是等助手回复）不算，任务从「任务」那一行进
-  if (approval) void jumpToApproval(approval.id);
+  if (approval) return void jumpToApproval(approval.id);
+  const topic = activeTopic(id);
+  if (topic) void openAssistantTopic(id, topic);
   else void select(id);
+}
+
+/**
+ * 多话题助手：点它时该进哪个话题。等你回答的、正在进行的、有新回复的在哪个话题就进哪个；
+ * 主对话自己在回复，或者哪儿都没事，就进主对话（返回 null）。
+ */
+function activeTopic(id: string): string | null {
+  if (!state.assistants.find((a) => a.id === id)?.topics) return null;
+  const topics = state.assistantTopics.filter((topic) => topic.assistantId === id);
+  const known = (tid?: string | null) => (tid && topics.some((topic) => topic.id === tid) ? tid : null);
+  const waiting = Object.values(state.approvals).filter((item) => item.status === "pending" && item.assistantId === id && !item.groupId).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  for (const item of waiting) if (known(item.topicId)) return item.topicId!;
+  if (state.assistants.find((a) => a.id === id)?.busy) return null;
+  const busy = topics.find((topic) => topic.busy);
+  if (busy) return busy.id;
+  const job = Object.values(state.jobs).filter((job) => job.assistantId === id && !job.groupId && known(job.topicId) && (job.status === "running" || job.status === "queued" || job.status === "waiting")).sort((a, b) => (b.startedAt ?? b.createdAt).localeCompare(a.startedAt ?? a.createdAt))[0];
+  if (job) return job.topicId!;
+  const unread = topics.filter((topic) => topic.unread > 0).sort((a, b) => (b.last?.at ?? "").localeCompare(a.last?.at ?? ""))[0];
+  return unread?.id ?? null;
 }
 
 export function openGroup(id: string) {
@@ -3743,6 +4031,180 @@ export function searchHistory(query: string) { return api.searchHistory(query); 
 
 export function openStars() { set({ page: "stars", panelStack: [], sheet: false, scrollTarget: null }); void loadStars(); }
 
+/* ---------------- 应用 ---------------- */
+
+/** 最近一次探测：ok 是应用地址能不能连上，error 是探不通的原因（照实写，不猜）。 */
+export type AppsProbe = { ok: boolean; at: string; error?: string };
+/** 一个应用的访问密钥和带密钥的链接（GET /api/apps/:id/key）：只存在 store 里给应用页用，不进别的地方。 */
+export type AppKeyInfo = { id: string; key: string; url?: string };
+
+/** 首页的动态。拉不到不藏起来：把原因放在首页那一块，不用空列表冒充没有内容。 */
+export async function loadFeed() {
+  try { const { posts } = await api.feed(); set({ feed: posts, feedError: null }); }
+  catch (error) { set({ feed: [], feedError: errText(error) }); }
+}
+
+/** 标「不感兴趣」或撤销：先改本地，服务端回什么再对齐。 */
+export async function reactFeed(id: string, reaction: "less" | null) {
+  set((s) => ({ feed: s.feed.map((post) => post.id === id ? { ...post, ...(reaction ? { reaction } : { reaction: undefined }) } : post) }));
+  try { const { post } = await api.feedReaction(id, reaction); set((s) => ({ feed: s.feed.map((item) => item.id === id ? post : item) })); }
+  catch (error) { set({ notice: t("动态操作失败：{error}", { error: errText(error) }) }); void loadFeed(); }
+}
+
+/** 看过这条：去掉未读点。点「聊聊」时也记一笔，下一轮知道这条被拿去聊过。 */
+export async function seenFeed(id: string, chat = false) {
+  set((s) => ({ feed: s.feed.map((post) => post.id === id ? { ...post, unread: false } : post) }));
+  try { await api.feedSeen(id, chat); }
+  catch { /* 看过没记上不影响看，下次滚动还会再试 */ }
+}
+
+/** 收藏一条动态：复用收藏，会话 kind 是 feed、id 是发这条的助手。 */
+export async function starFeed(post: FeedPost) {
+  await toggleStar({ kind: "feed", id: post.assistantId }, post.id);
+  await loadFeed();
+}
+
+/** 聊聊：打开发这条的助手的对话，把动态作为引用放进输入框，不直接发。 */
+export async function chatFeed(post: FeedPost) {
+  await select(post.assistantId);
+  setQuote({ itemId: post.id, text: post.text.replace(/\s+/g, " ").slice(0, 60) });
+  focusComposer();
+  void seenFeed(post.id, true);
+}
+
+export async function loadApps() {
+  try { const { apps } = await api.apps(); set({ apps, appsError: null }); }
+  catch (error) { set({ appsError: errText(error) }); }
+}
+
+/** 设置 → 应用：现在的方式、端口、对外地址。改在启动配置里改，这里只读。 */
+export async function loadAppsSettings() {
+  try { const settings = await api.appsSettings(); set({ appsSettings: settings, appsSettingsError: null }); }
+  catch (error) { set({ appsSettingsError: errText(error) }); }
+}
+
+const PROBE_TIMEOUT_MS = 6_000;
+
+/**
+ * 去应用地址的 /.hob/ping 探一下：探得通说明浏览器到得了应用（端口映射、反代、证书都对）。
+ * 结果放进 store，应用的「打开」按钮据此换成「地址打不开」。
+ */
+export async function probeApps() {
+  await loadAppsSettings();
+  const info = state.appsSettings;
+  if (!info?.probe) { set({ appsProbe: null }); return; }
+  if (MOCK) {
+    // 演示里 ?mock=1&appsProbe=bad 看探不通的样子
+    set({ appsProbe: params.get("appsProbe") === "bad"
+      ? { ok: false, at: new Date().toISOString(), error: t("连接超时（6 秒）") }
+      : { ok: true, at: new Date().toISOString() } });
+    return;
+  }
+  try {
+    const response = await fetch(info.probe, { mode: "cors", cache: "no-store", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    const body = (await response.json().catch(() => null)) as { hob?: unknown } | null;
+    set({ appsProbe: response.ok && body?.hob === true ? { ok: true, at: new Date().toISOString() } : { ok: false, at: new Date().toISOString(), error: t("地址回了 {status}，不是 Hob 的应用地址。", { status: response.status }) } });
+  } catch (error) {
+    // 浏览器只给一句 Failed to fetch：网络不通、连接被拒、跨源被拦都是这句，原因留给设置页上的那几条
+    const timeout = error instanceof DOMException && error.name === "TimeoutError";
+    set({ appsProbe: { ok: false, at: new Date().toISOString(), error: timeout ? t("6 秒内没有回应。") : t("请求没有成功。") } });
+  }
+}
+
+export function openApps() {
+  set({ page: "apps", openAppId: null, appReturn: null, appLog: null, appStats: null, appKey: null, appsFilter: null, panelStack: [], sheet: false, scrollTarget: null });
+  void loadApps();
+}
+
+/** fromChat：从对话里的应用卡或右栏点进来的，返回时回到对话。 */
+export function openApp(id: string, fromChat = false) {
+  const appReturn = fromChat && state.page === "main" ? state.panelStack : null;
+  set({ page: "apps", openAppId: id, appReturn, appLog: null, appStats: null, appKey: null, panelStack: [], sheet: false, scrollTarget: null });
+  if (!state.apps.length) void loadApps();
+  void loadAppLog(id);
+  void loadAppStats(id);
+}
+
+/** 从打开的应用返回：从对话里进来的回到对话（右栏照原样），否则回到列表。 */
+export function closeApp() {
+  const back = state.appReturn;
+  if (back) set({ page: "main", panelStack: back, openAppId: null, appReturn: null, appLog: null, appStats: null, appKey: null });
+  else set({ openAppId: null, appLog: null, appStats: null, appKey: null });
+}
+
+export function setAppsFilter(assistantId: string | null) { set({ appsFilter: assistantId }); }
+
+export async function loadAppLog(id: string) {
+  try {
+    const { lines } = await api.appLog(id);
+    if (state.openAppId === id) set({ appLog: lines });
+  } catch (error) { set({ notice: t("没能取到输出：{error}", { error: errText(error) }) }); }
+}
+
+/** 打开的应用的访问数据：今天、7 天、30 天，最近一次访问，14 天曲线。 */
+export async function loadAppStats(id: string) {
+  try {
+    const stats = await api.appStats(id);
+    if (state.openAppId === id) set({ appStats: stats });
+  } catch (error) { set({ notice: t("没能取到访问数据：{error}", { error: errText(error) }) }); }
+}
+
+function putApp(app: AppSummary) { set((s) => ({ apps: s.apps.map((entry) => (entry.id === app.id ? app : entry)) })); }
+
+export async function controlApp(id: string, action: "start" | "stop" | "restart") {
+  try { putApp((await api.controlApp(id, action)).app); void loadAppLog(id); void loadAppStats(id); }
+  catch (error) { set({ notice: t("操作失败：{error}", { error: errText(error) }) }); }
+}
+
+export async function setAppAccess(id: string, access: AppAccess) {
+  try {
+    putApp((await api.setAppAccess(id, access)).app);
+    if (access === "key") void loadAppKey(id);
+    else set({ appKey: null });
+  } catch (error) { set({ notice: t("没能改谁能打开：{error}", { error: errText(error) }) }); }
+}
+
+export async function loadAppKey(id: string) {
+  try { const info = await api.appKey(id); if (state.openAppId === id) set({ appKey: { id, ...info } }); }
+  catch (error) { set({ notice: t("没能取到访问密钥：{error}", { error: errText(error) }) }); }
+}
+
+/** 换一个访问密钥：旧链接和凭旧密钥进来的人全部失效，调用前先问过用户。 */
+export async function resetAppKey(id: string) {
+  try { const info = await api.resetAppKey(id); if (state.openAppId === id) set({ appKey: { id, ...info } }); }
+  catch (error) { set({ notice: t("没能换访问密钥：{error}", { error: errText(error) }) }); }
+}
+
+export async function setAppAutostart(id: string, on: boolean) {
+  try { putApp((await api.setAppAutostart(id, on)).app); }
+  catch (error) { set({ notice: t("没能改自动运行：{error}", { error: errText(error) }) }); }
+}
+
+/** 换图标（应用详情里的「换图标」）：form 里 kind 是 emoji / image / default。失败时返回原因，对话框里写出来。 */
+export async function setAppIcon(id: string, form: FormData): Promise<string | null> {
+  try {
+    putApp((await api.setAppIcon(id, form)).app);
+    return null;
+  } catch (error) { return errText(error); }
+}
+
+export async function deleteApp(id: string) {
+  try {
+    await api.deleteApp(id);
+    set((s) => ({ apps: s.apps.filter((entry) => entry.id !== id), openAppId: s.openAppId === id ? null : s.openAppId, appStats: s.openAppId === id ? null : s.appStats }));
+  } catch (error) { set({ notice: t("没能删除应用：{error}", { error: errText(error) }) }); }
+}
+
+/** 「在对话里查看」：回到创建它的那个会话里启动它的那条消息（群里的去群，话题里的去话题）；没有那条就打开负责的助手。 */
+export async function showAppInChat(app: AppSummary) {
+  set({ page: "main", openAppId: null, appLog: null, appStats: null, appKey: null });
+  const where: ConversationRef = app.place?.groupId
+    ? { kind: "group", id: app.place.groupId }
+    : app.place?.topicId ? { kind: "topic", id: app.place.topicId } : { kind: "assistant", id: app.assistantId };
+  if (app.itemId) await jumpToHistory(where, app.itemId);
+  else openAssistant(app.assistantId);
+}
+
 export async function jumpToHistory(conversation: ConversationRef, itemId: string) {
   const topic = conversation.kind === "topic"
     ? state.assistantTopics.find((item) => item.id === conversation.id)
@@ -3806,6 +4268,11 @@ export function openSettings() {
   set({ page: "settings", section: null, sub: null, sheet: false, panelStack: [], scrollTarget: null });
 }
 
+/** 从别的页跳到设置里的某一页（比如应用地址打不开时去设置 → 应用）。 */
+export function openSettingsSection(section: SettingsSection) {
+  set({ page: "settings", section, sub: null, sheet: false, panelStack: [], scrollTarget: null });
+}
+
 export function closeSettings() {
   goHome();
 }
@@ -3839,7 +4306,7 @@ export function dismissAvatarNotice() {
 }
 
 export function toggleNowWide() {
-  set((s) => ({ nowWide: !s.nowWide }));
+  set((s) => ({ nowWide: !s.nowWide, deskTake: null }));
 }
 
 export function toggleSideCollapsed() {
@@ -3849,7 +4316,7 @@ export function toggleSideCollapsed() {
 }
 
 export function setNowWide(nowWide: boolean) {
-  set({ nowWide });
+  set({ nowWide, deskTake: null });
 }
 
 export function showNowWide() {
@@ -3899,8 +4366,34 @@ export function leaveTopicList() {
   set({ mobile: "list", gsel: null, sel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true });
 }
 
+/** 电脑竖栏「动态」：整页（像应用页那样不带对话列表）。手机上动态是底部标签里的一页，不进 page。 */
+export function openFeed() {
+  goHome();
+  if (isNarrow()) set({ mtab: "feed" });
+  else set({ page: "feed" });
+}
+
+/** 手机底部标签栏切到哪一页。 */
+export function setMobileTab(mtab: MobileTab) {
+  set({ mtab });
+  if (mtab === "apps") void loadApps();
+}
+
 export function openSheet() {
   set({ sheet: true });
+}
+
+/**
+ * 手机上从话题列表右上角的「…」打开信息：列表这一层讲的是这个群或这个助手，不是上次看过的话题。
+ * 群话题退回它所属的群、清掉话题 id；右栏从根页开始。
+ */
+export function openGroupSheet(id: string) {
+  const group = state.groups.find((g) => g.id === id);
+  set({ gsel: group?.parentId ?? id, tsel: null, sheet: true, panelStack: [] });
+}
+
+export function openAssistantSheet(id: string) {
+  set({ sel: id, tsel: null, sheet: true, panelStack: [] });
 }
 
 export function closeSheet() {

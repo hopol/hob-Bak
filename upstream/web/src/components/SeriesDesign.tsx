@@ -32,6 +32,11 @@ function Step({ line, children }: { line: string; children?: ReactNode }) {
   return <div className="gen-step active"><span className="gen-state">{children}</span><span className="gen-label series-step-label">{line}</span></div>;
 }
 
+/** 参考图：刚上传的是文件路径；开始设计后拷进了系列目录，存的是 /api/avatars/… 地址，直接用。 */
+function refSrc(path: string): string {
+  return path.startsWith("/api/") ? path : fileUrl(path, { thumb: true });
+}
+
 /** 进度四步：准备、选角、定基准、画其余的。当前这一步高亮。 */
 function StageLine({ current }: { current: "prepare" | "cast" | "base" | "drawing" }) {
   const steps: [typeof current, string][] = [["prepare", t("准备")], ["cast", t("构思")], ["base", t("定基准")], ["drawing", t("画其余的")]];
@@ -118,7 +123,7 @@ export function DesignForm({ initial, onSubmit, onCancel, submitLabel, currentSe
       <div className="series-refs">
         {refs.map((path, index) => (
           <span key={path} className="series-ref">
-            <img src={fileUrl(path, { thumb: true })} alt={t("参考图 {n}", { n: index + 1 })} />
+            <img src={refSrc(path)} alt={t("参考图 {n}", { n: index + 1 })} />
             <button type="button" className="hob-icon-btn" aria-label={t("移除")} onClick={() => setRefs((current) => current.filter((p) => p !== path))}><Icon name="close" size={14} /></button>
           </span>
         ))}
@@ -139,15 +144,15 @@ export function DesignForm({ initial, onSubmit, onCancel, submitLabel, currentSe
             type="button"
             role="radio"
             aria-checked={mode === "library" && styleId === style.id}
-            className={`cast-chip${mode === "library" && styleId === style.id ? " on" : ""}`}
+            className={`hob-chip${mode === "library" && styleId === style.id ? " on" : ""}`}
             disabled={busy}
             onClick={() => { setMode("library"); setStyleId(style.id); }}
           >
             {avatarName(style)}
           </button>
         ))}
-        <button type="button" role="radio" aria-checked={mode === "custom"} className={`cast-chip${mode === "custom" ? " on" : ""}`} disabled={busy} onClick={() => setMode("custom")}>{t("自己写")}</button>
-        <button type="button" role="radio" aria-checked={mode === "auto"} className={`cast-chip${mode === "auto" ? " on" : ""}`} disabled={busy} onClick={() => setMode("auto")}>{t("让模型按描述定")}</button>
+        <button type="button" role="radio" aria-checked={mode === "custom"} className={`hob-chip${mode === "custom" ? " on" : ""}`} disabled={busy} onClick={() => setMode("custom")}>{t("自己写")}</button>
+        <button type="button" role="radio" aria-checked={mode === "auto"} className={`hob-chip${mode === "auto" ? " on" : ""}`} disabled={busy} onClick={() => setMode("auto")}>{t("让模型按描述定")}</button>
       </div>
       {mode === "custom" ? (
         <div className="field"><textarea rows={2} value={styleText} maxLength={400} placeholder={t("一句英文画风描述，比如：Soft pastel gouache, thick outlines")} onChange={(e) => setStyleText(e.target.value)} disabled={busy} /></div>
@@ -266,7 +271,7 @@ export function SeriesDesign({ id }: { id: string }) {
         {draft && draft.id !== series?.id ? (
           <Group>
             <div className="lbl">{t("有一套还在设计中")}</div>
-            <button type="button" className="list-row setting-row series-row" onClick={() => openAvatarSeries(draft.id)}>
+            <button type="button" className="hob-row setting-row series-row" onClick={() => openAvatarSeries(draft.id)}>
               <Avatar series={draft} character={draft.characters[0]?.id} sprite="hob" size={36} />
               <span className="rmain rbtn series-main">
                 <span className="rname">{draft.name}<span className="tag">{t("设计中")}</span></span>
@@ -339,7 +344,7 @@ export function SeriesDesign({ id }: { id: string }) {
           <dt>{t("世界的来源")}</dt>
           <dd>{design.source ? t("只换「{name}」的画风", { name: avatarName(getAvatarSeries(design.source)) }) : t("按这句话新想")}</dd>
         </dl>
-        {design.refs.length ? <div className="series-refs">{design.refs.map((path) => <img key={path} className="series-ref-img" src={fileUrl(path, { thumb: true })} alt={t("参考图")} />)}</div> : null}
+        {design.refs.length ? <div className="series-refs">{design.refs.map((path) => <img key={path} className="series-ref-img" src={refSrc(path)} alt={t("参考图")} />)}</div> : null}
         <div className="sfoot">
           <span className="sp" />
           <button type="button" className="hob-btn" disabled={busy || running > 0} onClick={() => void remove()}>{t("删掉这套")}</button>
@@ -471,7 +476,7 @@ export function SeriesDesign({ id }: { id: string }) {
                 const open = editing === role.face;
                 return (
                   <div key={role.face} className="series-assistant">
-                    <div className="list-row setting-row series-row">
+                    <div className="hob-row setting-row series-row">
                       {drawn ? <Avatar series={series} character={drawn.id} sprite={spriteOf(role.face)} size={36} /> : <PendingAvatar name={labelOf(role.face)} size={36} />}
                       <span className="rmain rbtn series-main">
                         <span className="rname">{labelOf(role.face)}<span className="tag">{role.name}</span></span>

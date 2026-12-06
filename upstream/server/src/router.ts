@@ -38,7 +38,8 @@ import { proxyEnvironment } from "./network-proxy.ts";
 import { buildRouterTools } from "./router-tools.ts";
 import { isInPagesDir, lookupFile } from "./files.ts";
 import { boundKnowledge, formatKnowledge, KNOWLEDGE_INTRO } from "./knowledge-tools.ts";
-import { MEMORY_TOOL_PATTERNS } from "./memory.ts";
+import { memoryRegistry, type MemoryRegistry } from "./memory/registry.ts";
+import type { MemoryBootPayload, MemoryTurnContext } from "./memory/types.ts";
 import { buildSystemPrompt, type PromptModel } from "./prompt.ts";
 import { visibleSkills } from "./skills.ts";
 import { activityLabel, thinkingLine } from "./router-activity.ts";
@@ -56,6 +57,7 @@ import { openHandedOverTopics, reactionsList, type AssistantState } from "./stor
 import { TOPIC_CLOSED } from "./groups.ts";
 import { assertAssistantTopic, TopicError } from "./assistant-topics.ts";
 import { generateFollowUpSuggestions, groupHistory, routerHistory } from "./follow-up.ts";
+import { backgroundSettings } from "../../shared/background.ts";
 
 export const IDLE_COMPACTION_IDLE_MS = 6 * 60 * 60 * 1000;
 export const IDLE_COMPACTION_TOKEN_THRESHOLD = 150_000;
@@ -182,7 +184,7 @@ async function eventContent(text: string, files: string[] | undefined, model: Ag
  * 群里给做事、沟通和管理本群规则、定时、技能的工具；页面按助手存，进群要另做。
  */
 const GROUP_TOOL_NAMES = new Set([
-  "read", "bash", "edit", "write", "search_history", "search_plugins", "check_job", "start_job", "reply_job", "stop_job", "ask_user", "send_card", "send_file", "react", "save_skill", "review_job", "set_rule", "remove_rule", "create_routine", "update_routine", "delete_routine", "delete_skill", "update_todos",
+  "read", "bash", "edit", "write", "search_history", "search_plugins", "check_job", "start_job", "reply_job", "stop_job", "ask_user", "send_card", "send_file", "react", "save_skill", "review_job", "set_rule", "remove_rule", "create_routine", "update_routine", "delete_routine", "delete_skill", "update_todos", "start_app", "stop_app", "show_app", "delete_app",
   "find_knowledge", "search_knowledge", "web_search", "web_fetch", "generate_image", "login", "fill_new_password",
   "open_topic", "close_topic", "report_back",
 ]);
@@ -198,9 +200,9 @@ const GROUP_PRIMARY_TOOL_NAMES = new Set([
 /** 群里另外给群主的只读工具：非主助手当群主时也需要查本群历史话题。 */
 const GROUP_OWNER_TOOL_NAMES = new Set(["show_group"]);
 
-function groupTool(name: string, primary: boolean, groupOwner = false): boolean {
+function groupTool(name: string, primary: boolean, groupOwner = false, memory: MemoryRegistry = memoryRegistry): boolean {
   return GROUP_TOOL_NAMES.has(name) || (primary && GROUP_PRIMARY_TOOL_NAMES.has(name)) || (groupOwner && GROUP_OWNER_TOOL_NAMES.has(name)) ||
-    Object.values(MEMORY_TOOL_PATTERNS).flat().some((pattern) => pattern.endsWith("*") ? name.startsWith(pattern.slice(0, -1)) : name === pattern);
+    memory.isMemoryTool(name);
 }
 
 interface RouterState {
@@ -282,7 +284,26 @@ interface RouterState {
   /** 工具调用的对象（toolCallId → 「工具 + 对象」），有副作用的才记 */
   callSubjects?: Map<string, string>;
   /** 这一轮有副作用、还没办成的调用：对象 → 提示行要写的名字和原因 */
-  turnCalls?: Map<string, { label: string; error: string }>;
+  turnCalls?: Map<string, string>;
+  /** 当前记忆提供者的稳态启动快照与首轮动态上下文状态（initialContext 严禁进 systemPrompt） */
+  memoryBoot?: MemoryBootPayload & { initialInjected: boolean };
+  /** 仅显式绑定外部工作目录时记录，供记忆提供者关联项目上下文 */
+  memoryBoundCwd?: string;
+  /** 压缩后正在重拉记忆 boot 的异步任务 */
+  memoryBootRefresh?: Promise<void>;
+  /** 单聊记忆回合追踪：按单条用户消息/事件边界隔离，防止 steer/followUp 串台并保留多段回复 */
+  memoryTurn?: {
+    userText?: string;
+    replyParts: string[];
+    skip: boolean;
+    silent?: boolean;
+    aborted?: boolean;
+    reported?: boolean;
+  };
+  /** 送入 session.prompt/steer 的单聊用户原话队列（按 promptText 精确匹配出队，防止 steer+stop 错位） */
+  pendingMemoryUsers?: Array<{ promptText: string; text?: string }>;
+  /** 会话压缩代数（用于单聊记忆 sessionId：hob:dm:<aid>:e<N>） */
+  compactEpoch: number;
 }
 
 function readEntries(file: string): SessionEntry[] {
@@ -541,21 +562,27 @@ function messageText(content: unknown): string {
  */
 const READ_ONLY_TOOLS = new Set(["read", "search_history", "search_plugins", "check_job", "overview", "show_assistant", "show_group", "find_knowledge", "search_knowledge", "web_search", "web_fetch", "tool_search"]);
 
+function countCompactions(entries: readonly SessionEntry[]): number {
+  let count = 0;
+  for (const entry of entries) if (entry.type === "compaction") count += 1;
+  return count;
+}
+
+function hasTurnsSinceLastCompaction(entries: readonly SessionEntry[]): boolean {
+  const lastCompact = entries.findLastIndex((entry) => entry.type === "compaction");
+  const tail = lastCompact === -1 ? entries : entries.slice(lastCompact + 1);
+  return tail.some((entry) => entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant"));
+}
+
 /**
  * 有副作用的调用按「工具 + 对象」分开算：转交看助手，交给群看群，其余看工具本身。
  * 同一个对象后来成功过就算办成了，所以只留最后没办成的那几条。
  */
-function callSubject(name: string, args: unknown): string | undefined {
-  if (READ_ONLY_TOOLS.has(name)) return undefined;
+function callSubject(name: string, args: unknown, memory: MemoryRegistry = memoryRegistry): string | undefined {
+  if (READ_ONLY_TOOLS.has(name) || memory.isReadOnlyTool(name)) return undefined;
   const fields = (args ?? {}) as Record<string, unknown>;
   const object = name === "message_assistant" ? fields.assistantId : name === "message_group" ? fields.groupId : undefined;
   return `${name}:${object === undefined ? "" : String(object)}`;
-}
-
-/** 工具报错的原文：去掉统一加的那个开头，界面上看的就是工具自己说的话。 */
-function failureText(result: unknown): string {
-  const text = messageText((result as { content?: unknown } | undefined)?.content ?? []);
-  return text.replace(/^调用失败：/, "");
 }
 
 /**
@@ -736,6 +763,12 @@ export class RouterManager {
         for (const item of pending) manager.appendCustomEntry(ITEM_UPDATE_TYPE, { id: item.id, status: "failed", error: "生成被中断" });
       }
     }
+    this.loadSuggestions();
+    // 开关关着的时候不留旧推荐：重新打开时从新材料重新想，不把关之前的拿回来
+    if (!backgroundSettings(runtime.settings.settings.general).followUp && this.suggestions.size) {
+      this.suggestions.clear();
+      this.saveSuggestions();
+    }
   }
 
   private get store() {
@@ -821,6 +854,7 @@ export class RouterManager {
         turnUserInitiated: false,
         turnBypassBusy: false,
         turnDelegation: false,
+        compactEpoch: 0,
       };
       this.routers.set(key, state);
     }
@@ -918,22 +952,36 @@ export class RouterManager {
         workspaceWarning = resolved.bound;
       }
     }
+    const file = this.sessionFile(state.assistantId, place);
+    // 在调用 onSessionOpen / getCustomTools 之前先从既有会话文件恢复真实压缩代数
+    state.compactEpoch = countCompactions(readEntries(file));
+    const memoryProvider = this.runtime.settings.memory().provider;
+    state.memoryBoundCwd = workspacePrompt ? sessionCwd : undefined;
+    const openMemoryCtx = this.memoryContext(state);
+    const openedBoot = await this.runtime.memory.onSessionOpen(openMemoryCtx);
+    state.memoryBoot = openedBoot && (openedBoot.stablePrompt || openedBoot.initialContext)
+      ? { ...openedBoot, initialInjected: false }
+      : undefined;
     const customTools = buildRouterTools(this.runtime, assistant.id, place, sessionCwd, ownWorkDir);
-    const existingNames = new Set([...directToolNames, ...customTools.map(tool => tool.name), "tool_search"]);
+    const memoryTools = await this.runtime.memory.getCustomTools(openMemoryCtx);
+    const existingNames = new Set([...directToolNames, ...customTools.map(tool => tool.name), ...memoryTools.map(tool => tool.name), "tool_search"]);
     const pluginTools = pluginToolsForAssistant(this.runtime.plugins, assistant.id, existingNames, {
       onCard: async (payload) => { await this.addPluginCard(assistant.id, place, payload); },
       onCardError: (pluginId, message) => this.addPluginCardError(assistant.id, place, message),
       onElicitation: (payload) => this.addPluginCard(assistant.id, place, payload),
     });
-    const availableToolNames = [...new Set([...directToolNames, ...customTools.map((tool) => tool.name)])];
+    const availableToolNames = [...new Set([...directToolNames, ...customTools.map((tool) => tool.name), ...memoryTools.map((tool) => tool.name)])];
     const isGroupOwner = this.isGroupOwner(place.groupId, assistant.id);
-    const allowedTools = place.groupId ? availableToolNames.filter((name) => groupTool(name, assistant.primary, isGroupOwner)) : availableToolNames;
-    const tools = [...customTools.filter((tool) => allowedTools.includes(tool.name)), ...pluginTools];
+    const allowedTools = place.groupId ? availableToolNames.filter((name) => groupTool(name, assistant.primary, isGroupOwner, this.runtime.memory)) : availableToolNames;
+    const tools = [
+      ...customTools.filter((tool) => allowedTools.includes(tool.name)),
+      ...memoryTools.filter((tool) => allowedTools.includes(tool.name)),
+      ...pluginTools,
+    ];
     allowedTools.push(...pluginTools.map(tool => tool.name));
     const toolSearch = pluginTools.some(tool => tool.exposure === "deferred");
     if (toolSearch) allowedTools.push("tool_search");
     await this.runtime.scriptTools.start();
-    const file = this.sessionFile(state.assistantId, place);
     const groupId = place.groupId;
     const opened = await this.runtime.pi.open({
       file,
@@ -953,17 +1001,20 @@ export class RouterManager {
       },
       model: pick.ref,
       thinking: thinkingForPick(pick, this.runtime.models),
-      memory: this.runtime.settings.memory().provider,
+      memory: memoryProvider,
       systemPrompt: () => {
         const { timezone, aboutYou, locale } = this.runtime.settings.settings.general;
         const desktop = this.runtime.desktop.view();
+        const currentMemory = this.runtime.settings.memory().provider;
         // 群名、成员、负责什么改了下一条消息就用新的
         const group = groupId ? this.store.group(groupId) : undefined;
         return buildSystemPrompt(this.store, assistant.id, {
           timezone,
           locale,
           aboutYou,
-          memory: this.runtime.settings.memory().provider,
+          memory: currentMemory,
+          memoryPromptLines: this.runtime.memory.promptLines(currentMemory),
+          ...(currentMemory === memoryProvider && state.memoryBoot?.stablePrompt ? { memoryBoot: state.memoryBoot.stablePrompt } : {}),
           searchEnabled: this.runtime.settings.settings.search.some((provider) => provider.enabled),
           imageEnabled: tools.some((tool) => tool.name === "generate_image"),
           showPageEnabled: tools.some((tool) => tool.name === "show_page"),
@@ -999,13 +1050,18 @@ export class RouterManager {
         });
         (state.scriptRevokes ??= new Set()).add(credential.revoke);
         const binDirs = [join(engineDir(this.runtime.home), "bin"), ...this.runtime.plugins.binDirsForAssistant(assistant.id)];
-        return { command, cwd, env: this.runtime.scriptTools.environment(proxyEnvironment(browserShellEnv(env, cliEnvironment), this.runtime.settings.settings.general), credential.token, binDirs) };
+        return { command, cwd, env: this.runtime.scriptTools.environment(proxyEnvironment(browserShellEnv(env, cliEnvironment, this.runtime.memory), this.runtime.settings.settings.general), credential.token, binDirs) };
       },
     });
     state.toolLabels = new Map(tools.map((tool) => [tool.name, tool.label]));
     state.session = opened.session;
     if (!state.knowledgeNames.length) refreshSystemPrompt(opened.session, opened.session.getActiveToolNames().filter((name) => name !== "search_knowledge"));
     state.manager = opened.manager;
+    const existingEntries = opened.manager.getEntries();
+    state.compactEpoch = countCompactions(existingEntries);
+    if (state.memoryBoot && hasTurnsSinceLastCompaction(existingEntries)) {
+      state.memoryBoot.initialInjected = true;
+    }
     state.opening = undefined;
     opened.session.subscribe((event) => this.onSessionEvent(state, assistant.id, event));
     state.lastTurnEndedAt ??= this.lastTurnEndedAt(state);
@@ -1024,9 +1080,87 @@ export class RouterManager {
     state.knowledgeNames = (await boundKnowledge(this.runtime, state.assistantId)).map((collection) => collection.name);
     const primary = this.store.assistant(state.assistantId)?.primary === true;
     const isGroupOwner = this.isGroupOwner(state.place.groupId, state.assistantId);
-    const names = state.session!.getActiveToolNames().filter((name) => name !== "search_knowledge" && (!state.place.groupId || name === "tool_search" || state.toolLabels?.has(name) || groupTool(name, primary, isGroupOwner)));
+    const names = state.session!.getActiveToolNames().filter((name) => name !== "search_knowledge" && (!state.place.groupId || name === "tool_search" || state.toolLabels?.has(name) || groupTool(name, primary, isGroupOwner, this.runtime.memory)));
     if (state.knowledgeNames.length) names.push("search_knowledge");
     refreshSystemPrompt(state.session!, names);
+  }
+
+  private memorySessionId(state: RouterState): string {
+    if (state.place.groupId) {
+      const group = this.store.group(state.place.groupId);
+      return group?.parentId ? `hob:gtopic:${group.parentId}:${group.id}` : `hob:group:${state.place.groupId}`;
+    }
+    if (state.place.topicId) {
+      return `hob:topic:${state.assistantId}:${state.place.topicId}`;
+    }
+    return `hob:dm:${state.assistantId}:e${state.compactEpoch}`;
+  }
+
+  private memoryContext(state: RouterState): MemoryTurnContext {
+    return {
+      sessionId: this.memorySessionId(state),
+      place: state.place,
+      role: state.place.groupId ? "group" : "router",
+      assistantId: state.assistantId,
+      ...(state.memoryBoundCwd ? { boundCwd: state.memoryBoundCwd } : {}),
+      chatType: state.place.groupId ? "group" : "direct",
+    };
+  }
+
+  private async automaticMemoryRecall(state: RouterState, query: string): Promise<string> {
+    const text = await this.runtime.memory.onBeforeTurn(this.memoryContext(state), query);
+    return text ? `\n\n${text}` : "";
+  }
+
+  private peekMemoryInitialContext(state: RouterState): string {
+    if (!state.memoryBoot?.initialContext || state.memoryBoot.initialInjected) return "";
+    return `\n\n${state.memoryBoot.initialContext}`;
+  }
+
+  private markMemoryInitialInjected(state: RouterState): void {
+    if (state.memoryBoot) state.memoryBoot.initialInjected = true;
+  }
+
+  /** 结算当前单聊记忆片段并上报 turn.end（多段助手文本按换行合并，跳过静默/报错/中止/非用户事件）。 */
+  private flushMemoryTurn(state: RouterState, error?: string): void {
+    const turn = state.memoryTurn;
+    state.memoryTurn = undefined;
+    if (!turn || turn.reported || state.place.groupId) return;
+    turn.reported = true;
+    if (error || state.stalled || turn.aborted || turn.skip || turn.silent) return;
+    const user = turn.userText?.trim();
+    const reply = turn.replyParts.join("\n").trim();
+    if (!user || !reply) return;
+    void this.runtime.memory.onTurnEnd(this.memoryContext(state), { user, reply });
+  }
+
+  /** 压缩完成后递增 compactEpoch，通知记忆提供者失效缓存并重拉稳态 Boot（重新允许首轮注入一次动态上下文）。 */
+  private scheduleMemoryCompactionRefresh(state: RouterState): Promise<void> {
+    if (state.memoryBootRefresh) return state.memoryBootRefresh;
+    const session = state.session;
+    const entries = state.manager?.getEntries() ?? [];
+    const compactions = countCompactions(entries);
+    state.compactEpoch = compactions > state.compactEpoch ? compactions : state.compactEpoch + 1;
+    const ctx = this.memoryContext(state);
+    const task = (async () => {
+      const hadStable = Boolean(state.memoryBoot?.stablePrompt);
+      await this.runtime.memory.onSessionCompacted(ctx);
+      const boot = await this.runtime.memory.onSessionOpen(ctx);
+      // 若期间会话已关闭或重开，丢弃过期刷新结果，严禁覆盖新会话状态
+      if (!session || state.session !== session) return;
+      state.memoryBoot = boot && (boot.stablePrompt || boot.initialContext)
+        ? { ...boot, initialInjected: false }
+        : undefined;
+      if (hadStable || state.memoryBoot?.stablePrompt) {
+        refreshSystemPrompt(session);
+      }
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        if (state.memoryBootRefresh === task) state.memoryBootRefresh = undefined;
+      });
+    state.memoryBootRefresh = task;
+    return task;
   }
 
   private async automaticKnowledge(state: RouterState, query: string): Promise<string> {
@@ -1143,18 +1277,42 @@ export class RouterManager {
     // 工具跑完、整理上下文时不再挂着上一个工具的名字
     if (event.type === "turn_end" && state.activity?.state === "tool") this.setActivity(state, { state: "thinking", label: t("正在思考…") });
     if (event.type === "compaction_start" && state.running > 0) this.setActivity(state, { state: "thinking", label: t("正在整理前面的对话…") });
-    if (event.type === "compaction_end" && state.running > 0) this.setActivity(state, { state: "thinking", label: t("正在思考…") });
+    if (event.type === "compaction_end") {
+      if (state.running > 0) this.setActivity(state, { state: "thinking", label: t("正在思考…") });
+      if (!event.aborted) void this.scheduleMemoryCompactionRefresh(state);
+    }
     if (event.type === "agent_end" || (event.type === "message_end" && event.message.role === "assistant" && ["error", "aborted"].includes(event.message.stopReason))) this.setActivity(state, null);
-    // 一轮结束：有副作用的调用里没办成、后来也没办成的，各留一行提示（原因是工具报错的原文）
+    // 一轮结束：有副作用的调用里没办成、后来也没办成的，各留一行提示
     if (event.type === "agent_end") void this.flushTurnFailures(state).catch((error) => console.error("写失败提示失败：", error));
     // 用户中途插话：从这条起是回用户的话（和刷新后推导的分界一致）
     if (event.type === "message_start" && event.message.role === "user") {
       state.eventTurn = undefined;
       state.turnOnOutcome = undefined;
+      if (!state.place.groupId) {
+        const msgText = messageText(event.message.content).trim();
+        const queue = state.pendingMemoryUsers;
+        let matched: { promptText: string; text?: string } | undefined;
+        if (queue?.length) {
+          const idx = queue.findIndex((entry) => entry.promptText === msgText);
+          if (idx >= 0) matched = queue.splice(idx, 1)[0];
+        }
+        const queuedUser = matched?.text?.trim();
+        if (state.memoryTurn && !state.memoryTurn.skip && !state.memoryTurn.aborted && state.memoryTurn.replyParts.length === 0 && state.memoryTurn.userText) {
+          if (queuedUser) state.memoryTurn.userText = `${state.memoryTurn.userText}\n${queuedUser}`;
+        } else {
+          this.flushMemoryTurn(state);
+          state.memoryTurn = queuedUser ? { userText: queuedUser, replyParts: [], skip: false } : undefined;
+        }
+      }
     }
     if (event.type === "message_start" && event.message.role === "custom" && event.message.customType === EVENT_TYPE) {
-      if (!state.place.groupId) state.eventTurn = true;
       const details = event.message.details as EventDetails | undefined;
+      if (!state.place.groupId) {
+        // 若此前刚跑完一段用户单聊回合（本事件以 followUp 紧随其后），先结算上报用户回合，避免串台或被吞
+        this.flushMemoryTurn(state);
+        state.eventTurn = true;
+        state.memoryTurn = { replyParts: [], skip: true };
+      }
       // 群可能在目标助手还忙时就交回结论。等消息实际入会话才重新打开原委派。
       const delegationId = details?.handoverTopicId ? this.runtime.delegations.resumeForTopic(details.handoverTopicId) : details?.delegationId;
       state.turnDelegation ||= Boolean(delegationId);
@@ -1180,7 +1338,7 @@ export class RouterManager {
       }
     }
     if (event.type === "tool_execution_start") {
-      const subject = state.toolLabels?.has(event.toolName) ? callSubject(event.toolName, event.args) : undefined;
+      const subject = state.toolLabels?.has(event.toolName) ? callSubject(event.toolName, event.args, this.runtime.memory) : undefined;
       if (subject) (state.callSubjects ??= new Map()).set(event.toolCallId, subject);
       return;
     }
@@ -1191,7 +1349,7 @@ export class RouterManager {
       if (subject) {
         state.callSubjects!.delete(event.toolCallId);
         const label = state.toolLabels!.get(event.toolName)!;
-        if (event.isError) (state.turnCalls ??= new Map()).set(subject, { label, error: failureText(event.result) });
+        if (event.isError) (state.turnCalls ??= new Map()).set(subject, label);
         else state.turnCalls?.delete(subject);
       }
       if (event.toolName === "show_page") {
@@ -1221,7 +1379,7 @@ export class RouterManager {
         if (update.type === "toolcall_delta") state.activityJson = (state.activityJson ?? "") + update.delta;
         if (update.type !== "toolcall_delta" || Date.now() - (state.activityLast ?? 0) >= 200) {
           const args = Object.keys(part.arguments).length ? part.arguments : parseStreamingJson(state.activityJson);
-          this.setActivity(state, { state: "tool", label: activityLabel(part.name, args, (id) => this.store.assistant(id)?.name) });
+          this.setActivity(state, { state: "tool", label: activityLabel(part.name, args, (id) => this.store.assistant(id)?.name, this.runtime.memory) });
           state.activityLast = Date.now();
         }
       }
@@ -1271,6 +1429,20 @@ export class RouterManager {
         const shown = stripNoReply(text);
         if (shown && !state.turnSilent) state.turnLastText = shown;
       }
+      if (!state.place.groupId && state.memoryTurn && !state.memoryTurn.skip) {
+        if (event.message.stopReason === "error" || event.message.stopReason === "aborted") {
+          state.memoryTurn.aborted = true;
+        } else {
+          // 自动重试成功后复位之前的临时错误标记（与上方 state.turnError 清零语义一致）
+          state.memoryTurn.aborted = false;
+          if (text) {
+            const silent = saysNoReply(text);
+            state.memoryTurn.silent = silent;
+            const shown = stripNoReply(text);
+            if (shown && !silent) state.memoryTurn.replyParts.push(shown);
+          }
+        }
+      }
       if (state.place.groupId) {
         this.runtime.groups?.settle(state.place.groupId, state.assistantId, text);
         return;
@@ -1298,14 +1470,14 @@ export class RouterManager {
   }
 
   /**
-   * 这一轮里有副作用、又没办成的调用：一个工具一行（同一个对象失败多次也只留一行），
-   * 原因是工具报错的原文，点开就能看。
+   * 这一轮里有副作用、又没办成的调用：一个工具一行（同一个对象失败多次也只留一行）。
+   * 工具报错的原文是写给模型的（怎么改、下一步做什么），不给用户看；原因由助手在回复里说。
    */
   private async flushTurnFailures(state: RouterState): Promise<void> {
     const calls = state.turnCalls;
     state.turnCalls = undefined;
     if (!calls?.size) return;
-    for (const { label, error } of calls.values()) await this.note(state, "info", t("「{tool}」执行失败", { tool: label }), error);
+    for (const label of calls.values()) await this.note(state, "info", t("「{tool}」执行失败", { tool: label }));
   }
 
   private emitSettledAssistant(assistantId: string, text: string, expectedId?: string, place?: Place): void {
@@ -1401,6 +1573,11 @@ export class RouterManager {
     state.desktop = undefined;
     state.session = undefined;
     state.manager = undefined;
+    state.memoryBoot = undefined;
+    state.memoryBoundCwd = undefined;
+    state.memoryBootRefresh = undefined;
+    state.memoryTurn = undefined;
+    state.pendingMemoryUsers = undefined;
     this.itemCache.delete(state.key);
   }
 
@@ -1450,6 +1627,7 @@ export class RouterManager {
     for (const topic of this.store.assistantTopics(assistantId)) {
       this.suggestions.delete(`topic:${topic.id}`);
     }
+    this.saveSuggestions();
     for (const [key, state] of [...this.routers]) {
       if (state.assistantId !== assistantId) continue;
       this.close(state);
@@ -1464,6 +1642,7 @@ export class RouterManager {
     this.idleChecked.delete(key);
     this.clearLivePagesForKey(key);
     this.suggestions.delete(this.suggestionKey(assistantId, place));
+    this.saveSuggestions();
     const state = this.routers.get(key);
     if (!state) return;
     this.close(state);
@@ -1529,8 +1708,19 @@ export class RouterManager {
     const endedAt = state.lastTurnEndedAt ?? this.lastTurnEndedAt(state);
     const run = (async () => {
       try {
+        const compactionsBefore = countCompactions(state.manager?.getEntries() ?? []);
+        const epochBefore = state.compactEpoch;
         await session.compact();
         if (endedAt !== undefined) state.compactedTurnAt = endedAt;
+        const compactionsAfter = countCompactions(state.manager?.getEntries() ?? []);
+        // 仅当会话文件里实际新增了 compaction 条目时才推进代数并刷新记忆 Boot，避免中止时虚增 compactEpoch
+        if (compactionsAfter > compactionsBefore) {
+          if (state.compactEpoch === epochBefore) {
+            await this.scheduleMemoryCompactionRefresh(state);
+          } else if (state.memoryBootRefresh) {
+            await state.memoryBootRefresh;
+          }
+        }
       } catch (error) {
         console.error(`闲置会话整理失败：${state.key}`, error);
       }
@@ -1697,7 +1887,7 @@ export class RouterManager {
     if (cardInteractive(card.card)) {
       pushInteractiveCard(
         { push: this.runtime.push, store: this.store },
-        { assistantId, ...(place ? { place } : {}), title: cardTitle(card.card) },
+        { assistantId, cardId: record.id, ...(place ? { place } : {}), title: cardTitle(card.card) },
       );
       if (state) state.turnDispatched = true;
     } else if (state) {
@@ -1918,15 +2108,23 @@ export class RouterManager {
       this.armStall(state);
       this.publishBusy(state);
       await this.waitForCompaction(state);
-      const knowledge = knowledgeQuery === undefined ? "" : await this.automaticKnowledge(state, knowledgeQuery);
+      if (state.memoryBootRefresh) await state.memoryBootRefresh;
+      const [knowledge, memoryRecall] = knowledgeQuery === undefined
+        ? ["", ""]
+        : await Promise.all([
+            this.automaticKnowledge(state, knowledgeQuery),
+            this.automaticMemoryRecall(state, knowledgeQuery),
+          ]);
+      const memoryInitial = knowledgeQuery !== undefined ? this.peekMemoryInitialContext(state) : "";
       await this.refreshTools(state);
       await this.applyConversationModel(state);
-      const prompt = `${nowBlock(this.runtime, assistantId, state.place)}\n\n[hob-event] ${this.eventText(text, details)}${knowledge}`;
+      const prompt = `${nowBlock(this.runtime, assistantId, state.place)}\n\n[hob-event] ${this.eventText(text, details)}${memoryInitial}${knowledge}${memoryRecall}`;
       const content = await eventContent(prompt, details?.files, session.model, this.safeImageFiles(details?.files));
       const message = { customType: EVENT_TYPE, content, display: false, details };
       if (session.isStreaming) {
-        // 上面几步等待的空当里用户的话先开了一轮：排在它后面，不插进那一轮中间
+        // 上面几步等待的空当里用户的话先开了一轮：排在它后面，不插进那一轮中间，也不提前污染正在跑的用户回合
         await session.sendCustomMessage(message, { deliverAs: "followUp" });
+        if (memoryInitial) this.markMemoryInitialInjected(state);
         await session.waitForIdle();
       } else {
         state.turnDispatched = false;
@@ -1936,6 +2134,7 @@ export class RouterManager {
         state.turnCardTitle = undefined;
         state.turnFailure = undefined;
         await session.sendCustomMessage(message, { triggerTurn: true });
+        if (memoryInitial) this.markMemoryInitialInjected(state);
       }
       return true;
     } catch (error) {
@@ -2074,7 +2273,7 @@ export class RouterManager {
         (Boolean(error) || (!outcome.silent && !outcome.dispatched && Boolean(outcome.text) && !suppressedByPendingWork));
       if (shouldPush) {
         pushAssistantTurnEnd(
-          { push: this.runtime.push, store: this.store },
+          { push: this.runtime.push, store: this.store, unread: (id, place) => this.unread(id, place) },
           {
             assistantId: state.assistantId,
             place: state.place,
@@ -2088,6 +2287,7 @@ export class RouterManager {
     if (!state.place.groupId && !error && !busy && !state.stalled && !silent && state.turnLastText && !this.hasIdleWork(state)) {
       void this.generateSuggestionsFor(state.assistantId, state.place);
     }
+    this.flushMemoryTurn(state, error);
     state.turnDispatched = false;
     state.turnWorkDone = false;
     state.turnUserInitiated = false;
@@ -2197,6 +2397,7 @@ export class RouterManager {
       if (topic.closedAt) throw new TopicError(TOPIC_CLOSED, 400);
     }
     this.clearSuggestions(assistantId, target);
+    this.runtime.homeSuggestions.dismiss(assistantId);
     this.runtime.delegations.takeOver(assistantId, target);
     for (const approval of this.store.approvals()) {
       if (approval.assistantId !== assistantId || approval.source !== "router" || approval.status !== "pending") continue;
@@ -2235,6 +2436,8 @@ export class RouterManager {
     void this.deliver(state, basePrompt, {
       ...(body.files?.length ? { files: body.files } : {}),
       knowledgeQuery: body.text,
+      memoryRecallQuery: body.text,
+      memoryUserText: body.text,
       received,
       userInitiated: true,
       bypassBusy: true,
@@ -2262,7 +2465,7 @@ export class RouterManager {
     received?: () => void,
     files: string[] = [],
     workDone = true,
-    origin: { userInitiated?: boolean; bypassBusy?: boolean } = {},
+    origin: { userInitiated?: boolean; bypassBusy?: boolean; memoryRecallQuery?: string } = {},
   ): Promise<TurnOutcome | undefined> {
     const state = await this.ensure(assistantId, { groupId });
     return this.deliver(state, text, {
@@ -2271,6 +2474,7 @@ export class RouterManager {
       workDone,
       ...(origin.userInitiated ? { userInitiated: true } : {}),
       ...(origin.bypassBusy ? { bypassBusy: true } : {}),
+      ...(origin.memoryRecallQuery !== undefined ? { memoryRecallQuery: origin.memoryRecallQuery } : {}),
     });
   }
 
@@ -2326,7 +2530,7 @@ export class RouterManager {
   private async deliver(
     state: RouterState,
     text: string,
-    options: { files?: string[]; knowledgeQuery?: string; received?: () => void; workDone?: boolean; userInitiated?: boolean; bypassBusy?: boolean } = {},
+    options: { files?: string[]; knowledgeQuery?: string; memoryRecallQuery?: string; memoryUserText?: string; received?: () => void; workDone?: boolean; userInitiated?: boolean; bypassBusy?: boolean } = {},
   ): Promise<TurnOutcome | undefined> {
     this.clearSuggestions(state.assistantId, state.place);
     const previousDelivery = state.pendingDelivery;
@@ -2340,6 +2544,7 @@ export class RouterManager {
     state.turnWorkDone ||= options.workDone ?? true;
     state.turnUserInitiated ||= Boolean(options.userInitiated);
     state.turnBypassBusy ||= Boolean(options.bypassBusy || options.userInitiated);
+    const rawUserText = options.memoryUserText?.trim();
     state.turnLastText = undefined;
     state.turnFailure = undefined;
     this.armStall(state);
@@ -2347,17 +2552,38 @@ export class RouterManager {
     let unsubscribeReceived = () => {};
     let queued = false;
     let outcome: TurnOutcome | undefined;
+    let pendingMemoryEntry: { promptText: string; text?: string } | undefined;
     try {
-      const promptText = options.knowledgeQuery === undefined ? text : text + await this.automaticKnowledge(state, options.knowledgeQuery);
+      const [knowledge, memoryRecall] = await Promise.all([
+        options.knowledgeQuery === undefined ? Promise.resolve("") : this.automaticKnowledge(state, options.knowledgeQuery),
+        options.memoryRecallQuery === undefined ? Promise.resolve("") : this.automaticMemoryRecall(state, options.memoryRecallQuery),
+      ]);
       await previousDelivery;
       await this.waitForCompaction(state);
+      if (state.memoryBootRefresh) await state.memoryBootRefresh;
+      const memoryInitial = this.peekMemoryInitialContext(state);
+      const promptText = `${text}${memoryInitial}${knowledge}${memoryRecall}`;
       await this.applyConversationModel(state);
       await this.refreshTools(state);
       // 对话模型能看图就把图片直接给它（路径照样写在「附件」里，派任务时还能交出去）；看不了图就只有路径
       const images = options.files?.length && state.session!.model?.input.includes("image") ? imageContents(this.safeImageFiles(options.files)) : [];
       unsubscribeReceived = this.onUserReceived(state, promptText, options.received);
+      let committedInitial = false;
+      const commitInitial = () => {
+        if (!committedInitial && memoryInitial) {
+          committedInitial = true;
+          this.markMemoryInitialInjected(state);
+        }
+      };
+      if (!state.place.groupId) {
+        pendingMemoryEntry = { promptText: promptText.trim(), ...(rawUserText ? { text: rawUserText } : {}) };
+        const queue = (state.pendingMemoryUsers ??= []);
+        queue.push(pendingMemoryEntry);
+        if (queue.length > 32) queue.splice(0, queue.length - 32);
+      }
       if (state.session!.isStreaming) {
         await state.session!.steer(promptText, images.length ? images : undefined);
+        commitInitial();
         if (options.workDone !== false) {
           state.turnWorkDone = true;
           state.turnDispatched = false;
@@ -2369,9 +2595,20 @@ export class RouterManager {
         queued = true;
         releaseDelivery();
       } else {
-        await state.session!.prompt(promptText, { ...(images.length ? { images } : {}), preflightResult: releaseDelivery });
+        await state.session!.prompt(promptText, {
+          ...(images.length ? { images } : {}),
+          preflightResult: () => {
+            commitInitial();
+            releaseDelivery();
+          },
+        });
+        commitInitial();
       }
     } catch (error) {
+      if (pendingMemoryEntry && state.pendingMemoryUsers) {
+        const idx = state.pendingMemoryUsers.indexOf(pendingMemoryEntry);
+        if (idx >= 0) state.pendingMemoryUsers.splice(idx, 1);
+      }
       await this.fail(state, error);
     } finally {
       if (!queued) unsubscribeReceived();
@@ -2601,7 +2838,60 @@ export class RouterManager {
     return place?.groupId ? `group:${place.groupId}` : place?.topicId ? `topic:${place.topicId}` : assistantId;
   }
 
+  /** 推荐提问落在 system/suggestions.json：重启（每次部署都会重启）之后还在。 */
+  private get suggestionsFile(): string {
+    return join(systemDir(this.runtime.home), "suggestions.json");
+  }
+
+  /** 这一条现在还有没有对应的会话：助手还在，群或话题还开着。 */
+  private suggestionKeyLives(key: string): boolean {
+    if (key.startsWith("group:")) {
+      const group = this.store.group(key.slice("group:".length));
+      return Boolean(group) && !group!.closedAt;
+    }
+    if (key.startsWith("topic:")) {
+      const topic = key.slice("topic:".length);
+      return this.store.assistants().some((assistant) => {
+        const found = this.store.assistantTopic(assistant.id, topic);
+        return Boolean(found) && !found!.closedAt;
+      });
+    }
+    return Boolean(this.store.assistant(key));
+  }
+
+  /** 启动时读回来：坏文件、格式不对的条目丢掉，不拦住启动。 */
+  private loadSuggestions(): void {
+    try {
+      const raw = JSON.parse(readFileSync(this.suggestionsFile, "utf8")) as { items?: unknown };
+      const items = raw.items && typeof raw.items === "object" ? (raw.items as Record<string, unknown>) : {};
+      for (const [key, value] of Object.entries(items)) {
+        if (!Array.isArray(value) || !value.length || !value.every((line) => typeof line === "string" && line.trim())) continue;
+        try {
+          if (!this.suggestionKeyLives(key)) continue;
+        } catch {
+          continue;
+        }
+        this.suggestions.set(key, value.slice(0, 3));
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.error("读取推荐提问失败：", error);
+    }
+  }
+
+  private saveSuggestions(): void {
+    const path = this.suggestionsFile;
+    try {
+      mkdirSync(dirname(path), { recursive: true });
+      const tmp = `${path}.${process.pid}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify({ items: Object.fromEntries(this.suggestions) }, null, 2)}\n`);
+      renameSync(tmp, path);
+    } catch (error) {
+      console.error("保存推荐提问失败：", error);
+    }
+  }
+
   suggestionsFor(assistantId: string, place?: Place): string[] | undefined {
+    if (!backgroundSettings(this.runtime.settings.settings.general).followUp) return undefined;
     return this.suggestions.get(this.suggestionKey(assistantId, place));
   }
 
@@ -2610,11 +2900,45 @@ export class RouterManager {
     this.suggestionEpoch.set(key, (this.suggestionEpoch.get(key) ?? 0) + 1);
     const had = this.suggestions.delete(key);
     if (!had) return;
+    this.saveSuggestions();
     this.publishPlaceSummary(assistantId, place);
   }
 
-  /** 在一轮真正停下后后台生成推荐提问；结果只接受当前这一轮。 */
+  /** 设置里关掉推荐提问：清掉所有会话存着的推荐并推给界面，正在想的那一轮也不收结果。 */
+  clearAllSuggestions(): void {
+    const keys = [...this.suggestions.keys()];
+    if (!keys.length) return;
+    const places: { assistantId: string; place?: Place }[] = [];
+    for (const key of keys) {
+      const place = this.placeOfSuggestionKey(key);
+      if (place) places.push(place);
+    }
+    this.suggestions.clear();
+    for (const key of keys) this.suggestionEpoch.set(key, (this.suggestionEpoch.get(key) ?? 0) + 1);
+    this.saveSuggestions();
+    for (const item of places) this.publishPlaceSummary(item.assistantId, item.place);
+  }
+
+  /** 推荐提问的键：群是 group:<gid>，话题是 topic:<tid>（话题 id 全局唯一），其余是助手 id。 */
+  private placeOfSuggestionKey(key: string): { assistantId: string; place?: Place } | undefined {
+    if (key.startsWith("group:")) {
+      const groupId = key.slice("group:".length);
+      const group = this.store.group(groupId);
+      return group ? { assistantId: group.ownerId, place: { groupId } } : undefined;
+    }
+    if (key.startsWith("topic:")) {
+      const topicId = key.slice("topic:".length);
+      for (const assistant of this.store.assistants()) {
+        if (this.store.assistantTopic(assistant.id, topicId)) return { assistantId: assistant.id, place: { topicId } };
+      }
+      return undefined;
+    }
+    return { assistantId: key };
+  }
+
+  /** 在一轮真正停下后后台生成推荐提问；结果只接受当前这一轮。开关关着就一次都不调模型。 */
   async generateSuggestionsFor(assistantId: string, place?: Place): Promise<void> {
+    if (!backgroundSettings(this.runtime.settings.settings.general).followUp) return;
     const key = this.suggestionKey(assistantId, place);
     const epoch = this.suggestionEpoch.get(key) ?? 0;
     const assistant = this.store.assistant(assistantId);
@@ -2628,11 +2952,12 @@ export class RouterManager {
       const turns = place?.groupId
         ? groupHistory(this.store.groupItems(place.groupId), (speaker) => speaker === "user" ? "用户" : this.store.assistant(speaker)?.name ?? speaker)
         : routerHistory(this.entries(assistantId, place));
-      const suggestions = await generateFollowUpSuggestions(await this.runtime.pi.runtime(), model, turns);
+      const suggestions = await generateFollowUpSuggestions(await this.runtime.pi.runtime(), model, turns, { home: this.runtime.home, assistantId });
       if ((this.suggestionEpoch.get(key) ?? 0) !== epoch || !suggestions.length) return;
       const state = this.routers.get(sessionKey(assistantId, place));
       if (state && (state.running > 0 || state.session?.isStreaming || this.hasIdleWork(state))) return;
       this.suggestions.set(key, suggestions);
+      this.saveSuggestions();
       this.publishPlaceSummary(assistantId, place);
     } catch (error) {
       console.error("推荐提问准备失败：", error instanceof Error ? error.message : String(error));
@@ -2677,6 +3002,7 @@ export class RouterManager {
       approvals: this.store.approvals().filter((approval) => approval.status === "pending" && approval.source !== "job"),
       delegations: this.store.delegations(),
       settings: this.runtime.settings.get(),
+      homeSuggestions: this.runtime.homeSuggestions.items(),
       avatars: this.runtime.avatarGen.view(),
       faces: [...this.runtime.faces.list()],
       ...(update ? { update } : {}),
@@ -2923,6 +3249,8 @@ export class RouterManager {
         await this.deliver(state, prompt, {
           ...(inspection.undeliveredUser.files?.length ? { files: inspection.undeliveredUser.files } : {}),
           knowledgeQuery: inspection.undeliveredUser.text,
+          memoryRecallQuery: inspection.undeliveredUser.text,
+          memoryUserText: inspection.undeliveredUser.text,
           userInitiated: true,
           bypassBusy: true,
         });

@@ -4,6 +4,7 @@ import type { Locale } from "./i18n.ts";
 import type { CardRecord } from "./cards.ts";
 import type { AvatarSeries, GeneratedAvatarCharacter } from "./avatar-series.ts";
 import type { AvatarRole } from "./avatar-roles.ts";
+import type { AppIconPresetName, AppIconTint } from "./app-icons.ts";
 import type { Face } from "./faces.ts";
 export type { Face };
 export type {
@@ -404,8 +405,8 @@ export interface ModelSettings {
   roster: RosterEntry[]; // Hob 能用的模型
   conversation: ModelPick; // 对话（助手本身）
   work: ModelPick; // 任务执行（分派任务不指定就用它）
-  /** 推荐提问模型：undefined 跟随对话模型，null 关闭 */
-  suggest?: ModelPick | null;
+  /** 推荐提问用哪个模型：undefined 跟随对话模型；开关在 general.background.followUp */
+  suggest?: ModelPick;
   thinkingChoice?: "auto" | "fixed"; // 缺省 auto：助手按任务选择；fixed：使用模型默认档
   /** 每个模型的自定义思考档，键是模型 ref（"服务商/模型"）；没存就用 Hob 的默认规则 */
   thinking?: Record<string, ThinkingLevelMapSetting>;
@@ -578,6 +579,20 @@ export interface LoreImportView {
   tokenPresent: boolean;
 }
 
+/** 本机 ~/.config/kioku 中的单个配置文件条目（永不带明文 API Key）。 */
+export interface KiokuImportItem {
+  profile: string;
+  baseUrl: string;
+  keyPresent: boolean;
+}
+
+/** GET /api/memory/kioku/import：本机的 Kioku 配置探测结果（不带明文 Key）。 */
+export interface KiokuImportView {
+  source: string;
+  found: boolean;
+  items: KiokuImportItem[];
+}
+
 /** 头像：「头像 id」或「头像 id:颜色」，如 "server"、"wifi:green"、"f-ab12cd:teal"（头像见 shared/faces.ts，旧数据里的 custom 会迁移掉） */
 export type SpriteId = string;
 
@@ -720,7 +735,7 @@ export interface AssistantSummary extends Assistant {
   busy: boolean; // Router 正在回复（在跑的任务不算，任务状态看任务卡）
   activity?: RouterActivity | null;
   todos?: TodoItem[]; // 这个助手单聊里的待办，按做的先后
-  suggestions?: string[]; // 最近一轮生成的推荐提问，进程内保存
+  suggestions?: string[]; // 最近一轮生成的推荐提问，落在 system/suggestions.json，重启后读回来
 }
 
 /**
@@ -747,7 +762,7 @@ export interface AssistantTopicSummary extends AssistantTopic {
   busy: boolean; // 这个话题的会话正在回复
   activity?: RouterActivity | null;
   todos?: TodoItem[];
-  suggestions?: string[];
+  suggestions?: string[]; // 同 AssistantSummary.suggestions
 }
 
 /**
@@ -861,7 +876,7 @@ export interface GroupSummary extends Group {
   unread: number;
   busy: string[]; // 正在这个群（话题）里说话、或者有任务在跑的成员
   todos?: TodoItem[]; // 这个会话（综合、话题）的待办，按做的先后
-  suggestions?: string[]; // 最近一轮生成的推荐提问，进程内保存
+  suggestions?: string[]; // 同 AssistantSummary.suggestions
   activity?: Record<string, RouterActivity>; // 正在说话的成员现在在做什么：页面刚打开时用，之后跟 group-activity 事件
 }
 
@@ -993,6 +1008,8 @@ export interface JobStep {
   text?: string;
   /** tool：工具名（bash / read / edit / write / grep / find / ls / report / ask_user） */
   name?: string;
+  /** tool：语义分类（由后端记忆注册表等填充，避免前端硬编码工具名前缀正则） */
+  toolCategory?: "memory";
   /** tool：一行中文，如 跑 `npm test` / 改 server/src/jobs.ts */
   title?: string;
   /** tool：参数（bash 的 command、read 的 path 和行范围、edit 的 path 和 edits） */
@@ -1094,7 +1111,7 @@ export interface ApprovalQuestion {
   options: ApprovalOption[]; // 选择题 2 到 3 个；填空题为空数组
   recommended?: ApprovalOption["key"]; // 推荐哪个选项（仅选择题）
   input?: ApprovalQuestionInput; // 填空题类型
-  placeholder?: string; // 填空题提示文字
+  placeholder?: string; // 填空题的提示文字；选择题是「自己写」那一格的提示
 }
 
 /** 一个问题答了什么：选了选项（key），或者自己写了一句（text）。 */
@@ -1172,6 +1189,28 @@ export interface LoginEntryApproval {
   result?: string; // 收起后那一行：填写失败的原因
 }
 
+/** 用户自己登录时 Hob 在页面里抓到的登录：只有主机名、用户名和能存的提供者，密码只在服务端内存里。 */
+export interface LoginCapture {
+  host: string;
+  username: string;
+  providers: LoginEntryProvider[];
+  /** 密码管理器里已经有这个主机、这个用户名的条目：按钮是「更新密码」，不给就是新存一条 */
+  existing?: { provider: string; providerName: string; id: string; name: string; uris: string[] };
+  state?: "pending" | "saved" | "failed" | "dismissed";
+  provider?: string;
+  providerName?: string;
+  /** 保存失败的原因（不含密码），可以重试 */
+  error?: string;
+  result?: string;
+}
+/** 卡上这一块的操作：存进密码管理器（可改用户名、备注、提供者）或不用。密码不在请求里。 */
+export interface LoginCaptureAnswer {
+  action: "save" | "dismiss";
+  username?: string;
+  notes?: string;
+  provider?: string;
+}
+
 export interface Approval {
   id: string;
   assistantId: string; // 提问的助手
@@ -1193,7 +1232,8 @@ export interface Approval {
   groupId?: string; // 在群里提的问题：卡片进群的时间线
   topicId?: string; // 在助手话题里提的问题：答案回话题
   ruleText?: string; // always 选项要写进规则的文字，如 "发布公众号"
-  login?: { site: string; reason: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval }; // login 工具的交接信息：自己登录卡、批准卡、录入卡，或新密码批准卡
+  login?: { site: string; reason: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval; capture?: LoginCapture }; // login 工具的交接信息：自己登录卡、批准卡、录入卡、新密码批准卡，或抓到的登录
+  app?: { id: string; access?: AppAccess }; // 谁能打开的确认卡：选 A 才把这个应用改成 access（没写就是公开）
   createdAt: Iso;
   answeredAt?: Iso;
 }
@@ -1234,6 +1274,7 @@ export type Item = (
   | { kind: "file"; id: string; at: Iso; path: string; name: string; meta?: string } // meta 如 "3200 字 · 4 张图"
   | { kind: "topic"; id: string; at: Iso; topicId: string } // 综合时间线里的话题卡：开了话题、立事项开的话题
   | { kind: "card"; id: string; at: Iso; cardId: string } // 通用卡片，卡片正文由服务端按引用提供
+  | { kind: "app"; id: string; at: Iso; appId: string } // 助手启动的应用，卡片内容按 appId 从应用列表实时取
 ) & {
   /** 这条开启新的一组，前端在它上面拉开间距：事件触发的新一轮回复，或任务直接发进对话的图片、提问卡 */
   lead?: true;
@@ -1251,7 +1292,158 @@ export interface PageLive {
   error?: string;
 }
 
-export type ConversationRef = { kind: "assistant" | "group" | "topic"; id: string };
+export type ConversationRef = { kind: "assistant" | "group" | "topic" | "feed"; id: string };
+
+/** 动态里一条的链接块：网页自己声明的网站名、标题和分享图，由 Hob 取，不让模型填。 */
+export interface FeedLink {
+  site: string;
+  title: string;
+  url: string;
+  /** 网页声明的分享图（og:image）；没有就是没有 */
+  image?: string;
+}
+
+/** 首页动态的一条（GET /api/feed）：哪个助手找来的、正文，可以带一个链接块或一张图。 */
+export interface FeedPost {
+  id: string;
+  assistantId: string;
+  at: Iso;
+  text: string;
+  link?: FeedLink;
+  image?: string;
+  /** 用户标了「不感兴趣」；下一轮作为事实带给模型 */
+  reaction?: "less";
+  /** 用户收藏了（收藏里是 kind "feed" 的一条，itemId 就是这条动态的 id） */
+  starred?: boolean;
+  /** 用户还没看过；划进画面一半算看过 */
+  unread?: boolean;
+}
+
+/** 应用的状态：运行中、自己停下或被用户停下、出错退出。 */
+export type AppStatus = "running" | "stopped" | "failed";
+
+/** 谁能打开一个带网页的应用：private 只有登录 Hob 的用户；key 有访问密钥的人（点带密钥的链接）；public 任何拿到地址的人。 */
+export type AppAccess = "private" | "key" | "public";
+
+/**
+ * 应用在列表、卡片和打开的应用上的图标（服务端算好）：设过的图片、设过的预设，或者应用自带的图片，
+ * 都没有时是通用的「应用」预设。预设的名字和底色见 shared/app-icons.ts。
+ */
+export type AppIcon =
+  | { kind: "image"; url: string }
+  | { kind: "preset"; name: AppIconPresetName; color: AppIconTint };
+
+/**
+ * 一个用户或助手设过的图标（AppRecord.icon）：一个预设，或者一张图片。
+ * 用户上传或助手交来的图片存在应用数据里（upload 为真，path 是那里的文件名）；应用目录里的图片按相对路径引用。
+ * by 记着谁设的：用户在界面上设过的不会被 start_app 重启应用时覆盖（set_app_icon 是明确要换，会换掉）。
+ */
+export type AppIconChoice =
+  | { kind: "preset"; name: AppIconPresetName; color: AppIconTint; by: "user" | "assistant" }
+  | { kind: "image"; path: string; upload?: true; by: "user" | "assistant" };
+
+/**
+ * 一个应用（GET /api/apps）：助手替用户挂着的一个后台进程。
+ * 带网页的（web 有值）从 url 打开，这个地址由启动配置里的应用方式决定（见 AppsSettings）；web.access 说谁能打开。
+ * 访问密钥不在这里（模型的上下文会发给模型服务商）：只有登录的用户从 GET /api/apps/:id/key 拿。
+ * since 是这次启动（运行中）或停下（已停止、出错）的时间；itemId 是对话里启动它的那条卡片；last 是最近一行输出。
+ * place 是创建它的会话（没有就是助手的主对话）：右栏的「应用」页签按它分，卡片和出错事件也回到那里。
+ * autostart：Hob 重启后要不要自动把它拉起来；为假的应用重启后是「已停止」，要用的时候手动启动。
+ */
+export interface AppSummary {
+  id: string;
+  name: string;
+  summary: string;
+  assistantId: string;
+  status: AppStatus;
+  since: Iso;
+  web?: { access: AppAccess };
+  place?: Place;
+  autostart: boolean;
+  itemId?: string;
+  last?: AppLogLine;
+  /** 对外地址（带网页的）；算不出来时没有，原因写在 unavailable 里 */
+  url?: string;
+  /** 地址打不开或算不出来的原因：应用端口被占用、没配 apps.url 却在反代后面等，界面和 start_app 的返回都照这句说 */
+  unavailable?: string;
+  /** 今天打开了几次页面（带网页的应用才有）；没有访问时不带，免得每次推送都带一堆 0 */
+  visitsToday?: number;
+  /** 列表和卡片上的图标：设过的 > 应用自带的（index.html、manifest、favicon）> 通用的「应用」预设 */
+  icon?: AppIcon;
+}
+
+/**
+ * 应用某一天的访问数据：assistants/<助手 id>/app-stats/<应用 id>.json 里的一条。
+ * 只记次数和访客 id 的哈希，不记 IP 和 User-Agent；访客 id 的哈希每天最多 5000 个。
+ */
+export interface AppDayStats {
+  /** 设置时区下的日期 YYYY-MM-DD */
+  date: string;
+  /** 打开页面的次数：GET 且浏览器要的是网页（见 docs/architecture.md「应用」） */
+  visits: number;
+  /** 转给应用的请求数（页面、接口、图片、脚本都算） */
+  requests: number;
+  /** 应用回了 5xx 或者连不上的次数 */
+  errors: number;
+  /** 这一天重启了几次 */
+  restarts: number;
+  /** 访客 id 的哈希（跨天去重用） */
+  visitors: string[];
+  /** 这一天最后一次访问的时间 */
+  lastVisitAt?: Iso;
+}
+
+/** 一段时间里应用的访问合计；visitors 是这段时间里按访客 id 去重后的人数。 */
+export interface AppStatsRange {
+  visits: number;
+  visitors: number;
+  requests: number;
+  errors: number;
+}
+
+/** 打开一个应用时的数据（GET /api/apps/:id/stats）。 */
+export interface AppStats {
+  /** 今天、最近 7 天、最近 30 天（都含今天） */
+  today: AppStatsRange;
+  week: AppStatsRange;
+  month: AppStatsRange;
+  /** 最近一次访问的时间；还没有人访问过就没有 */
+  lastVisitAt?: Iso;
+  /** 最近 14 天每天的访问次数，从早到晚（最后一个是今天） */
+  days: { date: string; visits: number }[];
+  /** 最近 7 天重启过几次 */
+  restartsWeek: number;
+}
+
+/** 应用从哪个地址提供：独立端口、另一个域名、子域名（每个应用一个）、同源（不隔离）。 */
+export type AppsMode = "port" | "domain" | "subdomain" | "same";
+
+/**
+ * 应用地址的设置（GET /api/apps/settings）：只读，改的话在启动配置 config.json 的 apps 段里改，改完重启 Hob。
+ * url 和 probe 取第一个带网页的应用的地址；一个都没有时不给，页面上说明有了应用才能检测。
+ */
+export interface AppsSettings {
+  mode: AppsMode;
+  /** 应用端口；这个方式下不开端口时没有 */
+  port?: number;
+  /** 启动配置里填的应用地址模板（apps.url），带 {app} 时每个应用一个子域名；不填时按打开 Hob 的地址算 */
+  template?: string;
+  /** 现在用的对外地址：第一个带网页的应用的地址 */
+  url?: string;
+  /** 探测地址：<应用地址>/.hob/ping（打开设置页时浏览器探一下它） */
+  probe?: string;
+  /** 地址算不出来的原因 */
+  unavailable?: string;
+  /** 应用端口没能打开的原因（被占用等） */
+  portError?: string;
+}
+
+/** 应用输出的一行（GET /api/apps/:id/log），err 是标准错误。 */
+export interface AppLogLine {
+  at: Iso;
+  text: string;
+  err?: true;
+}
 
 /** 收藏保存消息快照，原消息消失后仍可查看。 */
 export interface StarredMessage {
@@ -1301,7 +1493,7 @@ export interface Profile {
   worklog: WorklogEntry[]; // 最近 30 条，新的在前
 }
 
-export type MemoryProvider = "local" | "lore" | "off";
+export type MemoryProvider = "local" | "kioku" | "lore" | "off";
 
 /** Lore 连接信息（永远不带 Token，只有 "配没配"）。 */
 export interface LoreConnectionInfo {
@@ -1311,13 +1503,41 @@ export interface LoreConnectionInfo {
   tokenConfigured: boolean;
 }
 
-/** GET /api/memory：记忆提供者 + Lore 连接状态。 */
+/** Kioku 连接信息（永远不带明文 API Key，只含状态与非敏感元数据）。 */
+export interface KiokuConnectionInfo {
+  configured: boolean; // 地址和有效 API Key 都有
+  baseUrl: string | null;
+  source: "env" | "config" | "none"; // 部署环境变量 / system/kioku/config.json / 未配置
+  deployed: boolean; // 是否由部署环境变量接管（HOB_KIOKU_URL + HOB_KIOKU_API_KEY/_FILE）
+  keyConfigured: boolean;
+  keyName?: string;
+  keyPrefix?: string;
+  canWrite?: boolean;
+  canResolveCredentials?: boolean;
+  allowedRealms?: string[] | null;
+  focusRealms?: string[] | null;
+  envs?: string[];
+  serverVersion?: string;
+  pendingDreamCount?: number;
+}
+
+/** 本地 pi-memory 的 MEMORY.md 摘要（供切换到 Kioku 后提示一键迁入）。 */
+export interface LocalMemorySummary {
+  hasEntries: boolean;
+  entryCount: number;
+  migratedCount: number;
+  remainingCount: number;
+}
+
+/** GET /api/memory：记忆提供者 + Lore / Kioku 连接状态 + 本地记忆摘要。 */
 export interface MemoryConfig {
   revision: number;
   provider: MemoryProvider;
-  providerExplicit: boolean; // 用户在设置里明确选过（没选过就是按有没有配好 Lore 推出的）
+  providerExplicit: boolean; // 用户在设置里明确选过（没选过就是按部署/配置自动推出的）
   lore: LoreConnectionInfo;
   lorePlugin: string; // Hob 自带的 Lore 插件版本（Lore 正式版的版本号）
+  kioku: KiokuConnectionInfo;
+  localMemory: LocalMemorySummary;
 }
 
 /** POST /api/memory/lore-test：测试失败也是 200，原因在这里。 */
@@ -1325,11 +1545,72 @@ export type LoreTestResult =
   | { ok: true; baseUrl: string }
   | { ok: false; reason: "invalid_url" | "insecure_http" | "missing_token" | "unauthorized" | "unreachable" };
 
+/** POST /api/memory/kioku-test：测试失败也是 200，原因在这里。 */
+export type KiokuTestResult =
+  | {
+      ok: true;
+      baseUrl: string;
+      serverVersion?: string;
+      keyName?: string;
+      keyPrefix?: string;
+      canWrite: boolean;
+      canResolveCredentials: boolean;
+      allowedRealms: string[] | null;
+      focusRealms: string[] | null;
+      envs: string[];
+      pendingDreamCount?: number;
+    }
+  | {
+      ok: false;
+      reason:
+        | "invalid_url"
+        | "insecure_http"
+        | "missing_key"
+        | "invalid_key"
+        | "unauthorized"
+        | "database_unavailable"
+        | "database_failed"
+        | "incompatible_api"
+        | "redirect"
+        | "unreachable";
+      detail?: string;
+    };
+
+/** POST /api/memory/kioku/device/start：浏览器设备授权发起结果（不含 deviceCode）。 */
+export interface KiokuDeviceStartResult {
+  id: string;
+  baseUrl: string;
+  userCode: string;
+  verificationUrl: string;
+  expiresAt: Iso;
+  interval: number;
+}
+
+/** GET /api/memory/kioku/device/:id：设备授权轮询结果（批准后 Key 仅由服务端落盘，永不发给浏览器）。 */
+export type KiokuDevicePollResult =
+  | { status: "pending" }
+  | { status: "approved"; memory: MemoryConfig }
+  | { status: "denied" }
+  | { status: "expired" }
+  | { status: "cancelled" }
+  | { status: "failed"; error: string };
+
+/** POST /api/memory/kioku/migrate-local：将本地 MEMORY.md 幂等迁入 Kioku 的结果。 */
+export interface LocalMemoryMigrateResult {
+  total: number;
+  imported: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+  localMemory: LocalMemorySummary;
+}
+
 export type Theme = "system" | "light" | "dark";
 
 /**
  * 主动联系：由主助手隔一段时间主动看一眼的次数、每天上限、安静时段和总开关。
  * 时间都是设置时区里的钟点（"HH:MM"）；安静时段跨午夜时从开始到第二天结束。
+ * 设置页在 设置 → 后台功能 → 主动联系。
  */
 export interface ProactiveSettings {
   enabled: boolean; // 主动看一眼的开关
@@ -1337,6 +1618,33 @@ export interface ProactiveSettings {
   dailyLimit: number; // 每天最多主动找用户几次：1、2、3、5，0 = 不限
   quietStart: string; // 安静时段开始
   quietEnd: string; // 安静时段结束
+}
+
+/**
+ * 首页动态：每天所有助手一共发几条、总开关。
+ * 和主动联系共用安静时段和间隔；关掉以后不再跑，首页那一块因为没有新内容只剩旧的。
+ * 设置页在 设置 → 后台功能 → 动态。
+ */
+export interface FeedSettings {
+  enabled: boolean;
+  dailyLimit: number; // 每天最多发几条：3、5、10
+}
+
+/**
+ * 后台功能：不用用户开口、自己调用模型的功能开关。设置 → 后台功能一处管全部。
+ * 每个开关在调用模型之前判断，关掉就一次都不调；旧设置缺的字段按「开」补（见 shared/background.ts）。
+ */
+export interface BackgroundSettings {
+  /** 推荐提问：每轮结束后输入框上方那几句 */
+  followUp: boolean;
+  /** 首页推荐：首页输入框下面那排胶囊 */
+  homeSuggestions: boolean;
+  /** 任务结束后在结果里提示助手回顾、沉淀技能 */
+  sedimentHint: boolean;
+  /** 话题没写标题时，用第一条消息自动起名 */
+  topicName: boolean;
+  /** 新建助手时让模型选一个头像标志物 */
+  lookEmblem: boolean;
 }
 
 /** 设置 → 通用。 */
@@ -1359,6 +1667,10 @@ export interface GeneralSettings {
   aboutYou: { name: string; language: string; notes: string }; // 空字符串 = 没填，提示词里就不出这一节
   /** 主动联系；旧设置没有这个字段时按默认值（开、每小时一次、每天最多 3 次、安静时段 22:00–08:00） */
   proactive?: ProactiveSettings;
+  /** 首页动态；旧设置没有这个字段时按默认值（开、每天最多 5 条） */
+  feed?: FeedSettings;
+  /** 后台功能开关；旧设置没有的字段按开（见 shared/background.ts） */
+  background?: Partial<BackgroundSettings>;
 }
 
 /** 设置 → 工作。 */
@@ -1387,8 +1699,12 @@ export interface UsageSettings {
   prices: Record<string, TokenPrice>;
 }
 
-/** 用量的来源：助手自己的对话 / 任务的会话。 */
-export type UsageSource = "chat" | "job";
+/**
+ * 用量的来源：助手自己的对话、任务的会话，以及后台功能自己调模型的那几种。
+ * 对话和任务从会话文件统计；动态是它自己的会话文件，主动联系是主对话里带标记的一轮；
+ * 推荐提问、首页推荐、话题起名、头像标志物记在 system/background-usage.jsonl。
+ */
+export type UsageSource = "chat" | "job" | "feed" | "proactive" | "follow-up" | "home" | "topic-name" | "look";
 
 /** GET /api/usage 的一行：按天 × 助手 × 来源 × 服务商 × 模型汇总；day 是设置时区下的日期。 */
 export interface UsageRow {
@@ -1500,6 +1816,13 @@ export interface Place { groupId?: string; topicId?: string }
 
 export interface DesktopScreen { id: string; running: boolean; browserRunning: boolean; viewers: number; lastActiveAt: string | null }
 export interface DesktopScreenUser { assistantId: string; jobId?: string; place: Place }
+/** GET /api/desktop/screens：助手到屏幕的对应固定，connected 是 Hob 当刻有没有连着 desktopd。 */
+export interface DesktopScreensView {
+  screens: DesktopScreen[];
+  profiles: Record<string, string>;
+  users?: Record<string, DesktopScreenUser[]>;
+  connected: boolean;
+}
 export type DesktopTestResult = { ok: true; health: { version: string; display: { width: number; height: number }; screens: DesktopScreen[] } } | { ok: false; error: string };
 
 export interface SettingsFile {
@@ -1606,6 +1929,15 @@ export interface JobFilesView {
   directoryCount: number;
 }
 
+/** 首页推荐胶囊的一颗：说给哪个助手（点一下原样发给它的主对话）、说什么。 */
+export interface HomeSuggestion {
+  assistantId: string;
+  text: string;
+}
+
+/** 首页推荐最多几颗：和对话里的一轮推荐一样，多了挤不下一行，用户也看不完。 */
+export const HOME_SUGGESTIONS_MAX = 4;
+
 export interface Bootstrap {
   assistants: AssistantSummary[];
   assistantTopics: AssistantTopicSummary[];
@@ -1620,13 +1952,16 @@ export interface Bootstrap {
   avatars?: AvatarGenView;
   /** 自己做的头像（预设头像在前端代码里）：火苗下挑头像用 */
   faces?: Face[];
+  /** 从手上的事里想出来的首页推荐；后台生成，变了才重来 */
+  homeSuggestions?: HomeSuggestion[];
 }
 
 export type HobEvent =
   | { type: "stars" }
+  | { type: "feed" } // 动态有新的，或者用户反应变了；打开着的首页重拉
   | { type: "rules" }
   | { type: "desktop-control"; screen: string; taken: boolean }
-  | { type: "desktop-screens"; screens: DesktopScreen[]; users?: Record<string, DesktopScreenUser[]> }
+  | { type: "desktop-screens"; screens: DesktopScreen[]; users?: Record<string, DesktopScreenUser[]>; connected?: boolean }
   | ({ type: "page-live" } & PageLive)
   | { type: "assistant"; assistant: AssistantSummary } // 新建或变化
   | { type: "assistant_removed"; id: string }
@@ -1645,6 +1980,8 @@ export type HobEvent =
   | { type: "router-activity"; assistantId: string; topicId?: string; activity: RouterActivity | null }
   | { type: "activity"; jobId: string; line: ActivityLine; stats: Job["stats"] }
   | { type: "approval"; approval: Approval }
+  | { type: "app"; app: AppSummary } // 新建或变化（地址、状态、谁能打开）
+  | { type: "app_removed"; id: string }
   | { type: "card"; card: CardRecord }
   | { type: "draft"; draft: Draft }
   | { type: "routine"; routine: Routine }
@@ -1657,7 +1994,8 @@ export type HobEvent =
   | ({ type: "plugin-install" } & PluginInstallProgress) // 安装/更新带模型插件时的 Bun/包进度
   | { type: "plugin-providers"; pluginId?: string; providerId?: string; host?: ProviderHostStatusView; signIn?: PluginSignInSessionView } // 供应商插件宿主、账号、登录或模型有变化
   | { type: "avatar-gen"; run?: AvatarGenRun; generated?: GeneratedAvatarCharacter[]; series?: AvatarSeries[]; seriesErrors?: AvatarSeriesError[]; notice?: string } // 头像生成的过程有变化（run），本机生成的图增减（换整份 generated），登记表变了（series / seriesErrors / notice，换整份）
-  | { type: "faces"; faces: Face[] }; // 自己做的头像增减（换整份）
+  | { type: "faces"; faces: Face[] } // 自己做的头像增减（换整份）
+  | { type: "home-suggestions"; items: HomeSuggestion[] }; // 首页推荐重新生成（换整份）
 
 /** POST /api/assistants/:id/messages 的请求体 */
 export interface SendMessageBody {
@@ -1677,8 +2015,9 @@ export interface AnswerApprovalBody {
   answers?: ApprovalAnswer[];
   /** 登录卡：用户点了「我自己登录」，卡就地换成自己登录卡的样子，这一轮不回模型 */
   self?: boolean;
-  /** 登录录入卡「保存并登录」：用户填的用户名、密码和存到哪个提供者。密码只在这一次请求里经过 */
+  /** 登录录入卡「保存并登录」：用户填的用户名、密码、备注和存到哪个提供者。密码只在这一次请求里经过 */
   username?: string;
   password?: string;
   provider?: string;
+  notes?: string;
 }

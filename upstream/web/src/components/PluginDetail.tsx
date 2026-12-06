@@ -8,7 +8,8 @@ import { Disclosure } from "./Disclosure.tsx";
 import { Select } from "./Select.tsx";
 import { PluginLogins, type LoginData } from "./PluginLogins.tsx";
 import { PluginIcon, pluginDescription, pluginName, PluginStatus } from "./Plugins.tsx";
-import { approvePlugin, DeviceCodeLoginCard, PluginProvidersSection, PluginUpdateApprovalBanner } from "./PluginProviders.tsx";
+import { DeviceCodeLoginCard } from "./DeviceCodeCard.tsx";
+import { approvePlugin, PluginProvidersSection, PluginUpdateApprovalBanner } from "./PluginProviders.tsx";
 import { hasProviderContribution, isUnofficialPlugin, pluginDetailText, pluginReviewedVersion, pluginUpdateVersion } from "./plugin-meta.ts";
 
 export function InlineLinks({ text }: { text: string }) {
@@ -528,7 +529,7 @@ export function PluginDetail({ id }: { id: string }) {
 
     {hasList && !dataOnly ? assistantSection : null}
     {tools.total > 0 ? <section className="plugin-section"><div className="plugin-tools-head"><h2>{t("工具")} <span className="plugin-state">{t("{n} 个 · {changed} 个会改动", { n: tools.total, changed: tools.changed })}</span></h2>
-      {hasAnnotations ? <div className="plugin-filter" role="tablist">{([ ["all", t("全部")], ["readOnly", t("只读")], ["mutating", t("会改动")] ] as const).map(([key, label]) => <button key={key} className={toolFilter === key ? "on" : ""} role="tab" aria-selected={toolFilter === key} onClick={() => { setToolFilter(key); setToolsOpen(false); }}>{label}</button>)}</div> : null}
+      {hasAnnotations ? <div className="hob-chips plugin-filter" role="tablist">{([ ["all", t("全部")], ["readOnly", t("只读")], ["mutating", t("会改动")] ] as const).map(([key, label]) => <button key={key} className={`hob-chip${toolFilter === key ? " on" : ""}`} role="tab" aria-selected={toolFilter === key} onClick={() => { setToolFilter(key); setToolsOpen(false); }}>{label}</button>)}</div> : null}
     </div>
       <div className="plugin-list">
         {firstTools.map(tool => <ToolRow key={tool.toolName} tool={tool} annotated={hasAnnotations} item={item} run={run} />)}

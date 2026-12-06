@@ -7,13 +7,14 @@ import { createPortal } from "react-dom";
 import { useMenu } from "./use-menu.ts";
 import type {
   AboutInfo,
+  BackgroundSettings,
   ClaudeCodeSettings,
   ClaudeCodeView,
   DesktopView,
   EmbeddingSettings,
+  FeedSettings,
   ImageKeyView,
   ImageSettings,
-  LoreTestResult,
   MemoryConfig,
   MemoryProvider,
   ModelInfo,
@@ -34,6 +35,8 @@ import type {
   SettingsFile,
   SettingsPatch,
   ThinkingLevel,
+  UsageSource,
+  UsageView,
 } from "../../../shared/types.ts";
 import {
   DEFAULT_OPENAI_SEARCH_BASE_URL,
@@ -45,6 +48,8 @@ import {
 } from "../../../shared/search.ts";
 import type { Palette } from "../palette.ts";
 import { proactiveSettings } from "../../../shared/proactive.ts";
+import { feedSettings } from "../../../shared/feed.ts";
+import { backgroundSettings } from "../../../shared/background.ts";
 import type { Layout } from "../layout.ts";
 import { DEFAULT_AVATAR_SERIES } from "../../../shared/avatar-series.ts";
 import type { SkillImportSource, SkillImportView, SkillsView, SkillView } from "../../../shared/skills.ts";
@@ -53,7 +58,7 @@ import { Disclosure } from "./Disclosure.tsx";
 import { ModelParamsEditor, ThinkingLevels } from "./ModelParams.tsx";
 const DesktopScreen = lazy(() => import("./DesktopView.tsx").then((module) => ({ default: module.DesktopView })) );
 import { SCORE_STAGES, contextText, guessModelScores, scoreLabel, scoreSummary } from "../../../shared/model-note.ts";
-import { currentLocale, t } from "../../../shared/i18n.ts";
+import { t } from "../../../shared/i18n.ts";
 import { thinkingText } from "../../../shared/thinking.ts";
 import { Icon, type IconName } from "../icons.tsx";
 import { BrandIcon, brandForRef, modelBrand, providerBrand } from "../brand-icons.tsx";
@@ -79,6 +84,7 @@ import {
   loadSearch,
   loadRules,
   saveRules,
+  loadUsage,
   loadSkills,
   loadSkillImports,
   importSelectedSkills,
@@ -92,10 +98,8 @@ import {
   loadModels,
   loadMemory,
   loadProviders,
-  loadLoreImport,
   loadProviderImports,
   loadPush,
-  importLore,
   importProviders,
   MOCK,
   openJobs,
@@ -103,7 +107,6 @@ import {
   removeProvider,
   removePushDevice,
   saveImage,
-  saveMemoryLore,
   saveMemoryProvider,
   saveProvider,
   saveSettings,
@@ -118,41 +121,19 @@ import {
   avatarSeriesList,
   dismissAvatarNotice,
   testImage,
-  testMemoryLore,
   testProviderConnection,
   useApp,
   type Theme,
 } from "../store.ts";
-import { PageHead, Group, PalettePicker, Seg, LinkRow, SetNavHead, SubBack, UpdateDot, availableVersion } from "./SettingsParts.tsx";
+import { PageHead, Group, PalettePicker, SaveRow, Seg, LinkRow, SetNavHead, SubBack, UpdateDot, availableVersion } from "./SettingsParts.tsx";
+import { MEMORY_PROVIDER_PANELS, getMemoryProviderPanel } from "./memory/registry.ts";
+import { AppsSettingsSection } from "./AppsSettings.tsx";
 import { AvatarPicker } from "./AvatarPicker.tsx";
 import { SeriesDetail } from "./SeriesDetail.tsx";
 import { SeriesDesign } from "./SeriesDesign.tsx";
 import { UsageSection } from "./Usage.tsx";
+import { usageRowCost } from "../usage-view.ts";
 import { filterSettings, firstMatchingSetting, sectionGroups, settingsEscapeAction } from "../settings-nav.ts";
-
-/** 保存行的提示：成功和失败跟按钮同一行，各页一个样子。 */
-/** 保存行。lead 放在最左边（测试连接这类），和保存按钮同一行。 */
-function SaveRow({
-  saved,
-  error,
-  children,
-  lead,
-}: {
-  saved: boolean;
-  error: string | null;
-  children: ReactNode;
-  lead?: ReactNode;
-}) {
-  return (
-    <div className="sfoot">
-      {lead}
-      {saved && !error ? <span className="okline">{t("已保存")}</span> : null}
-      {error ? <span className="badline">{error}</span> : null}
-      <span className="sp" />
-      {children}
-    </div>
-  );
-}
 
 function useSaveFeedback() {
   const [message, setMessage] = useSaveMessage();
@@ -401,10 +382,14 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
           <SkillsSection />
         ) : current === "desktop" ? (
           <DesktopSection />
+        ) : current === "apps" ? (
+          <AppsSettingsSection />
         ) : current === "work" ? (
           <WorkSection />
         ) : current === "usage" ? (
           <UsageSection />
+        ) : current === "background" ? (
+          <BackgroundSection />
         ) : current === "push" ? (
           <PushSection />
         ) : current === "about" ? (
@@ -649,13 +634,6 @@ function AppearanceSection() {
             <button type="button" className="link" onClick={() => void dismissAvatarNotice()}>{t("知道了")}</button>
           </div>
         ) : null}
-      </Group>
-
-      <Group>
-        <div className="lbl">{t("缺头像时自动生成")}</div>
-        <button className={`tog${s.settings.settings.general.avatarAutoGenerate === false ? " off" : ""}`} aria-label={t("缺头像时自动生成")} aria-pressed={s.settings.settings.general.avatarAutoGenerate !== false} disabled={feedback.busy} onClick={() => void feedback.save({ general: { avatarAutoGenerate: s.settings.settings.general.avatarAutoGenerate === false } })} />
-        <SaveFeedback message={feedback.message} />
-        <div className="note">{t("助手挑的头像在当前这一套里还没有图时，自动画一张，要几分钟，画好自动换上；失败了会在头像上标一个红点，点开能看到原因。关着的话先显示火苗里的样子，可以手动生成。")}</div>
       </Group>
     </>
   );
@@ -1074,7 +1052,7 @@ function ProvidersHome({ view, notice, connectionStatus }: { view: ProvidersView
         <div className="group-card settings-card providers-list">
           {view.providers.map((provider) => (
             <button
-              className="list-row setting-row"
+              className="hob-row setting-row"
               key={provider.id}
               onClick={() => openSub({ kind: "provider", id: provider.id, title: label(provider) })}
             >
@@ -1093,7 +1071,7 @@ function ProvidersHome({ view, notice, connectionStatus }: { view: ProvidersView
             const st = pluginProviderStatus(provider);
             return (
               <button
-                className="list-row setting-row"
+                className="hob-row setting-row"
                 key={provider.id}
                 onClick={() => openPlugins(provider.pluginId)}
               >
@@ -1276,7 +1254,7 @@ function AddProvider({
         <PageHead title={t("添加服务商")} desc={t("内置服务商只需填写 API Key；兼容接口需填写服务地址、协议与模型。")} />
         <Group>
           <div className="group-card settings-card">
-            <button className="list-row model-row" onClick={() => setKind("builtin")}>
+            <button className="hob-row model-row" onClick={() => setKind("builtin")}>
               <span className="mtop">
                 <span className="mname">{t("内置服务商")}</span>
                 <span className="sp" />
@@ -1284,7 +1262,7 @@ function AddProvider({
               </span>
               <span className="mprev">{t("提供完整的模型目录，填写 API Key 即可。")}</span>
             </button>
-            <button className="list-row model-row" onClick={() => setKind("custom")}>
+            <button className="hob-row model-row" onClick={() => setKind("custom")}>
               <span className="mtop">
                 <span className="mname">{t("兼容接口")}</span>
                 <span className="sp" />
@@ -1301,7 +1279,7 @@ function AddProvider({
   if (kind === "builtin" && builtinId === null) {
     return <><button className="subback" onClick={() => setKind(null)}><Icon name="left" size={15} />{t("添加服务商")}</button>
       <PageHead title={t("选择内置服务商")} desc={t("选择服务商后填写 API Key。")} />
-      <Group><div className="group-card settings-card">{available.length ? available.map((item) => <button className="list-row setting-row" key={item.id} onClick={() => setBuiltinId(item.id)}><BrandIcon brand={providerBrand(item.id, item.name)} /><span className="rmain"><span className="rname">{item.name}</span><span className="rprov">{t("内置服务商")}</span></span><Icon name="chev" size={14} /></button>) : <Empty>{t("所有内置服务商均已添加。")}</Empty>}</div></Group>
+      <Group><div className="group-card settings-card">{available.length ? available.map((item) => <button className="hob-row setting-row" key={item.id} onClick={() => setBuiltinId(item.id)}><BrandIcon brand={providerBrand(item.id, item.name)} /><span className="rmain"><span className="rname">{item.name}</span><span className="rprov">{t("内置服务商")}</span></span><Icon name="chev" size={14} /></button>) : <Empty>{t("所有内置服务商均已添加。")}</Empty>}</div></Group>
     </>;
   }
 
@@ -1381,18 +1359,18 @@ function ImportProviders({ onSaved }: { onSaved: (view: ProvidersView, message: 
                     <div className="rname">
                       {item.id}
                       <span className="rtags">
-                        <span className="rtag">
+                        <span className="hob-tag">
                           {item.kind === "builtin"
                             ? t("内置服务商")
                             : t("兼容接口{api}", { api: item.api ? ` · ${providerApiLabel(item.api)}` : "" })}
                         </span>
-                        {item.models ? <span className="rtag">{t("{n} 个模型", { n: item.models })}</span> : null}
-                        {item.exists ? <span className="rtag">{t("将覆盖")}</span> : null}
+                        {item.models ? <span className="hob-tag">{t("{n} 个模型", { n: item.models })}</span> : null}
+                        {item.exists ? <span className="hob-tag">{t("将覆盖")}</span> : null}
                       </span>
                     </div>
                     {item.baseUrl ? <div className="rprov">{item.baseUrl}</div> : null}
                     <div className="rfoot">
-                      <span className={item.key === "none" && !item.note ? "rtag bad" : "rtag"}>
+                      <span className={item.key === "none" && !item.note ? "hob-tag bad" : "hob-tag"}>
                         {importKeyLabel(item.key)}
                       </span>
                     </div>
@@ -1802,7 +1780,7 @@ function ProviderForm({
               <div className="group-card providers-list settings-card">
                 {found.map((model) => {
                   const on = draft.models.some((item) => item.id === model.id);
-                  return <div className="list-row setting-row" key={model.id}><BrandIcon size={28} brand={modelBrand(model.id, model.name, draft.id, draft.name)} /><span className="rmain">{model.name ?? model.id}</span><button className="hob-btn" onClick={() => toggleFound(model)} disabled={busy || on}>{on ? t("已添加") : t("添加")}</button></div>;
+                  return <div className="hob-row setting-row" key={model.id}><BrandIcon size={28} brand={modelBrand(model.id, model.name, draft.id, draft.name)} /><span className="rmain">{model.name ?? model.id}</span><button className="hob-btn" onClick={() => toggleFound(model)} disabled={busy || on}>{on ? t("已添加") : t("添加")}</button></div>;
                 })}
               </div>
             </Group>
@@ -1982,7 +1960,6 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
   const { models, save, roles, feedback } = useModelSettings();
   const byRef = new Map(view.models.map((model) => [model.ref, model]));
   const providerLabel = (providerId?: string) => (providerId ? providerNames[providerId] ?? providerId : "");
-  const suggestOff = "__suggest_off__";
   const pickOptions = (current: string) => [
     ...(models.roster.length ? [] : [{ value: "", text: t("未设置") }]),
     ...models.roster
@@ -2015,10 +1992,9 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
       </span>
     </div>
   );
-  const suggestRef = models.suggest === null ? suggestOff : models.suggest?.ref ?? "";
+  const suggestRef = models.suggest?.ref ?? "";
   const suggestOptions = [
     { value: "", text: t("跟随对话模型") },
-    { value: suggestOff, text: currentLocale() === "en" ? t("推荐提问关闭") : t("关闭") },
     ...pickOptions(models.suggest?.ref ?? ""),
   ];
 
@@ -2039,7 +2015,7 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
                 value={suggestRef}
                 label={t("推荐提问模型")}
                 options={suggestOptions}
-                onChange={(ref) => save({ suggest: ref === suggestOff ? null : ref ? { ref, thinking: "off" } : { ref: "", thinking: "off" } })}
+                onChange={(ref) => save({ suggest: ref ? { ref, thinking: "off" } : { ref: "", thinking: "off" } })}
               />
             </span>
           </div>
@@ -2320,65 +2296,231 @@ function WorkSection() {
   );
 }
 
-/** 设置 → 通知：主动联系（多久看一次、每天上限、安静时段）。 */
-function ProactiveGroup() {
+/**
+ * 设置 → 后台功能：不用用户开口、自己调用模型的功能都在这一个列表里，一行一个开关。
+ * 动态和主动联系开着时，行下面展开它们原来的细项；每行右边写最近 7 天花了多少（没有就不写）。
+ */
+function BackgroundSection() {
   const s = useApp();
   const feedback = useSaveFeedback();
-  const proactive = proactiveSettings(s.settings.settings.general);
-  const save = (next: ProactiveSettings) => void feedback.save({ general: { proactive: next } });
+  const general = s.settings.settings.general;
+  const background = backgroundSettings(general);
+  const proactive = proactiveSettings(general);
+  const feed = feedSettings(general);
+  const avatarAuto = general.avatarAutoGenerate !== false;
+  const [usage, setUsage] = useState<UsageView | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    void loadUsage().then((result) => {
+      if (live && result.ok) setUsage(result.view);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const saveBackground = (next: Partial<BackgroundSettings>) => void feedback.save({ general: { background: { ...background, ...next } } });
+  const saveProactive = (next: ProactiveSettings) => void feedback.save({ general: { proactive: next } });
+  const saveFeed = (next: FeedSettings) => void feedback.save({ general: { feed: next } });
+
+  /** 最近 7 天（按设置时区的今天往前数 6 天）这个来源花了多少；没有调用就不返回。 */
+  const recentCost = (source: UsageSource): string | undefined => {
+    if (!usage) return undefined;
+    const today = new Intl.DateTimeFormat("sv-SE", { timeZone: usage.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    const first = new Date(Date.parse(`${today}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
+    const rows = usage.rows.filter((row) => row.source === source && row.day >= first);
+    if (!rows.length) return undefined;
+    let cost = 0;
+    let priced = false;
+    for (const row of rows) {
+      const price = usage.prices.models[row.model]?.price;
+      if (!price) continue;
+      priced = true;
+      cost += usageRowCost(row, price);
+    }
+    const text = priced ? (cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`) : "—";
+    return t("近 7 天 {cost}", { cost: text });
+  };
+
+  const costText = (source?: UsageSource) => (source ? recentCost(source) : undefined);
+
+  /** 一行功能：名字、做什么和什么时候花 token、开关；右边是最近 7 天的花费。 */
+  const featureRow = (key: string, label: string, what: string, on: boolean, onToggle: () => void, source?: UsageSource) => {
+    const cost = costText(source);
+    return (
+      <div className="hob-row" key={key}>
+        <div className="rmain">
+          <div className="rname">{label}</div>
+          <div className="rprov">{what}</div>
+        </div>
+        {cost ? <span className="hob-row-value">{cost}</span> : null}
+        <button
+          type="button"
+          className={`tog${on ? "" : " off"}`}
+          aria-label={label}
+          aria-pressed={on}
+          title={on ? t("关闭{name}", { name: label }) : t("开启{name}", { name: label })}
+          disabled={feedback.busy}
+          onClick={onToggle}
+        />
+      </div>
+    );
+  };
+
+  /** 开关下面的一条细项：左边名字，右边原来的控件。 */
+  const detailRow = (key: string, label: string, control: ReactNode) => (
+    <div className="hob-row" key={key}>
+      <div className="rmain">
+        <div className="rname">{label}</div>
+      </div>
+      {control}
+    </div>
+  );
 
   return (
-    <Group>
-      <div className="lbl">{t("主动联系")}</div>
-      <div className="ctl">
-        <span style={{ fontSize: 14 }}>{t("主动联系我")}</span>
-        <span className="sp" />
-        <button
-          className={`tog${proactive.enabled ? "" : " off"}`}
-          title={proactive.enabled ? t("关闭主动联系") : t("开启主动联系")}
-          onClick={() => save({ ...proactive, enabled: !proactive.enabled })}
-        />
-      </div>
+    <>
+      <PageHead title={t("后台功能")} desc={t("这些功能不用你开口，自己在后台调用模型。关掉以后不再调用，也不会产生花费；停着的功能不占当天的次数。")} />
 
-      <div className="lbl sub">{t("多久看一次")}</div>
-      <div className="ctl">
-        <Select
-          value={String(proactive.intervalMinutes)}
-          disabled={feedback.busy}
-          onChange={(value) => save({ ...proactive, intervalMinutes: Number(value) })}
-          options={[
-            { value: "30", label: t("30 分钟") },
-            { value: "60", label: t("1 小时") },
-            { value: "120", label: t("2 小时") },
-            { value: "240", label: t("4 小时") },
-          ]}
-        />
-      </div>
+      <Group>
+        <div className="hob-group">
+          {featureRow(
+            "feed",
+            t("动态"),
+            t("助手在后台去找你聊过的事有什么新进展，放在动态页。和主动联系共用间隔和安静时段，每轮调用模型和联网搜索。"),
+            feed.enabled,
+            () => saveFeed({ ...feed, enabled: !feed.enabled }),
+            "feed",
+          )}
+          {feed.enabled
+            ? detailRow(
+                "feed-limit",
+                t("每天最多几条"),
+                <Select
+                  value={String(feed.dailyLimit)}
+                  disabled={feedback.busy}
+                  onChange={(value) => saveFeed({ ...feed, dailyLimit: Number(value) })}
+                  options={[
+                    { value: "3", label: "3" },
+                    { value: "5", label: "5" },
+                    { value: "10", label: "10" },
+                  ]}
+                />,
+              )
+            : null}
 
-      <div className="lbl sub">{t("每天最多找我几次")}</div>
-      <div className="ctl">
-        <Select
-          value={String(proactive.dailyLimit)}
-          disabled={feedback.busy}
-          onChange={(value) => save({ ...proactive, dailyLimit: Number(value) })}
-          options={[
-            { value: "1", label: "1" },
-            { value: "2", label: "2" },
-            { value: "3", label: "3" },
-            { value: "5", label: "5" },
-            { value: "0", label: t("不限") },
-          ]}
-        />
-      </div>
+          {featureRow(
+            "proactive",
+            t("主动联系"),
+            t("隔一段时间看一遍各处的状态，值得说的时候来找你。有事要说才调用模型。"),
+            proactive.enabled,
+            () => saveProactive({ ...proactive, enabled: !proactive.enabled }),
+            "proactive",
+          )}
+          {proactive.enabled ? (
+            <Fragment>
+              {detailRow(
+                "proactive-interval",
+                t("多久看一次"),
+                <Select
+                  value={String(proactive.intervalMinutes)}
+                  disabled={feedback.busy}
+                  onChange={(value) => saveProactive({ ...proactive, intervalMinutes: Number(value) })}
+                  options={[
+                    { value: "30", label: t("30 分钟") },
+                    { value: "60", label: t("1 小时") },
+                    { value: "120", label: t("2 小时") },
+                    { value: "240", label: t("4 小时") },
+                  ]}
+                />,
+              )}
+              {detailRow(
+                "proactive-limit",
+                t("每天最多找我几次"),
+                <Select
+                  value={String(proactive.dailyLimit)}
+                  disabled={feedback.busy}
+                  onChange={(value) => saveProactive({ ...proactive, dailyLimit: Number(value) })}
+                  options={[
+                    { value: "1", label: "1" },
+                    { value: "2", label: "2" },
+                    { value: "3", label: "3" },
+                    { value: "5", label: "5" },
+                    { value: "0", label: t("不限") },
+                  ]}
+                />,
+              )}
+              {detailRow(
+                "proactive-quiet",
+                t("安静时段"),
+                <Fragment>
+                  <input className="proactive-time" type="time" value={proactive.quietStart} disabled={feedback.busy} onChange={(event) => event.target.value && saveProactive({ ...proactive, quietStart: event.target.value })} />
+                  <span className="hob-row-value">{t("到")}</span>
+                  <input className="proactive-time" type="time" value={proactive.quietEnd} disabled={feedback.busy} onChange={(event) => event.target.value && saveProactive({ ...proactive, quietEnd: event.target.value })} />
+                </Fragment>,
+              )}
+            </Fragment>
+          ) : null}
 
-      <div className="lbl sub">{t("安静时段")}</div>
-      <div className="ctl">
-        <input className="proactive-time" type="time" value={proactive.quietStart} onChange={(event) => event.target.value && save({ ...proactive, quietStart: event.target.value })} />
-        <span className="note">{t("到")}</span>
-        <input className="proactive-time" type="time" value={proactive.quietEnd} onChange={(event) => event.target.value && save({ ...proactive, quietEnd: event.target.value })} />
-      </div>
-      <SaveFeedback message={feedback.message} />
-    </Group>
+          {featureRow(
+            "follow-up",
+            t("推荐提问"),
+            t("每轮结束后想几句你可能接着说的事，显示在输入框上方。每轮结束调用一次，用推荐提问模型。"),
+            background.followUp,
+            () => saveBackground({ followUp: !background.followUp }),
+            "follow-up",
+          )}
+          {featureRow(
+            "home",
+            t("首页推荐"),
+            t("从手上的事里想出几句推荐，显示在首页输入框下面。材料变了才调用模型。"),
+            background.homeSuggestions,
+            () => saveBackground({ homeSuggestions: !background.homeSuggestions }),
+            "home",
+          )}
+          {featureRow(
+            "sediment",
+            t("任务结束提示沉淀技能"),
+            t("任务做完时在结果里提醒助手回顾、把值得的做法存成技能。关掉后不再提醒，仍可在任务详情里手动回顾。"),
+            background.sedimentHint,
+            () => saveBackground({ sedimentHint: !background.sedimentHint }),
+          )}
+          {featureRow(
+            "topic-name",
+            t("话题自动起名"),
+            t("新建话题没写标题时，用第一条消息生成标题。每次新建话题调用一次。"),
+            background.topicName,
+            () => saveBackground({ topicName: !background.topicName }),
+            "topic-name",
+          )}
+          {featureRow(
+            "look",
+            t("新建助手时选头像标志物"),
+            t("新助手没有标志物时让模型选一个，以后画头像时用。新建助手和生成头像时各调用一次。"),
+            background.lookEmblem,
+            () => saveBackground({ lookEmblem: !background.lookEmblem }),
+            "look",
+          )}
+          {featureRow(
+            "avatar-auto",
+            t("头像自动生成"),
+            t("助手挑的头像在当前这一套里还没有图时，自动画一张。走图像生成接口，按张计费。"),
+            avatarAuto,
+            () => void feedback.save({ general: { avatarAutoGenerate: !avatarAuto } }),
+          )}
+
+          <button type="button" className="hob-row" onClick={() => setSection("memory")}>
+            <span className="rmain">
+              <span className="rname">{t("记忆自动记")}</span>
+              <span className="rprov">{t("助手把值得记的事写进长期记忆。记什么由记忆提供者决定；不记时在记忆设置里选「关闭」。")}</span>
+            </span>
+            <span className="hob-row-value">{t("记忆设置")}</span>
+            <Icon name="chev" size={14} className="hob-row-chevron" />
+          </button>
+        </div>
+        <SaveFeedback message={feedback.message} />
+      </Group>
+    </>
   );
 }
 
@@ -2493,21 +2635,22 @@ function PushSection() {
         ) : null}
         <div className="note">{t("页面在前台时不推送，页面不在前台或锁屏时才推送。各助手还需在助手设置中开启「需要我回答或做完时通知我」。")}</div>
         <div className="note">{t("在 iPhone 上需先将 Hob 添加到主屏幕，再从主屏幕打开才能接收推送。")}</div>
+        <div className="note">{t("动态、主动联系和其他后台功能已移到设置 → 后台功能。")}</div>
       </Group>
-
-      <ProactiveGroup />
 
       <Group>
         <div className="lbl">{t("已订阅的设备")}</div>
         {view.devices.length ? (
-          view.devices.map((device) => (
-            <div className="dev" key={device.endpoint}>
-              <span className="n">{device.label}</span>
-              <span className="tm">{fmtWhen(device.createdAt)}</span>
-              <span className="sp" />
-              {confirmEndpoint === device.endpoint ? <><span className="note">{t("确认删除？")}</span><button className="hob-btn" onClick={() => setConfirmEndpoint(null)}>{t("取消")}</button><button className="hob-btn hob-btn-danger" onClick={() => void drop(device.endpoint)}>{t("确认删除")}</button></> : <button className="del" title={t("删除这台设备")} onClick={() => setConfirmEndpoint(device.endpoint)}>{t("删除")}</button>}
-            </div>
-          ))
+          <div className="hob-group devices">
+            {view.devices.map((device) => (
+              <div className="hob-row dev" key={device.endpoint}>
+                <span className="n">{device.label}</span>
+                <span className="tm">{fmtWhen(device.createdAt)}</span>
+                <span className="sp" />
+                {confirmEndpoint === device.endpoint ? <span className="dev-actions"><span className="note">{t("确认删除？")}</span><button className="hob-btn hob-btn-sm" onClick={() => setConfirmEndpoint(null)}>{t("取消")}</button><button className="hob-btn hob-btn-sm hob-btn-danger" onClick={() => void drop(device.endpoint)}>{t("确认删除")}</button></span> : <button className="del" title={t("删除这台设备")} onClick={() => setConfirmEndpoint(device.endpoint)}>{t("删除")}</button>}
+              </div>
+            ))}
+          </div>
         ) : (
           <Empty>{t("暂无已订阅的设备")}</Empty>
         )}
@@ -2530,214 +2673,73 @@ function PushSection() {
   );
 }
 
-const LORE_SAAS = "https://api.loremem.com";
-/** 注册 / 登录入口：Token 小标题右边那个链接。 */
-const LORE_LINKS = { saas: "https://app.loremem.com/login" };
-
-const DEPLOYMENTS: { key: "saas" | "self" }[] = [{ key: "saas" }, { key: "self" }];
-function deploymentLabel(key: "saas" | "self"): string {
-  return key === "saas" ? t("Lore 云服务") : t("自部署");
-}
-
-const PROVIDERS: { key: MemoryProvider }[] = [{ key: "local" }, { key: "lore" }, { key: "off" }];
-function memoryProviderLabel(key: MemoryProvider): string {
-  if (key === "local") return t("本地记忆");
-  if (key === "lore") return "Lore";
-  return t("关闭");
-}
-
-function loreTestReason(reason: Exclude<LoreTestResult, { ok: true }>["reason"]): string {
-  switch (reason) {
-    case "invalid_url": return t("服务地址无效。");
-    case "insecure_http": return t("公网地址必须使用 https，明文 http 仅允许本机或局域网地址。");
-    case "missing_token": return t("缺少 API Token。");
-    case "unauthorized": return t("API Token 被拒绝。");
-    case "unreachable": return t("无法连接该地址。");
-  }
-}
-
 const normalizeBase = (value: string) => value.trim().replace(/\/+$/, "");
 
-/** 部署方式：已存的地址等于云服务（或还没配）就是云服务。 */
-function deploymentOf(baseUrl: string | null): "saas" | "self" {
-  return baseUrl === null || normalizeBase(baseUrl) === LORE_SAAS ? "saas" : "self";
-}
-
-function MemorySection() {
+export function MemorySection() {
   const [config, setConfig] = useState<MemoryConfig | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [provider, setProvider] = useState<MemoryProvider | null>(null);
-  const [deployment, setDeployment] = useState<"saas" | "self">("saas");
-  const [baseUrl, setBaseUrl] = useState(LORE_SAAS);
-  const [token, setToken] = useState("");
-  const [connectionDirty, setConnectionDirty] = useState(false);
-  const [tested, setTested] = useState(false);
-  const [test, setTest] = useState<{ ok: boolean; text: string } | null>(null);
+  const [draftProvider, setDraftProvider] = useState<MemoryProvider | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const [loreSource, setLoreSource] = useState<{ source: string; found: boolean } | null>(null);
-  const [loreImportError, setLoreImportError] = useState<string | null>(null);
-  const [loreImported, setLoreImported] = useState(false);
+
   useEffect(() => {
     if (!saved) return;
     const timer = setTimeout(() => setSaved(false), 3000);
     return () => clearTimeout(timer);
   }, [saved]);
 
-  const reset = (next: MemoryConfig) => {
-    setConfig(next);
-    setLoadError(null);
-    setProvider(null);
-    setDeployment(deploymentOf(next.lore.baseUrl));
-    setBaseUrl(next.lore.baseUrl ?? LORE_SAAS);
-    setToken("");
-    setConnectionDirty(false);
-    setTested(false);
-    setTest(null);
-    setError(null);
-    setSaved(false);
+  const reload = async (options?: { preserveError?: boolean }) => {
+    const result = await loadMemory();
+    if (result.ok) {
+      setConfig(result.config);
+      setLoadError(null);
+      setDraftProvider(null);
+      if (!options?.preserveError) setError(null);
+    } else {
+      setLoadError(result.error);
+    }
   };
 
   useEffect(() => {
-    void loadMemory().then((result) => {
-      if (result.ok) reset(result.config);
-      else setLoadError(result.error);
-    });
+    void reload();
   }, []);
 
   if (loadError) return <div className="note">{loadError}</div>;
   if (!config) return <Empty>{t("正在读取记忆设置…")}</Empty>;
 
-  const shown = provider ?? config.provider;
-  // 存的 Token 只对存的地址生效：换了地址就要重新填
-  const tokenKept = config.lore.tokenConfigured && normalizeBase(baseUrl) === normalizeBase(config.lore.baseUrl ?? "");
-  const verified = provider === "lore" && !connectionDirty ? config.lore.configured : tested;
-  const dirty = provider !== null || connectionDirty;
+  const shown = draftProvider ?? config.provider;
+  const activeDesc = getMemoryProviderPanel(config.provider);
+  const shownDesc = getMemoryProviderPanel(shown);
 
   const changeProvider = async (next: MemoryProvider) => {
     if (busy) return;
-    if (next === config.provider) { setProvider(null); return; }
+    if (next === config.provider) {
+      setDraftProvider(null);
+      setError(null);
+      return;
+    }
     setError(null);
     setSaved(false);
-    if (next === "lore" && !config.lore.configured) {
-      setProvider("lore");
+    const target = getMemoryProviderPanel(next);
+    if (!target.isReady(config)) {
+      setDraftProvider(next);
       return;
     }
     setBusy(true);
     const result = await saveMemoryProvider(config.revision, next);
     setBusy(false);
-    if (!result.ok) { setError(result.error); return; }
-    reset(result.config);
-    setSaved(true);
-  };
-
-  const edit = (fn: () => void) => {
-    if (busy) return;
-    fn();
-    setConnectionDirty(true);
-    setTested(false);
-    setTest(null);
-    setError(null);
-    setSaved(false);
-  };
-
-  const chooseDeployment = (next: "saas" | "self") =>
-    edit(() => {
-      setDeployment(next);
-      setBaseUrl(next === "saas" ? LORE_SAAS : deploymentOf(config.lore.baseUrl) === "self" ? config.lore.baseUrl ?? "" : "");
-    });
-
-  /** 从本机导入 Lore 连接：只读本机那份配置，写进 Hob 自己的。 */
-  const importFromLocal = async () => {
-    if (busy) return;
-    setBusy(true);
-    setLoreImportError(null);
-    setLoreImported(false);
-    const listed = await loadLoreImport();
-    if (!listed.ok) {
-      setBusy(false);
-      setLoreImportError(listed.error);
-      return;
-    }
-    setLoreSource({ source: listed.view.source, found: listed.view.found });
-    if (!listed.view.found) {
-      setBusy(false);
-      return;
-    }
-    const result = await importLore();
-    setBusy(false);
-    if (!result.ok) {
-      setLoreImportError(result.error);
-      return;
-    }
-    reset(result.config);
-    setProvider("lore");
-    setLoreImported(true);
-  };
-
-  const runTest = async () => {
-    if (busy) return;
-    setBusy(true);
-    setTest(null);
-    const body = { baseUrl: baseUrl.trim(), ...(token ? { token } : {}) };
-    const outcome = await testMemoryLore(body);
-    setBusy(false);
-    if (!outcome.ok) {
-      setTest({ ok: false, text: outcome.error });
-      return;
-    }
-    if (outcome.result.ok) {
-      setTested(true);
-      setTest({ ok: true, text: t("已连接") });
-    } else {
-      setTest({ ok: false, text: loreTestReason(outcome.result.reason) });
-    }
-  };
-
-  const commit = async () => {
-    if (busy || !dirty) return;
-    setBusy(true);
-    setError(null);
-    if (shown === "lore" && !verified) {
-      const outcome = await testMemoryLore({ baseUrl: baseUrl.trim(), ...(token ? { token } : {}) });
-      if (!outcome.ok) {
-        setBusy(false);
-        setError(outcome.error);
-        return;
-      }
-      if (!outcome.result.ok) {
-        setBusy(false);
-        setError(loreTestReason(outcome.result.reason));
-        return;
-      }
-      setTested(true);
-    }
-    let current = config;
-    if (shown === "lore" && connectionDirty) {
-      const connection = await saveMemoryLore({ baseUrl: baseUrl.trim(), ...(token ? { token } : {}) });
-      if (!connection.ok) {
-        setBusy(false);
-        setError(connection.error);
-        return;
-      }
-      current = connection.config;
-    }
-    const result = await saveMemoryProvider(current.revision, shown);
-    setBusy(false);
     if (!result.ok) {
       setError(result.error);
-      // 被别处改过：重新拉一份，不猜
-      if (/已刷新/.test(result.error)) void loadMemory().then((again) => again.ok && reset(again.config));
+      if (result.conflict || /已刷新/.test(result.error)) void reload({ preserveError: true });
       return;
     }
-    reset(result.config);
+    setConfig(result.config);
+    setDraftProvider(null);
     setSaved(true);
   };
 
-  const statusText = config.provider === "lore"
-    ? config.lore.configured ? t("Lore · 已连接 · 插件 {plugin}", { plugin: config.lorePlugin }) : t("Lore · 尚未配置完成：请填写服务地址与 API Token 后保存")
-    : config.provider === "local" ? t("本地记忆 · 已启用") : t("关闭 · 助手不使用长期记忆");
+  const Panel = shownDesc.Panel;
 
   return (
     <>
@@ -2748,74 +2750,34 @@ function MemorySection() {
 
       <Group>
         <div className="lbl">{t("提供者")}</div>
-        <Seg items={PROVIDERS.map((item) => ({ ...item, label: memoryProviderLabel(item.key) }))} value={shown} onChange={(next) => void changeProvider(next)} disabled={busy} />
-        <div className="sline">{statusText}</div>
+        <Seg
+          items={MEMORY_PROVIDER_PANELS.map((item) => ({ key: item.key, label: item.label() }))}
+          value={shown}
+          onChange={(next) => void changeProvider(next)}
+          disabled={busy}
+        />
+        <div className="sline">{activeDesc.statusText(config)}</div>
+        {activeDesc.renderStatusExtra?.(config, shown) ?? null}
         <SaveFeedback message={error ?? (saved ? t("已保存") : null)} />
       </Group>
 
-      {shown === "lore" ? (
-        <>
-          <Group>
-            <div className="formcard">
-            <div className="lbl">{t("部署方式")}</div>
-            <Seg items={DEPLOYMENTS.map((item) => ({ ...item, label: deploymentLabel(item.key) }))} value={deployment} onChange={chooseDeployment} disabled={busy} />
-            <div className="lbl">{t("服务地址")}</div>
-            {deployment === "saas" ? (
-              <div className="field ro">{LORE_SAAS}</div>
-            ) : (
-              <div className="field">
-                <input
-                  value={baseUrl}
-                  placeholder={t("自部署地址示例")}
-                  onChange={(e) => edit(() => setBaseUrl(e.target.value))}
-                  disabled={busy}
-                />
-              </div>
-            )}
-            <div className="lblrow">
-              <span className="lbl">{t("Token")}</span>
-              <a className="link" href={LORE_LINKS.saas} target="_blank" rel="noreferrer">
-                {t("注册 / 登录 Lore")}
-              </a>
-            </div>
-            <div className="field">
-              <input
-                type="password"
-                value={token}
-                placeholder={tokenKept ? t("已保存，留空不变") : "lm_…"}
-                onChange={(e) => edit(() => setToken(e.target.value))}
-                disabled={busy}
-              />
-            </div>
-            <SaveRow saved={saved && !dirty} error={error} lead={<>
-              <button className="hob-btn" onClick={() => void runTest()} disabled={busy || baseUrl.trim() === ""}>
-                {t("测试连接")}
-              </button>
-              {test ? <span className={test.ok ? "okline" : "badline"}>{test.text}</span> : null}
-            </>}>
-              {!error && dirty ? <span className="note">{t("未保存的修改")}</span> : null}
-              <button className="hob-btn" onClick={() => void loadMemory().then((r) => (r.ok ? reset(r.config) : setLoadError(r.error)))} disabled={busy || !dirty}>{t("取消")}</button>
-              <button className="hob-btn hob-btn-primary" onClick={() => void commit()} disabled={busy || !dirty}>{busy ? t("正在验证…") : t("保存")}</button>
-            </SaveRow>
-            </div>
-          </Group>
-
-          <Group>
-            <div className="lbl">{t("本机配置")}</div>
-            <div className="ctl" style={{ gap: 10, flexWrap: "wrap" }}>
-              <button className="hob-btn" onClick={() => void importFromLocal()} disabled={busy}>
-                {busy ? t("正在导入…") : t("从本机导入")}
-              </button>
-              {loreImported ? <span className="okline">{t("已导入本机的连接")}</span> : null}
-            </div>
-            <div className="note">{t("读取这台电脑上已保存的 Lore 连接，导入后无需重新填写。")}</div>
-            {loreSource ? <div className="sline">{t("来源：{source}", { source: loreSource.source })}</div> : null}
-            {loreSource && !loreSource.found ? <div className="note">{t("未找到可导入的配置。")}</div> : null}
-            {loreImportError ? <div className="badline">{loreImportError}</div> : null}
-          </Group>
-        </>
+      {Panel ? (
+        <Panel
+          config={config}
+          selected={shown}
+          busy={busy}
+          setBusy={setBusy}
+          onConfig={(next, options) => {
+            setConfig((prev) => (typeof next === "function" ? next(prev!) : next));
+            setLoadError(null);
+            if (!options?.preserveError) setError(null);
+            if (!options?.keepDraft) setDraftProvider(null);
+            if (options?.saved) setSaved(true);
+          }}
+          onReload={reload}
+          onError={setError}
+        />
       ) : null}
-
     </>
   );
 }
@@ -3086,15 +3048,23 @@ const SKILL_IMPORT_SOURCES: { key: SkillImportSource; label: string }[] = [
 const skillKey = (skill: SkillView) => `${skill.source}:${skill.id}`;
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** 技能页：三组列表（Hob / Lore / 本机），整行点进详情，行尾是启用开关；导入和详情是子页。 */
-function SkillsSection() {
+/** 仅当服务端声明 Lore 外部技能启用或拉取失败时展示 Lore 技能区，避免非 Lore 提供者出现 Lore 引导。 */
+export function shouldShowLoreSkills(view: Pick<SkillsView, "loreActive" | "loreError">): boolean {
+  return Boolean(view.loreActive || view.loreError);
+}
+
+/** 技能页：列表按来源分组（Hob / 外部 Lore（若启用） / 本机），整行点进详情，行尾是启用开关；导入和详情是子页。 */
+export function SkillsSection() {
   const state = useApp();
   const sub = state.sub;
   const [view, setView] = useState<SkillsView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const refresh = async () => {
-    try { setView(await loadSkills()); setError(null); } catch (e) { setError(errText(e)); }
+    try {
+      setView(await loadSkills());
+      setError(null);
+    } catch (e) { setError(errText(e)); }
   };
   useEffect(() => { void refresh(); }, []);
   useEffect(() => { if (sub) setNotice(null); }, [sub]);
@@ -3116,8 +3086,8 @@ function SkillsSection() {
         <button className="rmain rbtn" onClick={() => openSub({ kind: "skill", key: skillKey(skill), title: skill.title || skill.name })}>
           <div className="rname">
             {skill.title || skill.name}
-            {skill.version ? <span className="rtag">{t("第 {version} 版", { version: skill.version })}</span> : null}
-            {skill.overridden ? <span className="rtag">{t("被同名技能覆盖")}</span> : null}
+            {skill.version ? <span className="hob-tag">{t("第 {version} 版", { version: skill.version })}</span> : null}
+            {skill.overridden ? <span className="hob-tag">{t("被同名技能覆盖")}</span> : null}
           </div>
           <div className="rprov rclamp">
             {skill.updatedAt ? `${fmtWhen(skill.updatedAt)} · ` : ""}
@@ -3129,9 +3099,17 @@ function SkillsSection() {
       </div>
     )) : <Empty>{empty}</Empty>;
   const hob = view.skills.filter((x) => x.source === "hob");
+  const showLoreSkills = shouldShowLoreSkills(view);
   return (
     <>
-      <PageHead title={t("技能")} desc={t("这里的技能所有助手都能用，任务按需读取。助手也能改 Hob 的技能；Lore 和本机目录里的只读，去原处改。同名时 Hob 的技能优先，其次是 Lore，最后是本机目录。")} />
+      <PageHead
+        title={t("技能")}
+        desc={
+          showLoreSkills
+            ? t("这里的技能所有助手都能用，任务按需读取。助手也能改 Hob 的技能；Lore 和本机目录里的只读，去原处改。同名时 Hob 的技能优先，其次是 Lore，最后是本机目录。")
+            : t("这里的技能所有助手都能用，任务按需读取。助手也能改 Hob 的技能；本机目录里的只读，去原处改。同名时 Hob 的技能优先，其次是本机目录。")
+        }
+      />
       <Group>
         <div className="lbl">{t("Hob 的技能")}</div>
         <div className="group-card settings-card">
@@ -3143,13 +3121,14 @@ function SkillsSection() {
         </div>
         {notice ? <div className="okline">{notice}</div> : null}
       </Group>
-      <Group>
-        <div className="lbl">{t("Lore 技能")}{view.loreActive && view.loreUrl ? <a className="lbl-aside" href={view.loreUrl} target="_blank" rel="noreferrer">{t("在 Lore 控制台管理")}</a> : null}</div>
-        {view.loreError ? <div className="badline" role="alert">{view.loreError} <button onClick={() => void refresh()}>{t("重试")}</button></div>
-          : view.loreActive
-          ? <div className="group-card settings-card">{rows(view.skills.filter((x) => x.source === "lore"), t("Lore 中没有技能"))}</div>
-          : <div className="note">{t("在 设置 → 记忆 中连接 Lore 后，这里会列出 Lore 中的技能。")}</div>}
-      </Group>
+      {showLoreSkills ? (
+        <Group>
+          <div className="lbl">{t("Lore 技能")}{view.loreActive && view.loreUrl ? <a className="lbl-aside" href={view.loreUrl} target="_blank" rel="noreferrer">{t("在 Lore 控制台管理")}</a> : null}</div>
+          {view.loreError
+            ? <div className="badline" role="alert">{view.loreError} <button onClick={() => void refresh()}>{t("重试")}</button></div>
+            : <div className="group-card settings-card">{rows(view.skills.filter((x) => x.source === "lore"), t("Lore 中没有技能"))}</div>}
+        </Group>
+      ) : null}
       <Group>
         <div className="lbl">{t("本机技能")} <span className="lbl-aside">~/.agents/skills</span></div>
         <div className="group-card settings-card">{rows(view.skills.filter((x) => x.source === "common"), t("目录中没有技能"))}</div>
@@ -3221,11 +3200,11 @@ function ImportSkills({ onDone }: { onDone: (message: string) => void }) {
         ) : (
           <div className="group-card settings-card">
             {view.skills.length ? view.skills.map((skill) => (
-              <label className="list-row setting-row" key={skill.id}>
+              <label className="hob-row setting-row" key={skill.id}>
                 <input type="checkbox" className="rcheck" checked={chosen.includes(skill.id)} disabled={busy}
                   onChange={(e) => setChosen(e.target.checked ? [...chosen, skill.id] : chosen.filter((id) => id !== skill.id))} />
                 <div className="rmain">
-                  <div className="rname">{skill.name}{skill.exists ? <span className="rtag">{t("已存在")}</span> : null}</div>
+                  <div className="rname">{skill.name}{skill.exists ? <span className="hob-tag">{t("已存在")}</span> : null}</div>
                   <div className="rprov rclamp">{skill.description}</div>
                 </div>
               </label>
@@ -3358,7 +3337,7 @@ function SearchSection() {
         {enabled.length ? (
           <div className="group-card settings-card">
             {enabled.map((p, index) => (
-              <div className="list-row setting-row" key={p.name}>
+              <div className="hob-row setting-row" key={p.name}>
                 <span className="rorder">{index + 1}</span>
                 <button className="rmain rbtn" onClick={() => openSub({ kind: "searchProvider", name: p.name, title: SEARCH_INFO[p.name].label })}>
                   <div className="rname">{SEARCH_INFO[p.name].label}</div>
@@ -3376,7 +3355,7 @@ function SearchSection() {
         <div className="lbl">{enabled.length ? t("其他服务商") : t("选择服务商")}</div>
         <div className="group-card settings-card">
           {providers.filter((p) => !p.enabled).map((p) => (
-            <button className="list-row setting-row" key={p.name} onClick={() => openSub({ kind: "searchProvider", name: p.name, title: SEARCH_INFO[p.name].label })}>
+            <button className="hob-row setting-row" key={p.name} onClick={() => openSub({ kind: "searchProvider", name: p.name, title: SEARCH_INFO[p.name].label })}>
               <div className="rmain">
                 <div className="rname">{SEARCH_INFO[p.name].label}</div>
                 <div className="rprov">{searchDesc(p.name)}</div>

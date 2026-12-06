@@ -51,7 +51,7 @@ import { isStreamingTail } from "../merge.ts";
 import { afterScroll, centerScrollTop, expectAfterResize, STICK_GAP } from "../stick.ts";
 import { GroupItemList, ItemList } from "./Items.tsx";
 import { GroupCluster, membersOf } from "./Groups.tsx";
-import { ClosedTopic, TopicClose } from "./Topics.tsx";
+import { ClosedTopic } from "./Topics.tsx";
 import { TodoStrip, type RunningJob } from "./Todos.tsx";
 import { DelayedText } from "./Empty.tsx";
 import { ComposerPlus } from "./ComposerPlus.tsx";
@@ -416,8 +416,8 @@ function ChatHead({
   );
 }
 
-/** 交给主助手的几类事，点一下填进输入框（不直接发送）。 */
-function examples(): string[] {
+/** 交给主助手的几类事，点一下填进输入框（不直接发送）。首页什么都没有时也用这几条。 */
+export function examples(): string[] {
   return [t("查看这台电脑的磁盘和内存占用"), t("每天早上 9 点给我一份科技新闻简报"), t("把附件里的会议记录整理成要点")];
 }
 
@@ -632,14 +632,11 @@ export function Chat() {
       <div className="chead">
         {s.sideCollapsed ? <button className="hob-icon-btn side-expand" title={t("展开左栏")} aria-label={t("展开左栏")} onClick={toggleSideCollapsed}><Icon name="panel" size={18} style={{ transform: "scaleX(-1)" }} /></button> : null}
         <ChatHead g={g} a={a} topic={topic} isNewTopic={isNewTopic} parent={parent} />
-        {(topic && !topic.closedAt) || s.collapsed ? (
+        {s.collapsed ? (
           <div className="chead-right">
-            {topic && !topic.closedAt ? <TopicClose topic={topic} variant="header" /> : null}
-            {s.collapsed ? (
-              <button className="chead-btn right" title={t("展开右栏")} onClick={expandPanel}>
-                <Icon name="panel" size={18} />
-              </button>
-            ) : null}
+            <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn right" title={t("展开右栏")} onClick={expandPanel}>
+              <Icon name="panel" size={18} />
+            </button>
           </div>
         ) : null}
       </div>
@@ -655,7 +652,7 @@ function FollowUpStrip({ items, group, prefix, onPick }: { items?: string[]; gro
   if (!leave.mounted) return null;
   return (
     <div className={`followup-strip${group ? " in-group" : ""}${leave.leaving ? " leaving" : ""}`} role="list" aria-label={t("推荐提问")}>
-      {(items ?? []).map((item) => <button className="followup-chip" key={item} role="listitem" onClick={() => onPick(`${prefix ?? ""}${item}`)}>{item}</button>)}
+      {(items ?? []).map((item) => <button className="hob-chip" key={item} role="listitem" onClick={() => onPick(`${prefix ?? ""}${item}`)}>{item}</button>)}
     </div>
   );
 }
@@ -887,13 +884,12 @@ export function ChatPage() {
   return (
     <>
       <div className="chead mobile">
-        <button className="chead-btn left" title={t("返回")} onClick={leaveChat}>
+        <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn left" title={t("返回")} onClick={leaveChat}>
           <Icon name="left" size={22} />
         </button>
         <ChatHead g={g} a={a} topic={topic} isNewTopic={isNewTopic} parent={parent} mobile />
         <div className="chead-right">
-          {topic && !topic.closedAt ? <TopicClose topic={topic} variant="header" mobile /> : null}
-          <button className="chead-btn right" title={g ? t("群信息") : t("助手信息")} onClick={openSheet}>
+          <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn right" title={g ? t("群信息") : t("助手信息")} onClick={openSheet}>
             <Icon name="more" size={20} />
           </button>
         </div>

@@ -34,6 +34,7 @@ import { ensureFacePicture } from "./avatar-auto.ts";
 import { assistantForPlace, defaultWorkRef, jobModel, noteOf, thinkingLevelsOf, usableRefs } from "./models.ts";
 import { overviewTool } from "./overview.ts";
 import { pageTool } from "./pages.ts";
+import { appTools } from "./apps-tools.ts";
 import { pushApproval } from "./push.ts";
 import { searchTools } from "./search.ts";
 import { searchPluginsTool } from "./search-plugins.ts";
@@ -106,14 +107,12 @@ function approvalFromParams(assistantId: string, place: Place | undefined, param
       if (!title) return { error: `第 ${n} 个问题缺 title：每个问题都要写清问什么。` };
       const hasOptions = item?.options !== undefined && item?.options !== null;
       const hasInput = item?.input !== undefined && item?.input !== null;
-      if (hasOptions && hasInput) {
-        return { error: `第 ${n} 个问题不能同时带 options 和 input：选择题只写 options，填空题只写 input。` };
-      }
       if (!hasOptions && !hasInput) {
         return { error: `第 ${n} 个问题缺 options 或 input：选择题写 options（2 到 3 个选项），填空题写 input（text、multiline、number、date 或 time）。` };
       }
       const why = typeof item?.why === "string" ? item.why.trim() : "";
-      if (hasInput) {
+      // 有选项就是选择题：选择题本来就能让用户自己写答案，同时带的 input 不用报错，placeholder 当「自己写」那一格的提示
+      if (hasInput && !hasOptions) {
         const input = typeof item.input === "string" ? item.input.trim() : "";
         if (!QUESTION_INPUTS.includes(input as ApprovalQuestionInput)) {
           return { error: `第 ${n} 个问题的 input 只能是 text、multiline、number、date 或 time，现在填的是「${String(item.input)}」：改成这五种之一。` };
@@ -141,7 +140,8 @@ function approvalFromParams(assistantId: string, place: Place | undefined, param
       if (recommended && !hit) {
         return { error: `第 ${n} 个问题的 recommended 要和其中一个选项的文字一字不差，现在填的是「${recommended}」：填${options.map((option) => `「${option.label}」`).join("或")}。` };
       }
-      questions.push({ title, ...(why ? { why } : {}), options, ...(hit ? { recommended: hit.key } : {}) });
+      const placeholder = typeof item?.placeholder === "string" ? item.placeholder.trim() : "";
+      questions.push({ title, ...(why ? { why } : {}), options, ...(hit ? { recommended: hit.key } : {}), ...(placeholder ? { placeholder } : {}) });
     }
     return { ...base, options: [], questions };
   }
@@ -1242,6 +1242,7 @@ export function buildRouterTools(
   };
 
   if (runtime.settings.settings.general.showPage !== false) tools.push(pageTool(runtime, assistantId, place));
+  if (assistant().abilities?.exec !== false) tools.push(...appTools(runtime, assistantId, place, cwd));
 
   {
     tools.push(
@@ -1856,7 +1857,7 @@ export function buildRouterTools(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
         if (!latest) return fail("这里没有别的助手转来的事，没有可以交回的地方：结果直接告诉用户。");
         if (latest.status === "running" || latest.status === "waiting") {
-          return fail(`你在办「${missingAssistantName(latest.from)}」转来的事，这一轮说完，结果会自动回到它那里，不用另外交回。`);
+          return ok(`你在办「${missingAssistantName(latest.from)}」转来的事，这一轮说完，结果会自动回到它那里，不用另外交回。`);
         }
         const target = store.assistant(latest.from);
         if (!target) return fail(`「${missingAssistantName(latest.from)}」已经不在了，交不回去：结果直接告诉用户。`);

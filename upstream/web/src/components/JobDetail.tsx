@@ -67,6 +67,15 @@ const TOOL_ICON: Record<string, IconName> = {
   ask_user: "info",
 };
 
+/** 按后端语义分类和内置工具名决定步骤图标；老步骤没有 toolCategory，保留记忆工具名前缀兜底。 */
+export function toolStepIcon(step: Pick<JobStep, "name" | "toolCategory">): IconName {
+  if (step.toolCategory === "memory") return "mem";
+  const name = step.name ?? "";
+  // 历史数据（本次改动前落盘的步骤）没有 toolCategory 字段，仍按三家记忆工具名前缀认出来
+  if (/^(memory|lore|kioku)_/.test(name)) return "mem";
+  return TOOL_ICON[name] ?? "more";
+}
+
 /** 是不是还在跑（详情里的“补充/停止”只在这时给）。 */
 function active(job: Job): boolean {
   return job.status === "running" || job.status === "queued" || job.status === "waiting";
@@ -162,8 +171,8 @@ function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; 
   return (
     <>
       <PanelHead className="jdhead" title={<span className="t">{t("任务")}</span>} close>
-        {job.status === "done" ? <button className="hob-btn hob-btn-compact" disabled={job.sediment?.status === "running"} onClick={() => { void sedimentJob(job.id); }}><Icon name="book" size={14} />{job.sediment?.status === "running" ? t("正在沉淀…") : t("沉淀成技能")}</button> : null}
-        {steps?.some((step) => step.name?.startsWith("browser_") || step.name?.startsWith("desktop_")) ? <button className="hob-btn hob-btn-compact" onClick={() => setShowDesktop(true)}><Icon name="pointer" size={14} />{t("查看桌面")}</button> : null}
+        {job.status === "done" ? <button className="hob-btn hob-btn-sm" disabled={job.sediment?.status === "running"} onClick={() => { void sedimentJob(job.id); }}><Icon name="book" size={14} />{job.sediment?.status === "running" ? t("正在沉淀…") : t("沉淀成技能")}</button> : null}
+        {steps?.some((step) => step.name?.startsWith("browser_") || step.name?.startsWith("desktop_")) ? <button className="hob-btn hob-btn-sm" onClick={() => setShowDesktop(true)}><Icon name="pointer" size={14} />{t("查看桌面")}</button> : null}
         <button className="hob-icon-btn fp-act fp-wide-btn" title={t("切换全宽")} onClick={togglePreviewFull}>
           <Icon name={full ? "shrink" : "expand"} size={17} />
         </button>
@@ -372,7 +381,7 @@ function Step({ step, cwd }: { step: StepRow; cwd?: string }) {
         {step.running ? (
           <Icon name="spin" size={14} className="spin" />
         ) : (
-          <Icon name={TOOL_ICON[step.name ?? ""] ?? (/^(lore|memory)_/.test(step.name ?? "") ? "mem" : "more")} size={14} />
+          <Icon name={toolStepIcon(step)} size={14} />
         )}
       </span>
       <span className="tt">

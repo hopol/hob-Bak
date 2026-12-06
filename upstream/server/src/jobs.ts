@@ -23,6 +23,7 @@ import type {
 import { IMAGE_TYPES, isImagePath } from "../../shared/media.ts";
 import { newId } from "./ids.ts";
 import { placeFields, placeOf, samePlace } from "./place.ts";
+import { appTools } from "./apps-tools.ts";
 import { resolveMovedPath } from "./layout.ts";
 import { availableDesktopTools, browserShellEnv, type DesktopToolSession } from "./desktop-tools.ts";
 import { imageConfigured } from "./image.ts";
@@ -33,8 +34,10 @@ import { jobModel, assistantForPlace } from "./models.ts";
 import { duration, jobProcessLines, reviewedSkillsText } from "./job-view.ts";
 import { overviewTool } from "./overview.ts";
 import { buildWorkerPrompt, type Abilities, type PromptSettings } from "./prompt.ts";
+import type { MemoryTurnContext } from "./memory/types.ts";
 import { loadedVisibleSkills, skillDirOf, visibleSkills } from "./skills.ts";
 import { combinedSkills, recordSkillUse, usableAssistantSkills } from "./assistant-skills.ts";
+import { backgroundSettings } from "../../shared/background.ts";
 import { jobReopenNote, type EventDetails, type JobReopenKind } from "./router.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { briefModelError, showPath } from "./text.ts";
@@ -204,11 +207,13 @@ export function sedimentHint(home: string, job: Job, skills: SkillName[] = usabl
 }
 
 /** 发给任务所属助手的结果事件。转交结束发给 Hob 的汇总用它不带提醒的那份（delegations.ts）。 */
-export function assistantJobResultEvent(home: string, job: Job, options: { prefix?: string; toolCount?: number; group?: Group; skills?: SkillName[] } = {}): string {
+export function assistantJobResultEvent(home: string, job: Job, options: { prefix?: string; toolCount?: number; group?: Group; skills?: SkillName[]; sedimentHint?: boolean } = {}): string {
   const skills = options.skills ?? combinedSkills(home, job.assistantId, options.group);
   const skillTitles = (job.skillsUsed ?? []).map((name) => skills.find((skill) => skill.name === name)?.title ?? name);
   const filesNote = job.files?.length ? `\n任务交来的文件：${job.files.join("、")}。` : "";
-  const text = jobResultEvent(job, options.prefix ?? jobResultHeader(job), skillTitles, options.toolCount ?? job.stats.reads + job.stats.commands + job.stats.edits, sedimentHint(home, job, skills));
+  // 设置里关掉「任务结束提示沉淀技能」就不再带这一句，任务本身照常结束
+  const hint = options.sedimentHint === false ? undefined : sedimentHint(home, job, skills);
+  const text = jobResultEvent(job, options.prefix ?? jobResultHeader(job), skillTitles, options.toolCount ?? job.stats.reads + job.stats.commands + job.stats.edits, hint);
   return `${text}${filesNote}`;
 }
 
@@ -323,6 +328,7 @@ export class JobManager {
       mcpServers: pluginToolDisplayNames(this.runtime.plugins),
       // 迁移前写进会话的绝对路径：换成新位置后，详情页里还是短文件名
       resolvePath: (path) => resolveMovedPath(this.runtime.home, path),
+      memory: this.runtime.memory,
     });
   }
 
@@ -515,6 +521,7 @@ export class JobManager {
     ];
     if (knowledge.length) customTools.push(searchKnowledgeTool(this.runtime, job.assistantId));
     if (abilities.image) customTools.push(registerImageTool(this.runtime, job.id));
+    if (abilities.exec) customTools.push(...appTools(this.runtime, job.assistantId, placeOf(job), workerCwd));
     customTools.push(...searchTools(this.runtime.home, () => this.runtime.settings.settings.search, () => this.runtime.settings.settings.providers));
     const desktop = await availableDesktopTools(
       this.runtime,
@@ -531,6 +538,18 @@ export class JobManager {
     const cliEnvironment = desktop ? await desktop.preparePlaywrightCli() : undefined;
     // 定时跑的就是 Worker：主助手的任务要看得到各助这段时间的动静才能写早报
     if (assistant?.primary) customTools.push(overviewTool(this.runtime));
+    const memoryProvider = this.runtime.settings.memory().provider;
+    const boundExternalCwd = Boolean(job.cwd && job.cwd !== ownDir);
+    const memoryCtx: MemoryTurnContext = {
+      sessionId: `hob:job:${job.id}`,
+      place: placeOf(job),
+      role: "worker",
+      assistantId: job.assistantId,
+      ...(boundExternalCwd && job.cwd ? { boundCwd: job.cwd } : {}),
+      chatType: "subagent",
+    };
+    const memoryBoot = await this.runtime.memory.onSessionOpen(memoryCtx);
+    customTools.push(...(await this.runtime.memory.getCustomTools(memoryCtx)));
     const existingNames = new Set([...workerTools(abilities), ...customTools.map(tool => tool.name), "tool_search"]);
     // 插件要用户确认时：卡进这个任务的会话，任务标成在等；卡了结后接着跑
     const elicitation: Required<Pick<PluginToolOptions, "onElicitation" | "onElicitationDone">> = {
@@ -564,11 +583,21 @@ export class JobManager {
       writeGuard: { home: this.runtime.home, roots: () => [...new Set([ownDir, ...(job.cwd ? [job.cwd] : [])])] },
       model: job.model ?? this.runtime.settings.settings.models.work.ref,
       thinking: job.thinking ?? this.runtime.settings.settings.models.work.thinking,
-      memory: this.runtime.settings.memory().provider,
+      memory: memoryProvider,
       skills: loadedVisibleSkills(taskSkillInfo),
       disabledSkills: this.runtime.settings.settings.skills?.disabled,
       systemPrompt: () =>
-        buildWorkerPrompt(this.store, job.id, { ...this.promptSettings(), abilities: promptAbilities, desktopEnabled: !!desktop, credentialsEnabled, knowledgeNames: knowledge.map((collection) => collection.name), ...(taskSkills ? { taskSkills } : {}) }),
+        buildWorkerPrompt(this.store, job.id, {
+          ...this.promptSettings(),
+          memory: memoryProvider,
+          memoryPromptLines: this.runtime.memory.promptLines(memoryProvider),
+          ...(memoryBoot?.stablePrompt ? { memoryBoot: memoryBoot.stablePrompt } : {}),
+          abilities: promptAbilities,
+          desktopEnabled: !!desktop,
+          credentialsEnabled,
+          knowledgeNames: knowledge.map((collection) => collection.name),
+          ...(taskSkills ? { taskSkills } : {}),
+        }),
       tools: [
         ...new Set([
           ...workerTools(abilities),
@@ -609,7 +638,7 @@ export class JobManager {
         });
         scriptRevokes.add(credential.revoke);
         const binDirs = [join(engineDir(this.runtime.home), "bin"), ...this.runtime.plugins.binDirsForAssistant(job.assistantId)];
-        return { command, cwd, env: this.runtime.scriptTools.environment(proxyEnvironment(browserShellEnv(env, cliEnvironment), this.runtime.settings.settings.general), credential.token, binDirs) };
+        return { command, cwd, env: this.runtime.scriptTools.environment(proxyEnvironment(browserShellEnv(env, cliEnvironment, this.runtime.memory), this.runtime.settings.settings.general), credential.token, binDirs) };
       },
       toolSearch,
     });
@@ -666,6 +695,7 @@ export class JobManager {
           at: new Date().toISOString(),
           cwd: worker.job.cwd ?? "",
           mcpServers: worker.mcpServers,
+          memory: this.runtime.memory,
           running: true,
         });
         worker.steps.set(event.toolCallId, step);
@@ -690,7 +720,7 @@ export class JobManager {
         worker.readPaths.delete(event.toolCallId);
         const step =
           worker.steps.get(event.toolCallId) ??
-          toolStep({ id: event.toolCallId, name: event.toolName, args: {}, cwd: worker.job.cwd ?? "", mcpServers: worker.mcpServers });
+          toolStep({ id: event.toolCallId, name: event.toolName, args: {}, cwd: worker.job.cwd ?? "", mcpServers: worker.mcpServers, memory: this.runtime.memory });
         worker.steps.delete(event.toolCallId);
         this.emitStep(
           running.id,
@@ -988,13 +1018,14 @@ export class JobManager {
         const updated = { ...routine, runs };
         this.store.saveRoutine(updated);
         this.bus.emit({ type: "routine", routine: updated });
-        void this.notifyAssistant(next, assistantJobResultEvent(this.runtime.home, next, { prefix: `定时任务「${routine.name}」`, toolCount, group: next.groupId ? this.store.group(next.groupId) : undefined, skills: resultSkills }), {
+        const resultsHint = backgroundSettings(this.runtime.settings.settings.general).sedimentHint;
+        void this.notifyAssistant(next, assistantJobResultEvent(this.runtime.home, next, { prefix: `定时任务「${routine.name}」`, toolCount, group: next.groupId ? this.store.group(next.groupId) : undefined, skills: resultSkills, sedimentHint: resultsHint }), {
           routine: { id: routine.id, name: routine.name, jobId: job.id },
           ...resultDetails,
         }).catch((error) => console.error("发送定时任务结果失败：", error));
       }
     } else if (assistant) {
-      const text = assistantJobResultEvent(this.runtime.home, next, { toolCount, group: next.groupId ? this.store.group(next.groupId) : undefined, skills: resultSkills });
+      const text = assistantJobResultEvent(this.runtime.home, next, { toolCount, group: next.groupId ? this.store.group(next.groupId) : undefined, skills: resultSkills, sedimentHint: backgroundSettings(this.runtime.settings.settings.general).sedimentHint });
       if (delegationId) {
         void this.runtime.router.relay(job.assistantId, text, delegationId, resultDetails).catch((error: unknown) => {
           this.runtime.delegations.turnEnded(delegationId, error instanceof Error ? error.message : String(error), true);
@@ -1144,7 +1175,7 @@ export class JobManager {
     opened.session.subscribe((event) => {
       if (state.cancelled) return;
       if (event.type === "tool_execution_start") {
-        const step = toolStep({ id: event.toolCallId, name: event.toolName, args: event.args ?? {}, at: new Date().toISOString(), cwd: job.cwd ?? "", mcpServers: opened.mcpServers, running: true });
+        const step = toolStep({ id: event.toolCallId, name: event.toolName, args: event.args ?? {}, at: new Date().toISOString(), cwd: job.cwd ?? "", mcpServers: opened.mcpServers, memory: this.runtime.memory, running: true });
         steps.set(event.toolCallId, step);
         this.emitStep(job.id, step);
         return;
@@ -1237,6 +1268,8 @@ export class JobManager {
     };
     this.store.saveApproval(approval);
     if (!worker) { this.store.saveApproval({ ...approval, status: "expired" }); return "（任务未在运行）"; }
+    // 任务里问的卡也要当场出现在界面上（自己登录卡还要靠这条事件开始盯浏览器）
+    this.bus.emit({ type: "approval", approval });
     const resumeTimeout = pauseToolTimeoutForUser(signal);
     let resolveAnswer!: (answer: string) => void;
     const answer = new Promise<string>((resolve) => {

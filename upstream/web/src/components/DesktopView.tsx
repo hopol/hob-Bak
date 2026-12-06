@@ -7,6 +7,7 @@ import { desktopMockScene } from "../mock.ts";
 import { MOCK, subscribeConnection, subscribeEvents, useApp } from "../store.ts";
 import { characterKeysym, compositionInput, isPasteShortcut, keyboardKeysym, textInputMethod } from "../desktop-input.ts";
 import { startDesktopScreen, useDesktopScreens } from "../desktop-screens.ts";
+import { desktopVncUrl } from "../desktop-vnc.ts";
 import { t } from "../../../shared/i18n.ts";
 
 type Control = { taken: boolean; mine: boolean };
@@ -15,11 +16,6 @@ type Phase = "connecting" | "ready" | "lost";
 
 const MOCK_SHOT = "/mock/desktop.jpg";
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
-
-function vncUrl(id: string, screen: string) {
-  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${location.host}/api/desktop/vnc?screen=${encodeURIComponent(screen)}&client=${encodeURIComponent(id)}`;
-}
 
 function clientId() {
   const key = "hob-desktop-client";
@@ -32,8 +28,8 @@ function clientId() {
   return id;
 }
 
-/** 右栏里的桌面小屏：只看，画质调低；断线 5 秒后自动重连 */
-export function DesktopMini({ screen }: { screen: string }) {
+/** 右栏里的桌面小屏：只看，画质调低；断线 5 秒后自动重连。preview 连接不算在看，不阻止回收。 */
+export function DesktopMini({ screen, preview = false }: { screen: string; preview?: boolean }) {
   const target = useRef<HTMLDivElement>(null);
   const [id] = useState(clientId);
   const [phase, setPhase] = useState<Phase>(MOCK ? "ready" : "connecting");
@@ -42,7 +38,7 @@ export function DesktopMini({ screen }: { screen: string }) {
   useEffect(() => {
     if (MOCK) return;
     setPhase("connecting");
-    const client = new RFB(target.current!, vncUrl(id, screen));
+    const client = new RFB(target.current!, desktopVncUrl(id, screen, preview));
     client.viewOnly = true;
     client.scaleViewport = true;
     client.resizeSession = false;
@@ -61,7 +57,7 @@ export function DesktopMini({ screen }: { screen: string }) {
       clearTimeout(timer);
       client.disconnect();
     };
-  }, [id, screen, attempt]);
+  }, [id, screen, preview, attempt]);
 
   return (
     <>
@@ -72,7 +68,11 @@ export function DesktopMini({ screen }: { screen: string }) {
   );
 }
 
-export function DesktopView({ onClose, takeOver = false, initialScreen = "hob", login = false, usedBy }: { onClose: () => void; takeOver?: boolean; initialScreen?: string; login?: boolean; usedBy?: string }) {
+/**
+ * onDone：登录卡打开时传，接管中的主按钮变成「完成」（用户登完）；右上角关闭只是关掉，不算登完。
+ * embedded：放进右栏展开里，不盖满整页。
+ */
+export function DesktopView({ onClose, takeOver = false, initialScreen = "hob", onDone, usedBy, embedded = false }: { onClose: () => void; takeOver?: boolean; initialScreen?: string; onDone?: () => void; usedBy?: string; embedded?: boolean }) {
   const target = useRef<HTMLDivElement>(null);
   const rfb = useRef<RFB | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -188,7 +188,7 @@ export function DesktopView({ onClose, takeOver = false, initialScreen = "hob", 
       try {
         await startDesktopScreen(screen);
         if (!active) return;
-        client = new RFB(target.current!, vncUrl(id, screen));
+        client = new RFB(target.current!, desktopVncUrl(id, screen));
         rfb.current = client;
         client.viewOnly = true;
         client.scaleViewport = true;
@@ -355,11 +355,11 @@ export function DesktopView({ onClose, takeOver = false, initialScreen = "hob", 
   const takenByOther = control.taken && !control.mine;
   const canToggle = control.mine || (MOCK ? !takenByOther : phase === "ready" && !takenByOther);
 
-  return createPortal(
-    <div className="desktop-overlay" role="dialog" aria-label={t("云桌面")}>
+  const view = (
+    <div className={`desktop-overlay${embedded ? " embedded" : ""}`} role={embedded ? "region" : "dialog"} aria-label={t("云桌面")}>
       <div className="desktop-bar">
         <span className="desktop-title">{t("云桌面")}</span>
-        <span className={`desktop-tag${control.mine ? " live" : ""}`}>{control.mine ? t("你在操作") : t("只看")}</span>
+        <span className={`hob-tag${control.mine ? " live" : ""}`}>{control.mine ? t("你在操作") : t("只看")}</span>
         {takenByOther ? <span className="desktop-note">{t("其他人正在接管")}</span> : !control.mine && usedBy ? <span className="desktop-note">{t("正在被「{where}」使用，接管会打断那边", { where: usedBy })}</span> : null}
         {control.mine && clipboard ? <span className="desktop-clipboard">{t("云桌面复制了文字")} <button className="hob-btn" onClick={() => {
           if (!navigator.clipboard) return setError(t("复制失败，请使用支持剪贴板的安全连接。"));
@@ -380,9 +380,9 @@ export function DesktopView({ onClose, takeOver = false, initialScreen = "hob", 
           className="hob-btn hob-btn-primary"
           disabled={!canToggle}
           title={takenByOther ? t("其他人正在接管") : !control.mine && usedBy ? t("接管会打断「{where}」的操作", { where: usedBy }) : undefined}
-          onClick={() => login && control.mine ? onClose() : void toggle()}
+          onClick={() => onDone && control.mine ? onDone() : void toggle()}
         >
-          {login && control.mine ? t("完成") : control.mine ? t("交还") : t("接管")}
+          {onDone && control.mine ? t("完成") : control.mine ? t("交还") : t("接管")}
         </button>
         <button className="hob-icon-btn" title={t("关闭")} aria-label={t("关闭云桌面")} onClick={onClose}>
           <Icon name="close" size={18} />
@@ -459,7 +459,7 @@ export function DesktopView({ onClose, takeOver = false, initialScreen = "hob", 
         </div>
       </div>
       {tip ? <div className="desktop-tip">{t("双指缩放，单指拖动画面")}</div> : null}
-    </div>,
-    document.body,
+    </div>
   );
+  return embedded ? view : createPortal(view, document.body);
 }
