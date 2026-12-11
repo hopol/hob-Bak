@@ -5,7 +5,7 @@ export const cardsEn: Record<string, string> = {
   "至少 {count} 位": "At least {count} characters",
   "请选择": "Choose",
   "未命名卡片": "Untitled card",
-  "插件": "Plugin",
+  "来源|插件": "Plugin",
   "填写的内容只交给 {plugin}": "Your entry is sent only to {plugin}",
   "显示密码": "Show password",
   "处理中…": "Processing…",
@@ -19,4 +19,6 @@ export const cardsEn: Record<string, string> = {
   "不能大于 {value}": "Cannot be greater than {value}",
   "补充": "Note",
   "选择日期": "Select date",
+  "Hob · 设置密钥": "Hob · Set Secret",
+  "内容只保存到本机，助手看不到": "Saved locally only; not visible to the assistant",
 };

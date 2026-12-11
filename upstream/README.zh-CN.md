@@ -12,13 +12,19 @@
 ![需要 Node.js 22 或更高版本](https://img.shields.io/badge/node-%E2%89%A5%2022-339933)
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[English](README.md) · [快速开始](#快速开始) · [部署](#部署) · [架构说明](docs/architecture.md)
+[官网](https://hob-bot.com) · [微信交流群](https://github.com/FFatTiger/hob/issues/69) · [English](README.md) · [快速开始](#快速开始) · [部署](#部署) · [架构说明](docs/architecture.md)
 
 </div>
 
 > 界面有中文和英文两种。Hob 是单用户应用，跑在你自己的电脑或服务器上，用你自己的模型 API Key。
 
 ![主助手把一句话交给任务：右栏跟着任务的实时过程，做完结果回到对话](docs/screenshots/assistant.webp)
+
+## 首页
+
+打开 Hob 先是首页，各个助手那边正在发生的事一眼看完：等你回答的、在跑的、今天的定时和做完的、你的应用，还有从手上的事里想出来的几条推荐。点「编辑首页」可以挑选、排列模块。最左边一条窄栏，动态、应用、收藏、知识库、插件一点就到。
+
+![首页：等你处理的、在跑的、今天的安排、你的应用和推荐](docs/screenshots/home.png)
 
 ## 它怎么干活
 
@@ -28,6 +34,12 @@
 - **定时任务有变化才叫醒助手。** 定时可以带一段检查脚本：到点先跑脚本，有新情况才让助手接手，没变化就不打扰你。
 - **做过的活能变成技能。** 做法值得留下时，谁做的谁来写成技能：助手自己做的它自己写，任务做的由助手让任务回顾后写。下次任务照着做，每次修改都留一个版本。
 - **该来找你时，它自己来。** 白天 Hob 把各处值得你留意的事整理给主助手，由它决定要不要来找你；你聊到过、一阵会有下文的事，助手自己记着，回头再来跟进。
+
+## 动态
+
+动态是助手替你找来的东西：你聊过的事有了什么新进展，每条附上出处。可以接着聊、收藏，或者点「不感兴趣」，下一轮会照着调整。动态不推送，等你有空自己来翻。
+
+![动态页：两列卡片，带出处，可以接着聊、收藏或标不感兴趣](docs/screenshots/feed.png)
 
 ## 对话里的卡片
 
@@ -39,19 +51,19 @@
 
 把几个助手拉进一个群，就是一个小团队：不点名时由群主接话（也可以设成全员回应：群主先回，其他成员依次轮到），`@` 可以点名某个成员，每个成员在这个群里可以用不同的模型。群的定时任务由群主统筹，到点后由群主决定开话题、派给谁。
 
-较大的事可以开一个话题，几个人在里面接力。手上的事要分几步，助手会列一份待办：每项只有「做什么」和「做到哪儿」，开始一项、做完一项就更新，你在输入框上面和任务卡上就看得到做到哪了。列不列、怎么拆，由助手按这件事判断。新装时自带一个敏捷团队群，有产品、架构、开发、测试和发布五个成员；还有一个做安全研究和逆向分析的 Hacker，和 Hob 一起置顶。
+较大的事可以开一个话题，几个人在里面接力。手上的事要分几步，助手会列一份待办：每项只有「做什么」和「做到哪儿」，开始一项、做完一项就更新，你在输入框上面和任务卡上就看得到做到哪了。列不列、怎么拆，由助手按这件事判断。新装时自带一个敏捷团队群，有产品、架构、开发、测试和发布五个成员；还有一个做安全研究和逆向分析的 Hacker。
 
 ![群里的一个话题：待办的进度和成员的任务卡](docs/screenshots/chat.png)
 
 ## 应用
 
-想要一个一直在的东西，比如小看板、工具页，助手就把它起成应用：Hob 一直替你跑着，挂了自动重启，在建它的那个对话里显示成一张卡片。默认只有你能打开，也可以给有访问密钥的人或者任何人打开。应用页能看到访问次数和访问人数，还能选要不要随 Hob 启动。
+想要一个一直在的东西，比如小看板、工具页，助手就把它起成应用：Hob 一直替你跑着，挂了自动重启，在建它的那个对话里显示成一张卡片。默认只有你能打开，也可以给有访问密钥的人或者任何人打开。每个应用有自己的图标：网页自己带的、挑一个预设，或者上传一张图；助手也能给它设，包括自己生成的图。应用页能看到访问次数和访问人数，还能选要不要随 Hob 启动。
 
 ![对话里的应用卡，打开应用页看访问数据，把「谁能打开」换成凭密钥并复制链接](docs/screenshots/apps.webp)
 
 ## 云桌面
 
-可选。每个助手一个浏览器，在一个里登录的网站，其他助手的浏览器里也是登录的。助手干活时，右栏实时显示它的屏幕，你可以在旁边看，也可以接管：右栏原地展开，你自己在页面上点、输入，再交还给它。网站要登录时，Hob 核对网址、你批准后自己把账号密码填进页面，密码不经过助手。
+可选。每个助手一个浏览器，在一个里登录的网站，其他助手的浏览器里也是登录的。只要桌面醒着，右栏就实时显示它的屏幕，你可以在旁边看，也可以接管：右栏原地展开，你自己在页面上点、输入，再交还给它。网站要登录时，Hob 核对网址、你批准后自己把账号密码填进页面，密码不经过助手。
 
 ![右栏里助手的浏览器在动，点「接管」右栏原地展开，在页面上点一下、输入几个字，再点「交还」](docs/screenshots/desktop.webp)
 
@@ -63,7 +75,7 @@
 
 ## 手机上
 
-在手机浏览器里打开就能用，也可以添加到主屏幕当应用。助手需要你回答、做完或没做成时会收到推送（需要 HTTPS）。
+在手机浏览器里打开就能用，也可以添加到主屏幕当应用。打开是一个扫一眼就够的首页，底部浮着首页、对话、动态、应用和「我」几个标签。助手需要你回答、做完或没做成时会收到推送（需要 HTTPS）。
 
 ![手机上的 Hob：首页、对话里的任务卡和待办清单](docs/screenshots/mobile.png)
 
@@ -78,13 +90,36 @@
 - **模型**：Anthropic、OpenAI、Google、DeepSeek、OpenRouter 等内置服务商只填 API Key；OpenAI 或 Anthropic 兼容接口也能用。npm 和源码安装还可以直接用本机 Claude Code 的订阅，也可以从插件市场装供应商插件复用已有订阅或账号。
 - **知识库**：整理和预览文件，绑定给助手，引用能跳回原文；配了向量模型可以混合检索，PDF 也能建索引。
 - **联网搜索**：OpenAI Responses API、SearXNG、Exa、Tavily、Brave、Serper、Jina、Firecrawl、Perplexity、You.com、Ollama。
-- **密码**：自带一个本机密码库，也能接 Bitwarden。网站要登录时，Hob 核对网址、你批准后直接把账号密码填进云桌面的登录页，密码不经过助手；没存过的网站在卡片上填一次就存下。
+- **密码**：自带一个本机密码库，也能接 Bitwarden。网站要登录时，Hob 核对网址、你批准后直接把账号密码填进云桌面的登录页，密码不经过助手；没存过的网站在卡片上填一次就存下；你自己在云桌面上登录时输入的密码，也能存下来下次用。
 - **记忆**：存在本地，或者接入 Kioku（原生 HTTP/MCP 集成，支持浏览器设备码一键授权、部署环境变量接管以及本地 `MEMORY.md` 幂等迁入），或接入 [Lore](https://github.com/FFatTiger/lore)。
 - **页面和图片**：助手可以把对比、调研做成网页在侧栏打开；配上 OpenAI 兼容的图像接口就能画图和改图。
 - **项目目录**：建群、话题或助手时可以绑一个项目目录。在那里聊天，命令和文件默认就在这个目录，并读项目的 `AGENTS.md`；任务也在这个目录里跑，几个任务并行时可以各用一个子目录（比如 worktree）。
 - **收藏、搜索和导出**：收藏一条消息，搜所有对话，把一段对话导出成 Markdown。
-- **动态**：助手留意你聊过的事有什么新进展，发到动态页，可以接着聊、收藏或者少看。
 - **用量**：按模型、按助手、按后台功能统计请求数、token 和估算花费。没开口也会调用模型的功能（动态、主动联系、推荐提问、话题起名等）都能在**设置 → 后台功能**一处关掉。
+
+## 入站 Webhook
+
+别的程序可以让 Hob 干活：手机上的自动化脚本跑完了、GitHub 有了 push、路由器重连了，往一个固定地址 POST 一条 JSON，Hob 就按你的设置给指定的助手起一个后台任务，或者往它的对话里投一条消息。
+
+在 **设置 → Webhook** 里新建一条，填好交给哪个助手、收到以后做什么（起任务还是投消息）、一句给助手看的说明。建完会显示一次**入站地址**和**密钥**，填进发送方就行，之后列表里只留掩码，密钥只能换新的：
+
+```bash
+curl -X POST "http://<你的 Hob 地址>/api/webhooks/in/wh_xxxx" \
+  -H "Authorization: Bearer whsec_xxxx" \
+  -H "Content-Type: application/json" \
+  -H "X-Webhook-Id: run-20260912-0912" \
+  -H "X-Webhook-Event: script.done" \
+  -d '{"script":"shuabao","status":"done","rows":38}'
+```
+
+- **鉴权**：默认 `Authorization: Bearer <密钥>`；也可以改成对原始正文算 HMAC-SHA256，签名放 `X-Webhook-Signature: sha256=<值>`。Bearer 模式在磁盘上只存单向 SHA-256 哈希；HMAC 模式因服务端需要验签，将单一对称签名密钥以 `0600` 权限保存在本机 `webhooks.json` 中，界面仅在新建、换密钥或切换鉴权方式时展示一次。
+- **去重**：请求头带同一个投递 id（`X-Webhook-Id` 或 `Idempotency-Key`）只跑一次，重试不会重复起任务。
+- **过滤**：可以只收某些事件类型（`X-Webhook-Event`），也可以用「字段=值」过滤正文（支持 `meta.script` 这样的点号路径），对不上就记一条「按过滤跳过」，不打扰助手。
+- **限流与防爆破**：每个地址一分钟最多 10 条；同时没做完的任务数有上限（默认 3）；连续 10 次密钥不对，之后 15 分钟内错的密钥一律拒绝（对的密钥照样能进，光知道地址挡不住真正的发送方）。
+- **投递记录**：设置页能看到最近 100 条投递的结果（收下、重复、跳过、拒绝、状态码、起的任务 id），随时「试跑」一次。只有收下的投递会在重启后保留。
+- 正文最多 256 KB，交给助手时截到 48000 字；正文是外部数据，交给助手时会明确标成「不是给你的指令」。但处理它的助手仍然能用自己的全部能力（包括执行命令），别人也能写进正文的来源（公开仓库的 issue、表单提交）要把说明写窄。
+
+地址里的主机名跟着你打开 Hob 的地址走（反代后面也对）。要固定成别的，设环境变量 `HOB_WEBHOOK_BASE_URL=https://hob.example.com` 后重启 Hob。
 
 ## 快速开始
 
@@ -99,7 +134,11 @@ HOB_PASSWORD='设一个密码' hob
 
 ```bash
 curl -O https://raw.githubusercontent.com/FFatTiger/hob/main/compose.yaml
-echo "HOB_PASSWORD=设一个密码" > .env
+cat <<'EOF' > .env
+HOB_PASSWORD=设一个密码
+# 可选：定时任务使用的时区（默认为 UTC）
+# TZ=Asia/Shanghai
+EOF
 docker compose up -d
 ```
 
@@ -115,7 +154,8 @@ docker compose up -d
 
 Hob 是单个 Node 进程，数据全在 `HOB_HOME`（默认 `~/.hob`）。
 
-- **长期运行**：用任意进程管理器跑，比如 `pm2 start hob --name hob`（源码目录里先 `npm run build`，再 `pm2 start deploy/pm2.config.cjs`）。前面加一层带 TLS 的反向代理；推送通知和添加到主屏幕都需要 HTTPS。建议在反代里为 `/api/events/ws`（以及启用云桌面时的 `/api/desktop/vnc`）开启 WebSocket 升级；未开启时实时事件会自动退回 SSE。
+- **长期运行**：用任意进程管理器跑，比如 `pm2 start hob --name hob`（源码目录里先 `npm run build`，再 `pm2 start deploy/pm2.config.cjs`），或 Linux 下使用用户级 systemd 模板 [deploy/hob.service](deploy/hob.service)。前面加一层带 TLS 的反向代理；推送通知和添加到主屏幕都需要 HTTPS。建议在反代里为 `/api/events/ws`（以及启用云桌面时的 `/api/desktop/vnc`）开启 WebSocket 升级；未开启时实时事件会自动退回 SSE。
+- **命令行工具**：在终端或 SSH 里可用 `hob status` 查看服务、助手、任务和待确认审批（支持 `-a <助手>`、`--json`、`--format waybar`、`--watch` 与 Linux 桌面 `--notify` 提醒），用 `hob ask` 直接流式对话（支持标准输入管道）、`hob approve` 回复待确认审批、`hob apps` 管理应用与日志、`hob doctor` 检查运行环境与权限，以及 `hob completion bash|zsh|fish` 生成 Tab 自动补全脚本。
 - **Docker**：镜像是 `ghcr.io/ffattiger/hob`（amd64、arm64），数据在 `hob-data` 卷里；源码目录里加 `--build` 就用本地源码构建镜像。端口默认只绑本机，要局域网直连，把 `compose.yaml` 里的端口改成 `"30148:30148"`。任务和本地命令类的插件服务都在容器里运行，镜像里有 git、curl、python3、ripgrep、fd、node 和 npx。要让任务处理宿主机上的项目，先建好 `workspace/` 目录（容器以 uid 1000 运行），再打开 `compose.yaml` 里 `./workspace:/workspace` 那行挂载。
 - **云桌面**：`docker compose --profile desktop up -d` 同时启动 Hob 和云桌面，令牌自动对上。单独部署、反向代理和资源占用见[云桌面说明](desktop/README.md)。
 - **应用的地址**：应用是助手替你一直挂着的程序，有的带网页。默认放在另一个端口上（Hob 端口 + 1），这样应用网页里的脚本不能以你的身份用 Hob。在 `HOB_HOME/system/config.json` 里选方式（`HOB_APPS_*` 环境变量优先于文件），改完重启 Hob。**设置 → 应用**会显示现在的方式、地址和浏览器能不能连上。用 Docker 时要把应用端口也映射出来，`compose.yaml` 里已经有 `127.0.0.1:30149:30149`。
@@ -125,7 +165,12 @@ Hob 是单个 Node 进程，数据全在 `HOB_HOME`（默认 `~/.hob`）。
   - **同源**：`"apps": { "sameOrigin": true }`。不用再配别的东西，但应用网页和 Hob 同源，应用网页里的脚本能以你的身份用 Hob。只在应用只有你自己用、网页里不显示外来内容时这样设置。
   - 从旧版 compose 升级：没映射 `30149` 时应用的地址浏览器连不上。应用卡和「设置 → 应用」会说明原因，加上那一行就好。
 - **Claude 订阅**：npm 或源码安装时，先在本机装好 Claude Code 并执行 `claude auth login`，再到 **设置 → 服务商** 启用 Claude 订阅。用量算在你的订阅额度里；Hob 不读取、不保存 Claude 凭证，Claude Code 自己的会话记录会写在 `~/.claude/projects/`。Docker 镜像不支持。
-- **备份和升级**：备份 `HOB_HOME` 就保留了全部数据。从 1.5 之前的版本升级，会自动迁移数据目录并留一份完整备份，细节和回退方法见 [1.5.0 发版说明](https://github.com/FFatTiger/hob/releases/tag/v1.5.0)；Docker 里回退用 `docker compose run --rm hob node bin/hob.mjs layout --restore`（先停掉 Hob）。
+- **备份和升级**：定时备份默认关闭；在 **设置 → 存储与备份** 先填好备份目标（本地目录含挂载的 NAS、SFTP/SSH、S3 兼容存储或 WebDAV，含自签名 HTTPS 证书指纹固定）和加密口令（建议下载「恢复说明」妥善保存口令）再开启每日定时加密备份，并可按类别勾选要备份和自动清理的数据。支持在界面按类别选择恢复（先打一份恢复前快照，暂存后重启生效），也可以在停机或迁移新机器时用命令行恢复：
+  ```bash
+  hob restore <备份文件或 URL> [--only conversations,knowledge,avatars,skills,apps,settings]
+  ```
+  从 1.5 之前的版本升级会自动迁移数据目录并留一份完整备份，细节和回退方法见 [1.5.0 发版说明](https://github.com/FFatTiger/hob/releases/tag/v1.5.0)；Docker 里回退用 `docker compose run --rm hob node bin/hob.mjs layout --restore`（先停掉 Hob）。
+- **命令行**：`hob status` 看各个助手在做什么、待你确认的事和应用状态（`--watch` 持续刷新，`--format waybar` 给状态栏用，`--notify` 在 Linux 上弹桌面通知）；`hob doctor` 检查 Node、数据目录和本机工具。`hob --help` 列出所有命令和常用环境变量。systemd 用户级服务模板在 `deploy/hob.service`。
 
 ## 配置
 
@@ -137,9 +182,13 @@ Hob 是单个 Node 进程，数据全在 `HOB_HOME`（默认 `~/.hob`）。
 | `HOB_PORT` | `30148` | 端口 |
 | `HOB_HOST` | `127.0.0.1` | 监听地址 |
 | `HOB_PASSWORD` | — | 登录密码，只在第一次启动时需要 |
+| `HOB_APPS_PORT` | `HOB_PORT + 1`（`30149`） | 应用使用的独立 HTTP 端口；设为 `off` 关闭 |
+| `HOB_APPS_URL` | — | 应用的外部访问地址（如 `https://apps.example.com` 或 `https://{app}.apps.example.com`） |
+| `HOB_APPS_SAME_ORIGIN` | `false` | 设为 `1` 或 `true` 时，在 Hob 同源的 `/apps/<id>/` 下提供应用 |
 | `HOB_DESKTOP_URL`、`HOB_DESKTOP_TOKEN` 或 `HOB_DESKTOP_TOKEN_FILE` | — | 由部署指定云桌面，地址和令牌都有时覆盖界面里的设置 |
 | `HOB_KIOKU_URL`、`HOB_KIOKU_API_KEY` 或 `HOB_KIOKU_API_KEY_FILE` | — | 由部署指定 Kioku 记忆服务（如 `http://127.0.0.1:18920` 或 `https://kioku.example.com`）；地址和密钥都有时覆盖界面设置并切为只读 |
 | `HOB_LOCAL_PI_DIR`、`HOB_LOCAL_KIOKU_CONFIG_DIR`、`HOB_LOCAL_LORE_HOME` | `~/.pi/agent`、`~/.config/kioku`、`~/.lore` | 在设置里「从本机导入」时读取的目录 |
+| `HOB_BACKUP_DIR`、`HOB_BACKUP_PASSWORD` | — | 可选的本地备份目录与加密口令；设置后覆盖界面配置并切为只读 |
 
 `HOB_HOME` 按归属分成 `system/`（配置、密钥、引擎、记忆）、`assistants/<id>/`（每个助手的对话、定时、任务和文件）、`cache/`（删了能重建）和 `archive/`。Hob 只用这个目录：本机已有的 pi、Kioku、Lore 配置不会被自动读取，要用就在设置里主动导入（或通过部署环境变量显式指定）。
 
@@ -170,3 +219,5 @@ npm run typecheck
 [MIT](LICENSE)。内置的 noVNC 客户端使用 MPL-2.0 许可证，Playwright 使用 Apache-2.0。
 
 本开源项目已链接并认可 [LINUX DO 社区](https://linux.do)。
+
+欢迎加入[微信交流群](https://github.com/FFatTiger/hob/issues/69)一起交流使用经验、反馈问题或分享插件。

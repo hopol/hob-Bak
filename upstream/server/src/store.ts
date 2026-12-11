@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { isDirectoryPath, listFiles, listSubdirs } from "./fs-scan.ts";
 import {
   archiveAssistantsDir,
   archiveGroupsDir,
@@ -15,6 +16,7 @@ import {
   groupsDir,
 } from "./config.ts";
 import { newId } from "./ids.ts";
+import type { GroupHeadInfo, SessionHeadInfo } from "./session-tail.ts";
 import { memoryRegistry, type MemoryRegistry } from "./memory/registry.ts";
 import { isValidTopicId } from "./place.ts";
 import {
@@ -25,6 +27,7 @@ import {
   normalizeRules,
   type TopicConfigHost,
 } from "./topic-config.ts";
+import { readGroupDefaultModel, readGroupMemberModel } from "../../shared/group-models.ts";
 import type { Locale } from "../../shared/i18n.ts";
 import { t } from "../../shared/i18n.ts";
 import type {
@@ -109,9 +112,10 @@ export type StoredDelegation = Delegation & {
   pendingResult?: string;
   resultFiles?: string[];
   topics?: Record<string, "pending" | "done" | "failed">;
+  externalDriven?: boolean;
 };
 export function publicDelegation(record: StoredDelegation): Delegation {
-  const { pendingResult: _pending, resultFiles: _files, topics: _topics, ...visible } = record;
+  const { pendingResult: _pending, resultFiles: _files, topics: _topics, externalDriven: _externalDriven, ...visible } = record;
   return visible;
 }
 
@@ -123,17 +127,21 @@ export function reactionsList(map: Record<string, string> | undefined): { by: st
   return list.length ? list : undefined;
 }
 
-/** 助手的本地状态（不属于前后端契约，存未读位置和单聊表情回应）。 */
+/** 助手的本地状态（不属于前后端契约，存未读位置、单聊表情回应、尾部摘要和进行中标记）。 */
 export interface AssistantState {
   readAt?: string;
   reactions?: StoredReactions;
+  head?: SessionHeadInfo;
+  inFlight?: boolean;
 }
 
-/** 群的本地状态：已读到哪条；每个成员上一轮给到时间线的哪一条（assistantId → 条目 id）；表情回应。 */
+/** 群的本地状态：已读到哪条；每个成员上一轮给到时间线的哪一条（assistantId → 条目 id）；表情回应；尾部摘要；进行中成员。 */
 export interface GroupState {
   readAt?: string;
   seen?: Record<string, string>;
   reactions?: StoredReactions;
+  head?: GroupHeadInfo;
+  inFlight?: Record<string, boolean>;
 }
 
 /**
@@ -161,6 +169,10 @@ export function openHandedOverTopics(store: { groups?: () => Group[] }, assistan
 export class Store {
   /** jobId → 任务目录（含归档助手目录里的） */
   private jobIndex: Map<string, string> | null = null;
+  /** status === "pending" 的审批内存索引（首次读取或 saveApproval 时维护，免得 bootstrap 每次扫全部文件） */
+  private pendingApprovalMap: Map<string, Approval> | null = null;
+  /** 任务保存后的回调，供 JobManager 同步维护内存活动任务表。 */
+  onJobChange?: (job: Job) => void;
 
   constructor(
     readonly home: string,
@@ -201,23 +213,22 @@ export class Store {
     }
     for (const path of ["knowledge/entries.json", "knowledge/collections.json", ...this.memory.allConfigFiles()]) readJson(join(this.home, path), null);
     for (const root of [join(this.home, "assistants"), archiveAssistantsDir(this.home)]) {
-      if (existsSync(root)) for (const id of readdirSync(root)) {
+      for (const id of listSubdirs(root)) {
         for (const name of ["profile.json", "rules.json", "state.json", "approvals.json", "cards.json", "routines.json", "drafts.json", "delegations.json"]) {
           readJson(join(root, id, name), null);
         }
         const topics = join(root, id, "topics");
-        if (existsSync(topics)) for (const topic of readdirSync(topics, { withFileTypes: true })) {
-          if (!topic.isDirectory()) continue;
-          for (const name of ["topic.json", "rule-overrides.json", "state.json"]) readJson(join(topics, topic.name, name), null);
+        for (const topic of listSubdirs(topics)) {
+          for (const name of ["topic.json", "rule-overrides.json", "state.json"]) readJson(join(topics, topic, name), null);
         }
       }
     }
     const archivedGroups = archiveGroupsDir(this.home);
-    if (existsSync(archivedGroups)) for (const folder of readdirSync(archivedGroups)) {
+    for (const folder of listSubdirs(archivedGroups)) {
       const dir = join(archivedGroups, folder);
       for (const name of ["group.json", "rules.json", "state.json", "cards.json", "routines.json"]) readJson(join(dir, name), null);
       const topics = join(dir, "topics");
-      if (existsSync(topics)) for (const topic of readdirSync(topics)) {
+      for (const topic of listSubdirs(topics)) {
         for (const name of ["group.json", "rule-overrides.json", "state.json"]) readJson(join(topics, topic, name), null);
       }
     }
@@ -264,9 +275,8 @@ export class Store {
 
   assistants(): Assistant[] {
     const root = join(this.home, "assistants");
-    if (!existsSync(root)) return [];
     const out: Assistant[] = [];
-    for (const id of readdirSync(root)) {
+    for (const id of listSubdirs(root)) {
       const profile = this.assistant(id);
       if (profile) out.push(profile);
     }
@@ -283,8 +293,7 @@ export class Store {
   /** 从归档目录查已归档助手的名字，给「对方已经不在了」的提示用。 */
   archivedAssistantName(id: string): string | undefined {
     const root = archiveAssistantsDir(this.home);
-    if (!existsSync(root)) return undefined;
-    for (const folder of readdirSync(root)) {
+    for (const folder of listSubdirs(root)) {
       const profile = readJson<{ id?: unknown; name?: unknown }>(join(root, folder, "profile.json"), {});
       if (profile.id === id && typeof profile.name === "string" && profile.name.trim()) return profile.name;
     }
@@ -297,6 +306,8 @@ export class Store {
 
   deleteAssistant(id: string): void {
     rmSync(this.assistantDir(id), { recursive: true, force: true });
+    this.jobIndex = null;
+    this.pendingApprovalMap = null;
   }
 
   /**
@@ -310,6 +321,7 @@ export class Store {
     renameSync(this.assistantDir(id), target);
     // 任务跟着搬走了，索引要重建
     this.jobIndex = null;
+    this.pendingApprovalMap = null;
     return target;
   }
 
@@ -328,15 +340,13 @@ export class Store {
 
   assistantTopics(aid: string): AssistantTopic[] {
     const root = assistantTopicsDir(this.home, aid);
-    if (!existsSync(root)) return [];
     const out: AssistantTopic[] = [];
-    for (const entry of readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+    for (const name of listSubdirs(root)) {
       try {
-        const topic = this.assistantTopic(aid, entry.name);
+        const topic = this.assistantTopic(aid, name);
         if (topic) out.push(topic);
       } catch (error) {
-        console.error(`跳过损坏的话题目录 ${aid}/${entry.name}：`, error);
+        console.error(`跳过损坏的话题目录 ${aid}/${name}：`, error);
       }
     }
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -527,8 +537,7 @@ export class Store {
   /** 群目录名（只认有 group.json 的）。 */
   private groupIds(): string[] {
     const root = groupsDir(this.home);
-    if (!existsSync(root)) return [];
-    return readdirSync(root).filter((id) => existsSync(join(root, id, "group.json")));
+    return listSubdirs(root).filter((id) => existsSync(join(root, id, "group.json")));
   }
 
   groups(): Group[] {
@@ -573,22 +582,31 @@ export class Store {
 
   /**
    * 存一个群。话题只写自己的字段和 overrides 原值，不把视图上叠好的 replyMode/models/memberModels 固化回去；
-   * 写群文件时顺手去掉 memberModels 里残留的 conversation 键。旧 workflow 若已经存在，原样保留。
+   * 写群文件时顺手把 models/memberModels 规整成新形状（models.default / memberModels[*].model）。旧 workflow 若已经存在，原样保留。
    */
   saveGroup(group: Group): void {
+    const cleanModels = (raw: unknown): { default?: ModelPick } | undefined => {
+      const pick = readGroupDefaultModel(raw);
+      return pick ? { default: pick } : undefined;
+    };
+    const cleanMemberModels = (raw: unknown): Record<string, { model?: ModelPick }> | undefined => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+      const cleaned: Record<string, { model?: ModelPick }> = {};
+      for (const [aid, entry] of Object.entries(raw)) {
+        const pick = readGroupMemberModel(entry);
+        if (pick) cleaned[aid] = { model: pick };
+      }
+      return Object.keys(cleaned).length ? cleaned : undefined;
+    };
     const path = join(groupDir(this.home, group.id), "group.json");
     if (!group.parentId) {
       const out = { ...group };
-      if (out.memberModels) {
-        const cleaned: Record<string, { work?: ModelPick }> = {};
-        for (const [aid, entry] of Object.entries(out.memberModels)) {
-          if (entry && typeof entry === "object" && "work" in entry && entry.work) {
-            cleaned[aid] = { work: entry.work };
-          }
-        }
-        if (Object.keys(cleaned).length) out.memberModels = cleaned;
-        else delete out.memberModels;
-      }
+      const models = cleanModels(out.models);
+      if (models) out.models = models;
+      else delete out.models;
+      const memberModels = cleanMemberModels(out.memberModels);
+      if (memberModels) out.memberModels = memberModels;
+      else delete out.memberModels;
       writeJsonAtomic(path, out);
       return;
     }
@@ -600,13 +618,20 @@ export class Store {
       : group.replyMode === "owner" || group.replyMode === "all"
         ? group.replyMode
         : undefined;
-    const overrides =
+    const rawOverrides =
       group.overrides ??
       (existing && Object.prototype.hasOwnProperty.call(existing, "overrides")
         ? (existing.overrides as TopicOverrides)
         : legacyReplyMode
           ? { replyMode: legacyReplyMode }
           : {});
+    const overrides: TopicOverrides = {
+      ...(rawOverrides.replyMode !== undefined ? { replyMode: rawOverrides.replyMode } : {}),
+    };
+    const ovModels = cleanModels(rawOverrides.models);
+    if (ovModels) overrides.models = ovModels;
+    const ovMemberModels = cleanMemberModels(rawOverrides.memberModels);
+    if (ovMemberModels) overrides.memberModels = ovMemberModels;
     writeJsonAtomic(path, {
       id: group.id,
       parentId: group.parentId,
@@ -682,8 +707,7 @@ export class Store {
   /** 这个群里所有成员的会话文件。 */
   groupMemberFiles(id: string): { assistantId: string; file: string }[] {
     const root = join(groupDir(this.home, id), "members");
-    if (!existsSync(root)) return [];
-    return readdirSync(root)
+    return listFiles(root)
       .filter((name) => name.endsWith(".jsonl"))
       .sort()
       .map((name) => ({ assistantId: name.slice(0, -".jsonl".length), file: join(root, name) }));
@@ -716,19 +740,15 @@ export class Store {
   private recordFiles(name: string, archived: boolean): string[] {
     const out: string[] = [];
     const live = join(this.home, "assistants");
-    if (existsSync(live)) {
-      for (const id of readdirSync(live)) {
-        const file = join(live, id, name);
-        if (existsSync(file)) out.push(file);
-      }
+    for (const id of listSubdirs(live)) {
+      const file = join(live, id, name);
+      if (existsSync(file)) out.push(file);
     }
     if (!archived) return out;
     const root = archiveAssistantsDir(this.home);
-    if (existsSync(root)) {
-      for (const folder of readdirSync(root)) {
-        const file = join(root, folder, name);
-        if (existsSync(file)) out.push(file);
-      }
+    for (const folder of listSubdirs(root)) {
+      const file = join(root, folder, name);
+      if (existsSync(file)) out.push(file);
     }
     return out;
   }
@@ -738,12 +758,10 @@ export class Store {
     const live = this.assistantDir(assistantId);
     if (existsSync(join(live, "profile.json"))) return join(live, name);
     const root = archiveAssistantsDir(this.home);
-    if (existsSync(root)) {
-      for (const folder of readdirSync(root)) {
-        const dir = join(root, folder);
-        const profile = readJson<{ id?: unknown }>(join(dir, "profile.json"), {});
-        if (profile.id === assistantId) return join(dir, name);
-      }
+    for (const folder of listSubdirs(root)) {
+      const dir = join(root, folder);
+      const profile = readJson<{ id?: unknown }>(join(dir, "profile.json"), {});
+      if (profile.id === assistantId) return join(dir, name);
     }
     return join(live, name);
   }
@@ -848,6 +866,17 @@ export class Store {
     return [...found.values()].map(({ item }) => withoutRevision(item));
   }
 
+  pendingApprovals(): Approval[] {
+    if (!this.pendingApprovalMap) {
+      const next = new Map<string, Approval>();
+      for (const approval of this.approvals()) {
+        if (approval.status === "pending") next.set(approval.id, approval);
+      }
+      this.pendingApprovalMap = next;
+    }
+    return [...this.pendingApprovalMap.values()];
+  }
+
   approval(id: string): Approval | undefined {
     return this.approvals().find((a) => a.id === id);
   }
@@ -860,6 +889,10 @@ export class Store {
     const list = records.find(({ file }) => file === target)!.list.filter((a) => a.id !== approval.id);
     list.push({ ...approval, _hobRevision: revision });
     writeJsonAtomic(target, list);
+    if (this.pendingApprovalMap) {
+      if (approval.status === "pending") this.pendingApprovalMap.set(approval.id, approval);
+      else this.pendingApprovalMap.delete(approval.id);
+    }
     for (const { file, list: old } of records) {
       if (file === target) continue;
       const next = old.filter((a) => a.id !== approval.id);
@@ -914,16 +947,16 @@ export class Store {
   private jobRoots(): string[] {
     const out: string[] = [];
     const live = join(this.home, "assistants");
-    if (existsSync(live)) for (const id of readdirSync(live)) out.push(assistantJobsDir(this.home, id));
+    for (const id of listSubdirs(live)) out.push(assistantJobsDir(this.home, id));
     const archived = archiveAssistantsDir(this.home);
-    if (existsSync(archived)) for (const folder of readdirSync(archived)) out.push(join(archived, folder, "jobs"));
-    return out.filter((dir) => existsSync(dir));
+    for (const folder of listSubdirs(archived)) out.push(join(archived, folder, "jobs"));
+    return out.filter((dir) => isDirectoryPath(dir));
   }
 
   private rebuildJobIndex(): Map<string, string> {
     const index = new Map<string, string>();
     for (const root of this.jobRoots()) {
-      for (const id of readdirSync(root).sort()) {
+      for (const id of listSubdirs(root).sort()) {
         const dir = join(root, id);
         if (existsSync(join(dir, "job.json"))) index.set(id, dir);
       }
@@ -965,6 +998,7 @@ export class Store {
     writeJsonAtomic(join(dir, "job.json"), job);
     this.jobIndex ??= new Map();
     this.jobIndex.set(job.id, dir);
+    this.onJobChange?.(job);
   }
 
   writeReport(jobId: string, text: string): string {
@@ -988,12 +1022,17 @@ export class Store {
     return path;
   }
 
+  /** 只返回任务工作目录路径，不创建目录（列文件、清理扫描用）。 */
+  workDirPath(jobId: string, assistantId = "hob"): string {
+    return join(this.findJobDir(jobId) ?? join(assistantJobsDir(this.home, assistantId), jobId), "work");
+  }
+
   /**
    * 本机任务的默认工作目录：产出文件只能落在这里。
    * 建任务时 job.json 还没写，任务目录还找不到，用 assistantId 定归属（不然会落到主助手名下）。
    */
   workDir(jobId: string, assistantId = "hob"): string {
-    const path = join(this.findJobDir(jobId) ?? join(assistantJobsDir(this.home, assistantId), jobId), "work");
+    const path = this.workDirPath(jobId, assistantId);
     mkdirSync(path, { recursive: true });
     return path;
   }
@@ -1013,13 +1052,11 @@ export class Store {
     };
     const groupRoots = [groupsDir(this.home), archiveGroupsDir(this.home)];
     for (const root of groupRoots) {
-      if (!existsSync(root)) continue;
-      for (const folder of readdirSync(root)) {
+      for (const folder of listSubdirs(root)) {
         const dir = join(root, folder);
         archive(join(dir, "group.json"));
         const topics = join(dir, "topics");
-        if (!existsSync(topics)) continue;
-        for (const topic of readdirSync(topics)) archive(join(topics, topic, "group.json"));
+        for (const topic of listSubdirs(topics)) archive(join(topics, topic, "group.json"));
       }
     }
     const draftPath = this.hobFile("drafts.json");

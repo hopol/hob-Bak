@@ -1,15 +1,15 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { Group, Place } from "../../shared/types.ts";
 import type { SkillOrigin } from "../../shared/skills.ts";
 import { t } from "../../shared/i18n.ts";
 import { assistantSkillsDir, groupSkillsDir, isSkillName, saveAssistantSkillsIndex, skillHead, skillIndex } from "./assistant-skills.ts";
-import { generalSkillsDir, skillDirOf, visibleSkills } from "./skills.ts";
+import { isDirectoryPath, isOsMetadataFile, listSubdirs } from "./fs-scan.ts";
+import { generalSkillsDir, hobBuiltinSkillFile, skillDirOf, visibleSkills } from "./skills.ts";
 import { inspectSkill } from "./sediment.ts";
 import type { HobRuntime } from "./runtime.ts";
-import { userReadsEnglish } from "./prompt.ts";
 
 interface SaveInput { name: string; from?: string; edits?: { file?: string; old: string; new: string }[]; general?: boolean; assistantId?: string }
 const inside = (root: string, path: string) => { const rel = relative(root, path); return !rel || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)); };
@@ -53,10 +53,10 @@ export function saveSkillDirectory(runtime: HobRuntime, assistantId: string, gro
       });
       if (!allowed) throw new Error("from 要指向工作目录里的技能文件夹。");
       noLinks(source, name);
-      cpSync(source, staged, { recursive: true, filter: (path) => path !== join(source, ".history") });
+      cpSync(source, staged, { recursive: true, filter: (path) => path !== join(source, ".history") && (path === source || !isOsMetadataFile(basename(path))) });
     } else {
       noLinks(previous, name);
-      cpSync(previous, staged, { recursive: true, filter: (path) => path !== join(previous, ".history") });
+      cpSync(previous, staged, { recursive: true, filter: (path) => path !== join(previous, ".history") && (path === previous || !isOsMetadataFile(basename(path))) });
       for (const edit of edits ?? []) {
         const file = edit.file || "SKILL.md", path = resolve(staged, file);
         if (!inside(staged, path) || file.split(/[\\/]/).includes(".history") || !existsSync(path) || !lstatSync(path).isFile()) throw new Error(`技能里没有 ${file}。要加新文件，在工作目录里写好整个技能文件夹，用 from 存。`);
@@ -75,15 +75,21 @@ export function saveSkillDirectory(runtime: HobRuntime, assistantId: string, gro
       if (actual && actual !== name) throw new Error(`SKILL.md 里的 name 是 ${actual}，和 name（${name}）不一样，改成一样再存。`);
     }
     const check = inspectSkill(stage, name, { existing: !!old });
-    if (!check.ok) throw new Error(`没存上：${check.reasons.join("；")}。改好以后再存。`);
+    if (!check.ok) {
+      const needsTemplate = check.reasons.some((reason) => reason.includes("frontmatter") || reason.includes("SKILL.md 开头"));
+      const template = needsTemplate
+        ? `\n开头这样写：\n\`\`\`\n---\nname: ${name}\ndescription: <什么时候用，一句话，120 字以内>${old ? "" : "\nmetadata:\n  title: <中文名，如「每周周报」>"}\n---\n\`\`\`\n`
+        : " ";
+      throw new Error(`没存上：${check.reasons.join("；")}。改好以后再存。${template}写法和格式见技能 hob-skill-writing：${hobBuiltinSkillFile("hob-skill-writing")}`);
+    }
     const now = new Date().toISOString();
     if (old) {
       const history = join(staged, ".history"), oldHistory = join(previous, ".history");
-      if (existsSync(oldHistory)) cpSync(oldHistory, history, { recursive: true });
+      if (isDirectoryPath(oldHistory, { followSymlinks: false })) cpSync(oldHistory, history, { recursive: true });
       mkdirSync(history, { recursive: true });
       const snapshot = join(history, String(old.version));
       if (!existsSync(snapshot)) cpSync(previous, snapshot, { recursive: true, filter: (path) => path !== oldHistory });
-      const versions = readdirSync(history).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a);
+      const versions = listSubdirs(history, { followSymlinks: false }).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a);
       for (const version of versions.slice(5)) rmSync(join(history, String(version)), { recursive: true, force: true });
       renameSync(previous, backup);
     }
@@ -112,13 +118,12 @@ export function saveSkillDirectory(runtime: HobRuntime, assistantId: string, gro
 export function saveSkillTool(runtime: HobRuntime, assistantId: string, place: Place | undefined, cwd: string, jobId?: string, allowedFromDirs?: string[]): ToolDefinition<any, any> {
   const groupId = place?.groupId;
   const group = groupId ? runtime.store.group(groupId) : undefined;
-  const english = userReadsEnglish(runtime.settings.settings.general);
   return {
     name: "save_skill", label: "存技能",
     description: `存一份技能：新建、修改，或者换给谁用。名字已经有的是改那一份，没有就是新建。每存一次是一个新版本，旧版会保留。${group ? "在群里按名字先找本群的技能，再找你自己的，再找通用的。" : ""}`,
     parameters: Type.Object({
       name: Type.String({ description: "技能名，只用小写字母、数字和连字符，如 weekly-report。" }),
-      from: Type.Optional(Type.String({ description: `可选，写好的技能文件夹，整份存进来；新建时要填。文件夹里要有 SKILL.md，开头这样写：\n\`\`\`\n---\nname: <和 name 一样>\ndescription: <什么时候用，一句话，120 字以内>\nmetadata:\n  title: <${english ? "英文名，如「Weekly report」" : "中文名，如「每周周报」"}>\n---\n\`\`\`\n脚本放 scripts/，偶尔用得上的细节放 references/。` })),
+      from: Type.Optional(Type.String({ description: `可选，写好的技能文件夹，整份存进来；新建时要填。文件夹里要有 SKILL.md，开头怎么写、文件夹里怎么放，见技能 hob-skill-writing：${hobBuiltinSkillFile("hob-skill-writing")}` })),
       edits: Type.Optional(Type.Array(Type.Object({ file: Type.Optional(Type.String()), old: Type.String(), new: Type.String() }), { description: "可选，改已有技能的一处或几处：file 是技能里的文件，不填是 SKILL.md；old 是原文，要一字不差、只出现一次；new 是换成的文字。和 from 只填一样。" })),
       general: Type.Optional(Type.Boolean({ description: `可选，给谁用：true 是通用的，所有助手都能用；false 归${group ? "本群" : "你"}。新建时不填归${group ? "本群" : "你"}；改已有的不填就不变。只换给谁用，填 name 和这一项就行。` })),
       ...(!jobId && !group && runtime.store.assistant(assistantId)?.primary ? { assistantId: Type.Optional(Type.String({ description: "可选，改哪个助手的；不填是你自己的" })) } : {}),

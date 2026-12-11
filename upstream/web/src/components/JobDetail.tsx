@@ -1,8 +1,11 @@
 // 任务详情（桌面右侧宽抽屉 / 手机全屏）和任务记录（全部任务）。
-import { t } from "../../../shared/i18n.ts";
+import { t, currentLocale } from "../../../shared/i18n.ts";
+import { cleanupSettings } from "../../../shared/cleanup.ts";
 import { Select } from "./Select.tsx";
-import { DelayedText, Empty } from "./Empty.tsx";
-import { Suspense, lazy, memo, useEffect, useRef, useState, type CSSProperties } from "react";
+import { EmptyState, FilterEmpty } from "./EmptyState.tsx";
+import { ErrorState } from "./ErrorState.tsx";
+import { DelayedSkeleton } from "./Skeleton.tsx";
+import { Suspense, lazy, memo, startTransition, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import type { Job, JobFilesView, JobStatus, JobStep, ModelInfo } from "../../../shared/types.ts";
 import { Icon, type IconName } from "../icons.tsx";
 import { fileIcon } from "../file-icons.ts";
@@ -22,10 +25,14 @@ import {
   select,
   selectGroup,
   sedimentJob,
+  setJobKeepWork,
+  shallow,
   togglePreviewFull,
   stopJob,
   useApp,
+  useAppSelect,
   type PanelPage,
+  type State,
 } from "../store.ts";
 import { fmtBytes, fmtDuration, fmtElapsed, fmtTokens, fmtWhen } from "../util.ts";
 import { Markdown } from "./Markdown.tsx";
@@ -81,31 +88,120 @@ function active(job: Job): boolean {
   return job.status === "running" || job.status === "queued" || job.status === "waiting";
 }
 
-/** 桌面主界面嵌入右栏；手机和设置页保留全屏 / 覆盖层。 */
-export function JobOverlay({ embedded = false, page }: { embedded?: boolean; page?: PanelPage }) {
-  const s = useApp();
-  const top = page ?? s.panelStack.at(-1);
+const pickNoopTop = (): PanelPage | undefined => undefined;
+const pickTopPanel = (s: State): PanelPage | undefined => s.panelStack.at(-1);
+
+/** 桌面主界面嵌入右栏；手机和设置页保留全屏 / 覆盖层。退场期间冻结快照，被上层不透明宽页盖住后卸载正文保留轻量占位。 */
+export const JobOverlay = memo(function JobOverlay({
+  embedded = false,
+  page,
+  leaving = false,
+  covered = false,
+}: {
+  embedded?: boolean;
+  page?: PanelPage;
+  leaving?: boolean;
+  covered?: boolean;
+}) {
+  const storeTop = useAppSelect(page ? pickNoopTop : pickTopPanel);
+  const top = page ?? storeTop;
   const detail = top?.kind === "job" || top?.kind === "jobs" ? top : null;
   const presence = useLeave(Boolean(detail), 180);
   const last = useRef(detail);
   if (detail) last.current = detail;
 
+  // 被上层任务或文件盖住时：先撑住 380ms（错开上层 250ms 步骤提交）再卸载重正文保留轻量占位；返回露出时立即恢复
+  const [unloaded, setUnloaded] = useState(false);
+  const wasUnloaded = useRef(false);
+  if (!covered && unloaded) {
+    setUnloaded(false);
+  }
+  useEffect(() => {
+    if (!covered) return;
+    const timer = window.setTimeout(() => {
+      wasUnloaded.current = true;
+      startTransition(() => setUnloaded(true));
+    }, 380);
+    return () => window.clearTimeout(timer);
+  }, [covered]);
+
   const shown = detail ?? last.current;
   if (!presence.mounted || !shown) return null;
+  const isLeaving = leaving || presence.leaving;
+  const instantDetail = shown.kind === "job" && (Boolean(shown.instant) || wasUnloaded.current);
   return (
     <div className={`${embedded ? "jd-embedded" : "jd-overlay"}${presence.leaving ? " leaving" : ""}`} onClick={embedded ? undefined : closePanelPages}>
       <div className="jd" onClick={(event) => event.stopPropagation()}>
-        {shown.kind === "jobs" ? <><PanelHead className="jdhead" title={<span className="t">{t("任务记录")}</span>} close /><WorklogPage /></> : <JobDetail key={`${shown.id}-${shown.round ?? "default"}`} id={shown.id} round={shown.round} jumpApprovalId={shown.jumpApprovalId} />}
+        {unloaded && covered ? (
+          <div className="jd-covered" aria-hidden="true" />
+        ) : shown.kind === "jobs" ? (
+          <><PanelHead className="jdhead" title={<span className="t">{t("任务记录")}</span>} close /><WorklogPage /></>
+        ) : (
+          <JobDetail
+            key={`${shown.id}-${shown.round ?? "default"}`}
+            id={shown.id}
+            round={shown.round}
+            jumpApprovalId={shown.jumpApprovalId}
+            full={page ? Boolean(shown.full) : undefined}
+            instant={instantDetail}
+            frozen={isLeaving || covered}
+          />
+        )}
       </div>
     </div>
   );
+}, (prev, next) => {
+  if (next.leaving) return true;
+  return prev.embedded === next.embedded && prev.page === next.page && prev.leaving === next.leaving && prev.covered === next.covered;
+});
+
+function canAnimateSlide(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; jumpApprovalId?: string }) {
-  const s = useApp();
-  const job = s.jobs[id];
-  const steps = s.steps[id];
+const JobDetail = memo(function JobDetail({
+  id,
+  round,
+  jumpApprovalId,
+  full: fullProp,
+  instant = false,
+}: {
+  id: string;
+  round?: number;
+  jumpApprovalId?: string;
+  full?: boolean;
+  instant?: boolean;
+  frozen?: boolean;
+}) {
+  const pick = useCallback(
+    (s: State) => {
+      const top = fullProp === undefined ? s.panelStack.at(-1) : undefined;
+      return {
+        job: s.jobs[id],
+        steps: s.steps[id],
+        assistants: s.assistants,
+        groups: s.groups,
+        jobs: s.jobs,
+        locale: s.locale,
+        full: fullProp !== undefined ? fullProp : Boolean(top?.kind === "job" && top.full),
+      };
+    },
+    [id, fullProp],
+  );
+  const s = useAppSelect(pick, shallow);
+  const job = s.job;
+  const steps = s.steps;
   const body = useRef<HTMLDivElement>(null);
+  // 滑入动画期间错峰提交执行步骤（包括已缓存 0ms 返回的步骤），让 240ms 滑入帧全程不被阻塞
+  const [stepsReady, setStepsReady] = useState(() => instant || !canAnimateSlide());
+  useEffect(() => {
+    if (stepsReady) return;
+    const timer = window.setTimeout(() => {
+      startTransition(() => setStepsReady(true));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [stepsReady]);
+  const shownSteps = stepsReady ? steps : undefined;
   // 在跑的任务打开时停在最新一步；已结束的从头看（结果排在最前）
   const pinned = useRef(round === undefined && (job ? active(job) : true));
   const [models, setModels] = useState<ModelInfo[] | null>(null);
@@ -116,8 +212,11 @@ function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; 
   const [picked, setPicked] = useState(round);
 
   useEffect(() => {
-    void loadModels().then((view) => setModels(view?.models ?? null));
-  }, []);
+    if (!stepsReady) return;
+    let live = true;
+    void loadModels().then((view) => { if (live) setModels(view?.models ?? null); });
+    return () => { live = false; };
+  }, [stepsReady]);
 
   // 在跑时自动跟到底部；往上翻过就不强拉
   useEffect(() => {
@@ -133,27 +232,27 @@ function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; 
   useEffect(() => {
     const el = body.current;
     // 刚补了一句（最后一行是等待读取的补充）：不管翻到哪都拉到底，让人看到它发出去了
-    const sent = steps?.[steps.length - 1]?.queued;
+    const sent = shownSteps?.[shownSteps.length - 1]?.queued;
     if (el && (pinned.current || sent)) {
       el.scrollTop = el.scrollHeight;
       pinned.current = true;
     }
-  }, [steps?.length, steps?.[steps.length - 1]?.id]);
+  }, [shownSteps?.length, shownSteps?.[shownSteps.length - 1]?.id]);
 
   useEffect(() => {
-    if ((!jumpApprovalId && job?.status !== "waiting") || !steps?.length) return;
+    if ((!jumpApprovalId && job?.status !== "waiting") || !shownSteps?.length) return;
     const timer = window.setTimeout(() => {
       const target = body.current?.querySelector<HTMLElement>('[data-job-approval="true"]');
       if (target) target.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "center" });
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [jumpApprovalId, job?.status, steps?.length]);
+  }, [jumpApprovalId, job?.status, shownSteps?.length]);
 
   if (!job) {
     return (
       <div className="jdbody">
         <PanelHead className="jdhead" title={<span className="t">{t("任务")}</span>} close />
-        <Empty>{t("无法读取这个任务。")}</Empty>
+        <ErrorState size="compact" title={t("无法读取这个任务")} onRetry={() => void loadWorklog()} />
       </div>
     );
   }
@@ -165,14 +264,13 @@ function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; 
   const elapsed = job.durationMs ?? (active(job) ? Date.now() - new Date(started).getTime() : undefined);
   const usage = job.usage;
   const reason = jobReason(job);
-  const top = s.panelStack.at(-1);
-  const full = top?.kind === "job" && Boolean(top.full);
+  const full = s.full;
 
   return (
     <>
       <PanelHead className="jdhead" title={<span className="t">{t("任务")}</span>} close>
         {job.status === "done" ? <button className="hob-btn hob-btn-sm" disabled={job.sediment?.status === "running"} onClick={() => { void sedimentJob(job.id); }}><Icon name="book" size={14} />{job.sediment?.status === "running" ? t("正在沉淀…") : t("沉淀成技能")}</button> : null}
-        {steps?.some((step) => step.name?.startsWith("browser_") || step.name?.startsWith("desktop_")) ? <button className="hob-btn hob-btn-sm" onClick={() => setShowDesktop(true)}><Icon name="pointer" size={14} />{t("查看桌面")}</button> : null}
+        {shownSteps?.some((step) => step.name?.startsWith("browser_") || step.name?.startsWith("desktop_")) ? <button className="hob-btn hob-btn-sm" onClick={() => setShowDesktop(true)}><Icon name="pointer" size={14} />{t("查看桌面")}</button> : null}
         <button className="hob-icon-btn fp-act fp-wide-btn" title={t("切换全宽")} onClick={togglePreviewFull}>
           <Icon name={full ? "shrink" : "expand"} size={17} />
         </button>
@@ -211,7 +309,7 @@ function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; 
         {reason ? <div className="jd-reason">{reason}</div> : null}
         {job.after?.length ? <AfterList ids={job.after} /> : null}
         {job.rounds?.length ? (() => {
-          const parts = jobDetailRounds(job, steps);
+          const parts = jobDetailRounds(job, shownSteps);
           const current = Math.min(picked ?? parts.length - 1, parts.length - 1);
           // 轮次多了「第 N 轮」一排放不下：超过 4 轮只写数字，上面一行写「轮次」
           const compact = parts.length > 4;
@@ -228,7 +326,7 @@ function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; 
             <div key={current} className={picked !== round ? "jd-round-content" : undefined}><RoundBody part={parts[current]!} last={current === parts.length - 1} index={current} locale={s.locale} /></div>
           </>;
         })() : <>
-          <RoundBody part={{ job, instruction: job.instruction, steps }} last index={0} locale={s.locale} />
+          <RoundBody part={{ job, instruction: job.instruction, steps: shownSteps }} last index={0} locale={s.locale} />
         </>}
       </div>
 
@@ -236,16 +334,19 @@ function JobDetail({ id, round, jumpApprovalId }: { id: string; round?: number; 
       {showDesktop ? <Suspense fallback={<div>{t("正在打开云桌面…")}</div>}><DesktopScreen initialScreen={desktop.profiles[job.assistantId] ?? job.assistantId} onClose={() => setShowDesktop(false)} /></Suspense> : null}
     </>
   );
-}
+}, (prev, next) => {
+  if (next.frozen) return true;
+  return prev.id === next.id && prev.round === next.round && prev.jumpApprovalId === next.jumpApprovalId && prev.full === next.full && prev.instant === next.instant && prev.frozen === next.frozen;
+});
 
 /** 要等的任务：等谁做完才开始，点了打开那一个。 */
 function AfterList({ ids }: { ids: string[] }) {
-  const s = useApp();
+  const jobs = useAppSelect((s) => s.jobs);
   return <>
     <div className="lbl">{t("等待的任务")}</div>
     <div className="jd-files">
       {ids.map((id) => {
-        const before = s.jobs[id];
+        const before = jobs[id];
         return <button className="jd-file-row" key={id} onClick={() => openJob(id)}>
           {before ? jobStatusIcon(before.status, 14) : <Icon name="doc" size={14} />}
           <span>{before?.title ?? id}</span>
@@ -270,8 +371,11 @@ function RoundBodyView({ part, last, index }: RoundProps) {
   const sediment = sedimentIndex < 0 ? undefined : groupThinking(part.steps!.slice(sedimentIndex + 1));
   const reason = jobReason(part.job);
   const ended = !active(part.job);
-  // 折起来时露出的前几步固定不变；「其余步骤」展开后接在下面，不能随展开状态重算（重算后剩余为 0，这一行和里面的步骤就一起没了）
+  // 折起来时露出的前几步固定不变；「其余步骤」展开后接在下面，不能随展开状态重算（重算后剩余为 0，这一行和里面的步骤就一起没了）。
+  // 运行中的超长任务（>24 步）也把较早步骤收进懒挂载 Disclosure，只直接挂载最新 20 步，避免运行中长任务撑爆 DOM。
   const collapsed = timeline ? visibleSteps(timeline.rows, ended) : undefined;
+  const activeEarlierCount = !ended && timeline && timeline.rows.length > 24 ? timeline.rows.length - 20 : 0;
+  const activeTail = activeEarlierCount ? timeline!.rows.slice(activeEarlierCount) : undefined;
   return (
     <>
       {last ? null : (
@@ -285,24 +389,38 @@ function RoundBodyView({ part, last, index }: RoundProps) {
       {part.instruction ? <><div className="lbl">{index === 0 ? t("任务内容") : t("这一轮的要求")}</div><div className="jd-instruction"><Brief text={part.instruction} /></div></> : null}
       <div className="lbl">{t("执行过程")}</div>
       <div className="jd-timeline">
-        {timeline === undefined ? <Empty><DelayedText text={t("正在读取执行过程…")} /></Empty> : timeline.rows.length || timeline.thinking ? <>
-          {collapsed!.rows.map((step) => <Step key={step.id} step={step} cwd={part.job.cwd} />)}
-          {collapsed!.remaining ? (
+        {timeline === undefined ? <DelayedSkeleton kind="list" compact count={4} /> : timeline.rows.length || timeline.thinking ? (
+          activeTail ? <>
             <Disclosure
               className="jd-more-steps"
               label={t("其余步骤")}
-              count={collapsed!.remaining}
+              count={activeEarlierCount}
               open={expanded}
               onToggle={() => setExpanded((value) => !value)}
             >
-              {timeline.rows.slice(collapsed!.rows.length).map((step) => <Step key={step.id} step={step} cwd={part.job.cwd} />)}
+              {() => timeline.rows.slice(0, activeEarlierCount).map((step) => <Step key={step.id} step={step} cwd={part.job.cwd} />)}
             </Disclosure>
-          ) : null}
-          {timeline.thinking ? <ThinkingLive text={timeline.thinking} /> : null}
-        </> : <Empty>{t("还没有执行步骤。")}</Empty>}
+            {activeTail.map((step) => <Step key={step.id} step={step} cwd={part.job.cwd} />)}
+            {timeline.thinking ? <ThinkingLive text={timeline.thinking} /> : null}
+          </> : <>
+            {collapsed!.rows.map((step) => <Step key={step.id} step={step} cwd={part.job.cwd} />)}
+            {collapsed!.remaining ? (
+              <Disclosure
+                className="jd-more-steps"
+                label={t("其余步骤")}
+                count={collapsed!.remaining}
+                open={expanded}
+                onToggle={() => setExpanded((value) => !value)}
+              >
+                {() => timeline.rows.slice(collapsed!.rows.length).map((step) => <Step key={step.id} step={step} cwd={part.job.cwd} />)}
+              </Disclosure>
+            ) : null}
+            {timeline.thinking ? <ThinkingLive text={timeline.thinking} /> : null}
+          </>
+        ) : <EmptyState size="compact" icon="tasks" title={t("还没有执行步骤")} />}
       </div>
       {sediment || part.job.sediment ? <><div className="lbl">{t("沉淀技能")}{part.job.sediment ? ` · ${sedimentText(part.job.sediment)}` : ""}</div><div className="jd-timeline">{sediment?.rows.map((step) => <Step key={step.id} step={step} cwd={part.job.cwd} />)}{sediment?.thinking ? <ThinkingLive text={sediment.thinking} /> : null}</div></> : null}
-      {last ? <Directory jobId={part.job.id} /> : null}
+      {last ? <WorkSection job={part.job} /> : null}
     </>
   );
 }
@@ -526,7 +644,7 @@ function Diff({ before, after }: { before: string; after: string }) {
   return (
     <div className="jd-diff">
       {preview.map(renderLine)}
-      {rest.length ? <Disclosure className="jd-more-disclosure" label={t("其余差异")} count={rest.length} open={all} onToggle={() => setAll(value => !value)}>{rest.map((line, index) => renderLine(line, index + preview.length))}</Disclosure> : null}
+      {rest.length ? <Disclosure className="jd-more-disclosure" label={t("其余差异")} count={rest.length} open={all} onToggle={() => setAll(value => !value)}>{() => rest.map((line, index) => renderLine(line, index + preview.length))}</Disclosure> : null}
     </div>
   );
 }
@@ -539,7 +657,7 @@ function LongText({ text, className, lines = 12 }: { text: string; className: st
   return (
     <>
       <pre className={className}>{preview}</pre>
-      {rest.length ? <Disclosure className="jd-more-disclosure" label={t("其余行")} count={rest.length} open={all} onToggle={() => setAll(value => !value)}><pre className={className}>{rest.join("\n")}</pre></Disclosure> : null}
+      {rest.length ? <Disclosure className="jd-more-disclosure" label={t("其余行")} count={rest.length} open={all} onToggle={() => setAll(value => !value)}>{() => <pre className={className}>{rest.join("\n")}</pre>}</Disclosure> : null}
     </>
   );
 }
@@ -572,6 +690,51 @@ function OutputFile({ path }: { path: string }) {
   return <button className="jd-file-row" onClick={() => openFilePreview(path)}><Icon name={fileIcon(path)} size={18} /><span>{path.split("/").pop()}</span>{error ? <small title={error}>{t("大小读取失败")}</small> : size !== undefined ? <small>{fmtBytes(size)}</small> : null}</button>;
 }
 
+function formatCleanDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const locale = currentLocale() === "en" ? "en-US" : "zh-CN";
+  return new Intl.DateTimeFormat(locale, { month: "long", day: "numeric" }).format(date);
+}
+
+function WorkSection({ job }: { job: Job }) {
+  const s = useApp();
+  const [busy, setBusy] = useState(false);
+  const days = cleanupSettings(s.settings?.settings).jobWorkDays;
+
+  const toggleKeep = async () => {
+    if (busy) return;
+    setBusy(true);
+    await setJobKeepWork(job.id, !job.keepWork);
+    setBusy(false);
+  };
+
+  return (
+    <div className="jd-work-section">
+      <Directory jobId={job.id} />
+      {job.workCleaned ? (
+        <div className="jd-work-cleaned">
+          {job.workCleaned.reason === "disk"
+            ? t("工作目录已在 {date} 清理（磁盘空间不够）", { date: formatCleanDate(job.workCleaned.at) })
+            : t("工作目录已在 {date} 清理（任务结束超过 {days} 天）", { date: formatCleanDate(job.workCleaned.at), days })}
+        </div>
+      ) : (
+        <div className="jd-keep-work">
+          <span>{t("保留工作目录")}</span>
+          <button
+            type="button"
+            className={`tog${job.keepWork ? "" : " off"}`}
+            aria-label={t("保留工作目录")}
+            aria-pressed={Boolean(job.keepWork)}
+            disabled={busy}
+            onClick={() => void toggleKeep()}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Directory({ jobId }: { jobId: string }) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<JobFilesView>();
@@ -587,7 +750,7 @@ function Directory({ jobId }: { jobId: string }) {
   if (view && !view.total && !error) return null;
   return <div className="jd-directory">
     <Disclosure label={t("工作目录")} count={view ? `${view.fileCount} ${t("个文件")}、${view.directoryCount} ${t("个文件夹")}` : undefined} open={open} onToggle={() => setOpen(value => !value)}>
-      {view ? <DirectoryRows jobId={jobId} view={view} /> : null}
+      {() => (view ? <DirectoryRows jobId={jobId} view={view} /> : null)}
     </Disclosure>
     {error ? <div className="jd-dir-error">{error} <button className="jd-more" onClick={() => setAttempt(attempt + 1)}>{t("重试")}</button></div> : null}
   </div>;
@@ -641,8 +804,10 @@ function WorklogPage() {
         {log ? <span className="dim">{t("{n} 个", { n: log.jobs.length })}</span> : null}
       </div>
 
-      {log === null ? (
-        <Empty><DelayedText text={t("正在读取任务记录…")} /></Empty>
+      {log === null || (log.loading && !log.jobs.length) ? (
+        <DelayedSkeleton kind="list" count={5} />
+      ) : log.error && !log.jobs.length ? (
+        <ErrorState size="compact" title={t("无法加载任务记录")} error={log.error} onRetry={() => void loadWorklog({ assistantId, status })} />
       ) : log.jobs.length ? (
         <div className="jd-rows">
           {log.jobs.map((row) => {
@@ -667,8 +832,10 @@ function WorklogPage() {
             );
           })}
         </div>
+      ) : assistantId || status ? (
+        <FilterEmpty size="compact" onReset={() => void loadWorklog({ assistantId: null, status: null })} />
       ) : (
-        <Empty>{t("没有符合条件的任务。")}</Empty>
+        <EmptyState size="compact" icon="tasks" title={t("还没有任务记录")} />
       )}
 
       {log?.hasMore ? (

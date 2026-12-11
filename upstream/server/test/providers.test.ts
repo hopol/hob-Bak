@@ -297,6 +297,23 @@ describe("连接测试", () => {
       expect(await response.text()).not.toContain("secret");
     } finally { hob.close(); }
   });
+  it("本地服务填「1」这类短 Key：模型列表照常解析，报错地址不被打乱；长 Key 仍然遮住", async () => {
+    const fetchImpl = (async (url: string | URL | Request) => {
+      if (String(url).startsWith("http://10.0.0.7:8080")) return new Response(JSON.stringify({ object: "list", data: [{ id: "local-q4", created: 1765123451 }] }), { status: 200 });
+      return new Response(JSON.stringify({ error: { message: "bad key sk-long-secret" } }), { status: 500 });
+    }) as typeof fetch;
+    const hob = makeHob({}, { fetchImpl });
+    try {
+      const app = createApp(hob.runtime, { home: hob.home });
+      const cookie = await signIn(app);
+      const test = async (baseUrl: string, apiKey: string) => app.request("/api/providers/test", { method: "POST", headers: { cookie, "content-type": "application/json" }, body: JSON.stringify({ kind: "custom", api: "openai-completions", baseUrl, apiKey }) });
+      expect((await test("http://10.0.0.7:8080/v1", "1")).status).toBe(200);
+      expect(await (await test("http://down.test:8081/v1", "1")).text()).toContain("http://down.test:8081/v1 返回状态码 500");
+      const hidden = await (await test("http://down.test/v1", "sk-long-secret")).text();
+      expect(hidden).toContain("[已隐藏]");
+      expect(hidden).not.toContain("sk-long-secret");
+    } finally { hob.close(); }
+  });
   it("内置服务商发起模型测试并隐藏失败中的密钥", async () => {
     const hob = makeHob();
     try {
@@ -344,6 +361,72 @@ describe("没有服务商", () => {
           icon: "info",
           text: "尚未配置模型。请在「设置 → 服务商」中添加服务商，再到「设置 → 模型」选择模型",
         });
+
+        // 首次保存兼容接口时：表单里的模型自动加入可用模型，并设为默认对话和任务模型
+        const first = await app.request("/api/providers/my-proxy", {
+          method: "PUT",
+          headers: { cookie, "content-type": "application/json" },
+          body: JSON.stringify({
+            kind: "custom",
+            name: "我的代理",
+            api: "openai-completions",
+            baseUrl: "http://127.0.0.1:8080/v1",
+            key: "sk-first",
+            models: [{ id: "gpt-first", name: "GPT First" }, { id: "gpt-second", name: "GPT Second", reasoning: true }],
+          }),
+        });
+        expect(first.status).toBe(200);
+        const firstView = (await first.json()) as ProvidersView;
+        expect(firstView.settings.settings.models.roster.map((entry) => entry.ref)).toEqual(["my-proxy/gpt-first", "my-proxy/gpt-second"]);
+        expect(firstView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "low" });
+        expect(firstView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
+
+        // 已有可用模型和默认设置时，再加服务商不覆盖既有名单和默认模型
+        const second = await app.request("/api/providers/other-proxy", {
+          method: "PUT",
+          headers: { cookie, "content-type": "application/json" },
+          body: JSON.stringify({
+            kind: "custom",
+            name: "第二个代理",
+            api: "openai-completions",
+            baseUrl: "http://127.0.0.1:8081/v1",
+            key: "sk-second",
+            models: [{ id: "other-model", name: "Other Model" }],
+          }),
+        });
+        expect(second.status).toBe(200);
+        const secondView = (await second.json()) as ProvidersView;
+        expect(secondView.settings.settings.models.roster.map((entry) => entry.ref)).toEqual(["my-proxy/gpt-first", "my-proxy/gpt-second"]);
+        expect(secondView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "low" });
+        expect(secondView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
+      } finally {
+        runtime.router.disposeAll();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("还没有可用模型时，保存内置服务商也会自动加入一个可用模型并设为默认", async () => {
+    const home = mkdtempSync(join(tmpdir(), "hob-builtin-first-"));
+    try {
+      const config: HobConfig = { passwordHash: hashPassword("test"), cookieSecret: "y", host: "127.0.0.1", port: 0 };
+      const runtime = createRuntime({ home, config, pi: new PiHost({ engineDir: join(home, "system", "engine") }) });
+      try {
+        const app = createApp(runtime, { home });
+        const cookie = await signIn(app);
+        const res = await app.request("/api/providers/deepseek", {
+          method: "PUT",
+          headers: { cookie, "content-type": "application/json" },
+          body: JSON.stringify({ kind: "builtin", key: "sk-deepseek-first" }),
+        });
+        expect(res.status).toBe(200);
+        const view = (await res.json()) as ProvidersView;
+        expect(view.settings.settings.models.roster).toHaveLength(1);
+        const ref = view.settings.settings.models.roster[0]!.ref;
+        expect(ref.startsWith("deepseek/")).toBe(true);
+        expect(view.settings.settings.models.conversation.ref).toBe(ref);
+        expect(view.settings.settings.models.work.ref).toBe(ref);
       } finally {
         runtime.router.disposeAll();
       }

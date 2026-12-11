@@ -7,7 +7,11 @@ import type {
   AssistantSummary,
   AssistantTopicSummary,
   AppsSettings,
+  BackupArchiveInfo,
+  BackupView,
   Bootstrap,
+  CleanupRunResult,
+  StorageStats,
   AvatarGenAttempt,
   AvatarGenCheck,
   AvatarGenRun,
@@ -19,6 +23,7 @@ import type {
   EffectiveRule,
   Face,
   Group,
+  GroupDefaultModel,
   GroupItem,
   GroupItemsPage,
   GroupMemberModel,
@@ -45,6 +50,7 @@ import type {
   MemoryProvider,
   ModelPick,
   Profile,
+  RosterEntry,
   Routine,
   RoutineRun,
   Rule,
@@ -64,11 +70,14 @@ import type {
   UsageAssistant,
   UsageModelPrice,
   UsagePrices,
+  UsageRange,
   UsageRow,
   UsageView,
   WorklogEntry,
   CardRecord,
 } from "../../shared/types.ts";
+import { sliceUsageView } from "./usage-view.ts";
+import { DEFAULT_BACKUP_SETTINGS, missingBackupFields } from "../../shared/backup.ts";
 import githubIcon from "./mock-plugins/github.svg?url";
 import gmailIcon from "./mock-plugins/gmail.svg?url";
 import emailIcon from "./mock-plugins/email.svg?url";
@@ -83,10 +92,34 @@ import { defaultSearch } from "../../shared/search.ts";
 import { knowledgeGroup, type KnowledgeCollection, type KnowledgeEntry } from "../../shared/knowledge.ts";
 import type { PluginLoginView, PluginUpdate, PluginView } from "../../shared/types.ts";
 import type { AssistantSkill } from "../../shared/skills.ts";
-import { ApiError, type FeedPost, type HobApi } from "./api.ts";
+import { ApiError, type FeedPost, type HobApi, type ItemsQuery } from "./api.ts";
+import type { WebhookAttempt, WebhookCredential, WebhookView } from "../../shared/webhooks.ts";
+
+function mockSlice<T extends { id: string }>(all: T[], query?: ItemsQuery, defaultLimit = 50) {
+  const opts = typeof query === "string" ? { before: query } : (query ?? {});
+  const limit = opts.limit ?? defaultLimit;
+  if (opts.around) {
+    const idx = all.findIndex((item) => item.id === opts.around);
+    if (idx !== -1) {
+      const halfBefore = Math.floor((limit - 1) / 2);
+      let start = Math.max(0, idx - halfBefore);
+      const end = Math.min(all.length, start + limit);
+      start = Math.max(0, end - limit);
+      return { slice: all.slice(start, end), hasMore: start > 0, hasMoreAfter: end < all.length };
+    }
+    const start = Math.max(0, all.length - limit);
+    return { slice: all.slice(start), hasMore: start > 0, hasMoreAfter: false };
+  }
+  const found = opts.before ? all.findIndex((item) => item.id === opts.before) : all.length;
+  const end = found === -1 ? all.length : found;
+  const start = Math.max(0, end - limit);
+  return { slice: all.slice(start, end), hasMore: start > 0, hasMoreAfter: undefined as boolean | undefined };
+}
 import { currentLocale } from "../../shared/i18n.ts";
+import { readGroupDefaultModel, readGroupMemberModel } from "../../shared/group-models.ts";
 import { allowAlwaysRuleText, matchesRememberRule } from "../../shared/rules.ts";
 import { formatConversationMarkdown, itemsToExportMessages, safeExportFilename } from "../../shared/export-markdown.ts";
+import { guessModelScores } from "../../shared/model-note.ts";
 import { normalizeThinkingMap, thinkingPlan } from "../../shared/thinking.ts";
 import { newerPluginVersion } from "../../shared/plugin-version.ts";
 import { ANIMALS_PIXEL_SERIES, contrastRatio, eyeBackgroundOf, eyeReach, isAvatarSeriesId, type AvatarCastDesign, type AvatarSeries, type GeneratedAvatarCharacter, type PixelAvatarCharacter } from "../../shared/avatar-series.ts";
@@ -101,7 +134,7 @@ import type { AvatarRole } from "../../shared/avatar-roles.ts";
 import { DOC_REPORT_CARD, GALLERY, galleryRecords } from "./mock-cards-gallery.ts";
 import { demoAppLog, demoApps, demoAppStats, MOCK_APPS_BASE, MOCK_APPS_PORT, MOCK_HOST, mockSubdomainUrl } from "./mock-apps.ts";
 
-const mockUpdate: UpdateCheck = { status: "available", latest: "1.25.0" };
+const mockUpdate: UpdateCheck = { status: "available", latest: "1.28.0" };
 
 /** 演示里「让模型写」会给每个助手选的标志物（现编，换不同领域）；主助手没有标志物，不走这里。 */
 const MOCK_LOOKS: Record<string, string> = {
@@ -160,7 +193,11 @@ export type SceneId = "cards-demo" | "cards-gallery" | "cards-gallery-dark" | "c
   | "cast-new" | "cast-review" | "cast-base" | "cast-lineup"
   | "proactive" | "proactive-mobile" | "proactive-routines"
   // 337：电脑首页（输入框下面的四块），一个空状态、一个问题多到要折起来的
-  | "home-empty" | "home-asks";
+  | "home-empty" | "home-asks"
+  // 380：卡片答完、结束以后保留内容的三种状态对照（单问题卡、多问题卡、助手表单卡）
+  | "cards-380-single-pending" | "cards-380-single-answered" | "cards-380-single-expired"
+  | "cards-380-multi-pending" | "cards-380-multi-answered" | "cards-380-multi-expired"
+  | "cards-380-form-pending" | "cards-380-form-answered" | "cards-380-form-expired";
 
 /** 每个截图场景对应的界面状态（选中哪个助手或群、右栏开什么）。 */
 export const SCENE_UI: Record<
@@ -312,7 +349,150 @@ export const SCENE_UI: Record<
   "cast-review": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
   "cast-base": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
   "cast-lineup": { sel: null, panel: "now", collapsed: false, dark: false, mobile: "list" },
+  "cards-380-single-pending": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-single-answered": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-single-expired": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-multi-pending": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-multi-answered": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-multi-expired": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-form-pending": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-form-answered": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
+  "cards-380-form-expired": { sel: "hob", panel: "now", collapsed: true, dark: false, mobile: "chat" },
 };
+
+/** 演示模式里入站 Webhook 的样例：多个助手下的多条 Webhook + 助手总并发上限 + 最近的投递记录。 */
+const mockWebhooks: WebhookView[] = [
+  {
+    id: "wb-demo",
+    endpointId: "wh_demoShuabao",
+    name: "手机脚本结束",
+    assistantId: "hob",
+    instruction: "读到脚本结束事件，看日志判断结果，推一条 Bark 给用户。",
+    delivery: "job",
+    auth: "bearer",
+    enabled: true,
+    eventTypes: ["script.done"],
+    maxPendingRuns: 3,
+    createdAt: new Date(Date.now() - 6 * 86400_000).toISOString(),
+    updatedAt: new Date(Date.now() - 2 * 86400_000).toISOString(),
+    lastReceivedAt: new Date(Date.now() - 3600_000).toISOString(),
+    lastRunId: "t-demo",
+    deliveryCount: 12,
+    secretMasked: "whsec_••••9f21",
+    endpointPath: "/api/webhooks/in/wh_demoShuabao",
+    pendingRuns: 1,
+  },
+  {
+    id: "wb-demo-router",
+    endpointId: "wh_demoRouter",
+    name: "路由器断线告警",
+    assistantId: "hob",
+    instruction: "收到断线或重连事件时在对话里记一条摘要，连续 5 分钟未恢复则提醒我。",
+    delivery: "message",
+    auth: "hmac",
+    enabled: false,
+    eventTypes: ["wan.down", "wan.up"],
+    maxPendingRuns: 2,
+    createdAt: new Date(Date.now() - 10 * 86400_000).toISOString(),
+    updatedAt: new Date(Date.now() - 4 * 86400_000).toISOString(),
+    lastReceivedAt: new Date(Date.now() - 18 * 3600_000).toISOString(),
+    deliveryCount: 5,
+    secretMasked: "whsec_••••4c80",
+    endpointPath: "/api/webhooks/in/wh_demoRouter",
+    pendingRuns: 0,
+  },
+  {
+    id: "wb-demo-ci",
+    endpointId: "wh_demoDeploy",
+    name: "GitHub 发布构建",
+    assistantId: "server",
+    instruction: "检查 workflow_run 结论，失败时拉取日志定位原因并汇总。",
+    delivery: "job",
+    auth: "hmac",
+    enabled: true,
+    eventTypes: ["workflow_run"],
+    payloadFilter: { action: "completed", "workflow_run.conclusion": "failure" },
+    maxPendingRuns: 4,
+    createdAt: new Date(Date.now() - 14 * 86400_000).toISOString(),
+    updatedAt: new Date(Date.now() - 86400_000).toISOString(),
+    lastReceivedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+    lastRunId: "t-deploy-9",
+    deliveryCount: 28,
+    secretMasked: "whsec_••••7a13",
+    endpointPath: "/api/webhooks/in/wh_demoDeploy",
+    pendingRuns: 1,
+  },
+  {
+    id: "wb-demo-disk",
+    endpointId: "wh_demoDisk",
+    name: "磁盘空间告警",
+    assistantId: "server",
+    instruction: "收到超过 85% 告警时检查大日志文件，给出清理建议。",
+    delivery: "job",
+    auth: "bearer",
+    enabled: true,
+    eventTypes: ["disk.warn"],
+    maxPendingRuns: 2,
+    createdAt: new Date(Date.now() - 9 * 86400_000).toISOString(),
+    updatedAt: new Date(Date.now() - 3 * 86400_000).toISOString(),
+    lastReceivedAt: new Date(Date.now() - 9 * 3600_000).toISOString(),
+    deliveryCount: 7,
+    secretMasked: "whsec_••••b205",
+    endpointPath: "/api/webhooks/in/wh_demoDisk",
+    pendingRuns: 0,
+  },
+  {
+    id: "wb-demo-nas",
+    endpointId: "wh_demoNas",
+    name: "NAS 备份完成通知",
+    assistantId: "house",
+    instruction: "核对备份文件数与耗时，有失败文件时重点标出。",
+    delivery: "message",
+    auth: "bearer",
+    enabled: true,
+    eventTypes: ["backup.finished"],
+    maxPendingRuns: 3,
+    createdAt: new Date(Date.now() - 12 * 86400_000).toISOString(),
+    updatedAt: new Date(Date.now() - 86400_000).toISOString(),
+    lastReceivedAt: new Date(Date.now() - 6 * 3600_000).toISOString(),
+    deliveryCount: 19,
+    secretMasked: "whsec_••••d61e",
+    endpointPath: "/api/webhooks/in/wh_demoNas",
+    pendingRuns: 0,
+  },
+];
+
+const mockWebhookAssistantLimits: Record<string, number> = {
+  server: 5,
+};
+
+const mockWebhookAttempts: WebhookAttempt[] = [
+  { id: "wa-4", webhookId: "wb-demo-ci", at: new Date(Date.now() - 45 * 60_000).toISOString(), outcome: "accepted", status: 202, eventName: "workflow_run", deliveryId: "gh-8842", runId: "t-deploy-9", preview: '{"action":"completed","conclusion":"failure"}' },
+  { id: "wa-3", webhookId: "wb-demo", at: new Date(Date.now() - 3600_000).toISOString(), outcome: "accepted", status: 202, eventName: "script.done", deliveryId: "run-0912", runId: "t-demo", preview: '{"script":"shuabao","status":"done","rows":38}' },
+  { id: "wa-2", webhookId: "wb-demo-nas", at: new Date(Date.now() - 6 * 3600_000).toISOString(), outcome: "accepted", status: 202, eventName: "backup.finished", deliveryId: "nas-0412", preview: '{"added":312,"failed":0}' },
+  { id: "wa-1", webhookId: "wb-demo", at: new Date(Date.now() - 26 * 3600_000).toISOString(), outcome: "ignored", status: 202, eventName: "script.started", deliveryId: "run-0911", reason: "事件类型「script.started」不在收的列表里。" },
+];
+
+/** 演示模式里新建 / 换密钥 / 切鉴权方式后的那份返回：密钥明文只在这里出现。 */
+function demoCredential(webhook: WebhookView, secret: string): WebhookCredential {
+  const url = `http://127.0.0.1:30148${webhook.endpointPath}`;
+  const header = webhook.auth === "hmac"
+    ? `-H "X-Webhook-Signature: sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac '${secret}' -r | cut -d' ' -f1)"`
+    : `-H "Authorization: Bearer ${secret}"`;
+  return {
+    webhook: clone(webhook),
+    secret,
+    url,
+    curl: [
+      `BODY='{"event":"test","message":"hob webhook"}'`,
+      `curl -X POST '${url}' \\`,
+      `  ${header} \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "X-Webhook-Event: test" \\`,
+      `  -d "$BODY"`,
+    ].join("\n"),
+  };
+}
 
 const uid = (() => {
   let n = 0;
@@ -395,12 +575,16 @@ function mockUsageRows(timezone: string): { rows: UsageRow[]; assistants: UsageA
   });
   // 后台功能：最近 7 天各有几次调用，量比对话小；设置 → 后台功能每行写最近 7 天的花费，消耗页按来源分开
   const background: { source: UsageRow["source"]; assistantId: string; model: number; base: number }[] = [
+    { source: "sediment", assistantId: "page", model: 0, base: 1 },
+    { source: "routine", assistantId: "hob", model: 1, base: 2 },
+    { source: "compaction", assistantId: "hob", model: 2, base: 1 },
     { source: "feed", assistantId: "hob", model: 0, base: 2 },
     { source: "proactive", assistantId: "hob", model: 1, base: 1 },
     { source: "follow-up", assistantId: "hob", model: 2, base: 6 },
     { source: "home", assistantId: "hob", model: 2, base: 4 },
     { source: "topic-name", assistantId: "page", model: 2, base: 1 },
     { source: "look", assistantId: "page", model: 2, base: 1 },
+    { source: "avatar-cast", assistantId: "hob", model: 0, base: 1 },
   ];
   days.slice(-7).forEach((day, index) => {
     for (const item of background) {
@@ -434,7 +618,7 @@ export function desktopMockScene(): DesktopScene {
 }
 
 const DESKTOP_HEALTH = {
-  version: "1.24.0",
+  version: "1.27.0",
   display: { width: 1280, height: 800 },
   screens: [{ id: "hob", running: true, browserRunning: true, viewers: 0, lastActiveAt: null }],
 };
@@ -1687,7 +1871,6 @@ cp now.txt "$seen"`,
     hob.busy = false;
 
     hob.last = { text: L("整理好了，适合用共享文档协作。", "Done. A shared doc fits how your team works."), at: minsAgo(1) };
-    assistants.splice(0, assistants.length, ...assistants.filter((a) => ["hob", "page", "bird", "coin"].includes(a.id)));
     const done: Job = {
       id: "readme-job", assistantId: "hob", title: L("比较团队知识整理方案", "Compare ways to organize team docs"), instruction: L("比较团队资料的整理方式。", "Compare a few ways to organize the team's docs."),
       status: "done", createdAt: minsAgo(8), startedAt: minsAgo(8), endedAt: minsAgo(2), durationMs: 360000,
@@ -2734,6 +2917,169 @@ cp now.txt "$seen"`,
     ];
   }
 
+  if (scene.startsWith("cards-380-")) {
+    const hob = assistants.find((item) => item.id === "hob")!;
+    hob.busy = false;
+    const stateKind = scene.endsWith("-answered") ? "answered" : scene.endsWith("-expired") ? "expired" : "pending";
+    if (scene.startsWith("cards-380-single-")) {
+      approvals["ap-380-single"] = {
+        id: "ap-380-single",
+        assistantId: "hob",
+        title: "归档去年项目的临时导出包吗？",
+        detail: "共有 3 个构建产物包（合计 4.2 GB），当前线上版本不再引用；清理后下次回滚需重新打包。",
+        options: [
+          { key: "A", label: "立即清理" },
+          { key: "B", label: "先压缩归档" },
+          { key: "C", label: "以后「归档旧构建包」直接执行", always: true },
+        ],
+        recommended: "A",
+        ruleText: "归档旧构建包",
+        status: stateKind,
+        ...(stateKind === "answered" ? { chosen: "B", answeredAt: minsAgo(1) } : {}),
+        source: "router",
+        createdAt: minsAgo(3),
+      };
+      items.hob = [
+        { kind: "user", id: "c380-su", at: minsAgo(4), text: "看下构建目录还剩多少旧产物，处理前跟我说一声。" },
+        { kind: "question", id: "c380-sq", at: minsAgo(3), approvalId: "ap-380-single" },
+      ];
+    } else if (scene.startsWith("cards-380-multi-")) {
+      approvals["ap-380-multi"] = {
+        id: "ap-380-multi",
+        assistantId: "hob",
+        title: "确定社区读书会的三项安排",
+        detail: "定完后我一次生成报名表单和场地预约草稿。",
+        options: [],
+        questions: [
+          {
+            title: "活动形式怎么安排？",
+            why: "决定需要预留线上会议室还是线下场地。",
+            options: [
+              { key: "A", label: "线下沙龙（含茶歇）" },
+              { key: "B", label: "线上语音分享" },
+            ],
+            recommended: "A",
+          },
+          {
+            title: "活动日期",
+            options: [],
+            input: "date",
+            placeholder: "选择日期",
+          },
+          {
+            title: "预计人数",
+            options: [],
+            input: "number",
+            placeholder: "填数字",
+          },
+        ],
+        status: stateKind,
+        ...(stateKind === "answered"
+          ? {
+            answers: [{ text: "线下为主，同步开一段录播" }, { text: "2026-06-14" }, { text: "24" }],
+            answeredAt: minsAgo(1),
+          }
+          : {}),
+        source: "router",
+        createdAt: minsAgo(3),
+      };
+      items.hob = [
+        { kind: "user", id: "c380-mu", at: minsAgo(4), text: "周末我想办一场社区读书会，先帮我把要定的事列出来。" },
+        { kind: "question", id: "c380-mq", at: minsAgo(3), approvalId: "ap-380-multi" },
+      ];
+    } else if (scene.startsWith("cards-380-form-")) {
+      cards["c380-form"] = {
+        id: "c380-form",
+        owner: { type: "assistant", assistantId: "hob" },
+        status: stateKind === "pending" ? "open" : "done",
+        createdAt: minsAgo(3),
+        ...(stateKind === "answered" ? { updatedAt: minsAgo(1) } : {}),
+        ...(stateKind === "expired" ? { feedback: { unavailable: "已结束" }, updatedAt: minsAgo(1) } : {}),
+        card: {
+          schema: "2.0",
+          header: { title: "会议室与设备预订", subtitle: "季度复盘会前资源核对" },
+          body: {
+            elements: [
+              { tag: "markdown", content: "当前可用时段为 **周四下午 14:00–17:00**，请在提交前核对参会人数。" },
+              {
+                tag: "collapsible_panel",
+                header: { title: "查看各会议室设备清单" },
+                expanded: false,
+                elements: [{ tag: "markdown", content: "- **A101**：6 人桌，4K 投屏\n- **B203**：12 人桌，双屏视频会议系统" }],
+              },
+              {
+                tag: "form",
+                name: "room_booking",
+                elements: [
+                  { tag: "input", name: "topic", label: "会议主题", placeholder: "输入会议主题", required: true },
+                  {
+                    tag: "select_static",
+                    name: "room",
+                    label: "会议室",
+                    options: [
+                      { text: "A101（6 人）", value: "a101" },
+                      { text: "B203（12 人）", value: "b203" },
+                    ],
+                    initial_option: "a101",
+                  },
+                  {
+                    tag: "multi_select_static",
+                    name: "gear",
+                    label: "附加设备",
+                    options: [
+                      { text: "白板", value: "whiteboard" },
+                      { text: "无线麦", value: "mic" },
+                      { text: "录屏盒", value: "recorder" },
+                    ],
+                  },
+                  { tag: "button", text: "提交预订", type: "primary_filled", form_action_type: "submit" },
+                ],
+              },
+            ],
+          },
+        },
+        ...(stateKind === "answered"
+          ? {
+            result: {
+              action: { tag: "button" },
+              buttonText: "提交预订",
+              fields: { topic: "研发季度复盘", room: "b203", gear: ["whiteboard", "recorder"] },
+            },
+          }
+          : {}),
+      };
+      items.hob = [
+        { kind: "user", id: "c380-fu", at: minsAgo(4), text: "帮我订周四下午开复盘会的会议室。" },
+        { kind: "card", id: "c380-fc", at: minsAgo(3), cardId: "c380-form" },
+      ];
+    }
+  }
+
+  // README 演示只保留核心的 4 个可见助手，以及当前场景里群、任务、审批、转交引用到的成员助手（收起显示，避免头像空白和原始 ID 露在预览里）
+  if (scene.startsWith("readme-")) {
+    const core = new Set(["hob", "page", "bird", "coin"]);
+    const referenced = new Set<string>(core);
+    for (const g of groups) {
+      referenced.add(g.ownerId);
+      for (const id of g.members) referenced.add(id);
+      if (g.last?.speaker && g.last.speaker !== "user" && g.last.speaker !== "system") referenced.add(g.last.speaker);
+    }
+    for (const j of Object.values(jobs)) referenced.add(j.assistantId);
+    for (const a of Object.values(approvals)) referenced.add(a.assistantId);
+    for (const d of Object.values(delegations)) {
+      referenced.add(d.from);
+      referenced.add(d.to);
+    }
+    const kept = assistants.filter((a) => referenced.has(a.id));
+    for (const a of kept) {
+      if (!core.has(a.id)) {
+        a.pinned = false;
+        a.hidden = true;
+      }
+    }
+    assistants.splice(0, assistants.length, ...kept);
+  }
+
   return {
     assistants,
     groups,
@@ -3355,7 +3701,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     ["house", "stock", "把仓库里的货扫一遍记下来，月底和货架对一遍。", "做好了，不过应用端口没对外开放，现在从外面打不开；部署那边把 30149 映射出来就能用。"],
   ];
   // README 截图用的场景内容是挑过的，不往里加
-  for (const [aid, appId, ask, reply] of scene.startsWith("readme") ? [] : appTalk) {
+  for (const [aid, appId, ask, reply] of scene.startsWith("readme") || scene.startsWith("cards-380-") ? [] : appTalk) {
     const app = appList.find((entry) => entry.id === appId);
     if (!app) continue;
     app.itemId = `app-card-${appId}`;
@@ -3451,7 +3797,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
   const makePlugin = (id: string, source: "official" | "custom" | "builtin"): PluginView => {
     const config: PluginView["config"] = id === "email" ? Object.fromEntries(Object.entries(emailManifest.userConfig).map(([key, field]) => [key, { ...field, ...("sensitive" in field && field.sensitive ? { configured: false } : {}) }])) : id === "github" ? { GITHUB_PERSONAL_ACCESS_TOKEN: { type: "string", title: "个人访问令牌", description: "在 [GitHub](https://github.com/settings/personal-access-tokens) 创建个人访问令牌。", required: true, sensitive: true, configured: false } } : id === "gmail" ? { GOOGLE_CLIENT_ID: { type: "string", title: "OAuth 客户端 ID", required: true }, GOOGLE_CLIENT_SECRET: { type: "string", title: "OAuth 客户端密钥", required: true, sensitive: true, configured: false } } : {};
     const missing = Object.keys(config);
-    return { plugin: { id, version: "1.0.0", source, enabled: true, tools: {}, config: {} }, manifest: { name: id }, config, missing, services: [{ pluginId: id, name: id, status: missing.length ? "pending_config" : "connected", missing, tools: [], ...(id === "gmail" ? { oauth: { declared: true, loggedIn: false } } : {}) }] };
+    return { plugin: { id, version: "1.0.0", source, enabled: true, runMode: "resident", tools: {}, config: {} }, manifest: { name: id }, config, missing, canSleep: id !== "gmail", services: [{ pluginId: id, name: id, status: missing.length ? "pending_config" : "connected", missing, tools: [], ...(id === "gmail" ? { oauth: { declared: true, loggedIn: false } } : {}) }] };
   };
   const github = makePlugin("github", "official");
   github.manifest = pluginCatalog[0]!.manifest;
@@ -3502,6 +3848,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     { id: "vault-water", name: "水电缴费", username: "13800000000", uris: ["https://pay.example.cn"], folder: "生活", hasPassword: true, hasTotp: false },
     { id: "vault-router", name: "家里路由器", username: "admin", uris: ["http://192.168.1.1"], folder: "家里", hasPassword: true, hasTotp: false },
   ];
+  const mockVaultTotps = new Map<string, string>(scene === "vault-empty" ? [] : [["vault-forum", "JBSWY3DPEHPK3PXP"]]);
   for (const plugin of [github, gmail, email, vault, custom]) plugin.plugin.assistants = ["hob", "page"];
   const isProviderScene = scene.startsWith("provider-");
   const mockHost: import("../../shared/types.ts").ProviderHostStatusView = {
@@ -4029,10 +4376,12 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         source: "official",
         sourceName: "Hob 官方",
         enabled: true,
+        runMode: "resident",
         assistants: ["hob", "page"],
         tools: {},
         config: { SIGN_COMMITS: true },
       },
+      canSleep: true,
       manifest: {
         name: "codeforge",
         displayName: "CodeForge",
@@ -4198,7 +4547,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     groupRules[group.id] = ["发布新版本前先在群里确认", "删除数据库表或归档记录前先问我"].map((text, i) => ({ id: `owns-rule-${i}`, text, changedAt: at(0, 9) }));
     db.assistantSkills[group.id] = ["问清要做什么", "代码审查", "发布前确认"].map((title, i) => ({ name: `team-${i}`, title, description: `团队${title}的做法`, path: `/mock/groups/${group.id}/skills/team-${i}/SKILL.md`, version: 1, createdAt: at(3, 9), updatedAt: at(1, 9), uses: 0, enabled: true }));
     for (let i = 0; i < 2; i++) db.routines.push({ id: `owns-routine-${i}`, assistantId: group.ownerId, groupId: i ? topic.id : group.id, name: i ? "监听项目动态" : "每日进度汇总", instruction: "检查进展并汇报", schedules: [i ? "*/15 * * * *" : "0 9 * * *"], active: true, createdAt: at(2, 9), runs: [{ at: at(0, 9), status: "handed" }] });
-    (db.groupItems[group.id] ??= []).push({ id: "owns-routine-note", kind: "note", icon: "routine", speaker: group.ownerId, at: at(0, 9), text: "定时任务「监听项目动态」已到执行时间，检查到：\n问题一：登录异常\n问题二：保存失败\n问题三：加载缓慢\n问题四：显示错位\n问题五：链接失效\n问题六：通知延迟\n问题七：搜索错误" });
+    (db.groupItems[group.id] ??= []).push({ id: "owns-routine-note", kind: "note", icon: "routine", speaker: group.ownerId, at: at(0, 9), text: "定时任务「监听项目动态」开始本次运行，检查到：\n问题一：登录异常\n问题二：保存失败\n问题三：加载缓慢\n问题四：显示错位\n问题五：链接失效\n问题六：通知延迟\n问题七：搜索错误" });
     const example = Object.values(db.jobs)[0]!;
     delete db.jobs["t-g-dev"];
     group.busy = ["dev"];
@@ -4236,8 +4585,8 @@ export function createMock(scene: SceneId = "s1"): HobApi {
 
     const parentGroup = db.groups.find((item) => item.id === "g-dev")!;
     parentGroup.members = ["po", "dev", "qa", "arch"];
-    parentGroup.models = { conversation: { ref: longClaude, thinking: "medium" }, work: { ref: longCodex, thinking: "high" } };
-    parentGroup.memberModels = { dev: { work: { ref: longGemini, thinking: "high" } } };
+    parentGroup.models = { default: { ref: longClaude, thinking: "medium" } };
+    parentGroup.memberModels = { dev: { model: { ref: longGemini, thinking: "high" } } };
     parentGroup.replyMode = "owner";
     parentGroup.busy = ["qa"];
 
@@ -4249,12 +4598,12 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       replyMode: "all",
       overrides: {
         replyMode: "all",
-        models: { conversation: { ref: longGemini, thinking: "high" } },
-        memberModels: { po: { work: { ref: longClaude, thinking: "high" } } },
+        models: { default: { ref: longGemini, thinking: "high" } },
+        memberModels: { po: { model: { ref: longClaude, thinking: "high" } } },
       },
       memberModels: {
         ...parentGroup.memberModels,
-        po: { work: { ref: longClaude, thinking: "high" } },
+        po: { model: { ref: longClaude, thinking: "high" } },
       },
       busy: ["dev"],
       unread: 0,
@@ -4397,6 +4746,50 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     );
   }
   let embeddingKeyConfigured = false;
+  let mockBackup: BackupView = {
+    revision: 1,
+    settings: {
+      ...DEFAULT_BACKUP_SETTINGS,
+      enabled: false,
+      time: "04:00",
+      encrypt: true,
+      includeAssistantWork: false,
+      includeJobWork: false,
+      targetType: "local",
+      local: { path: "" },
+    },
+    envOverrides: { target: false, path: false, password: false },
+    secretsConfigured: {
+      password: false,
+      sshPassword: false,
+      sshKey: false,
+      s3AccessKey: false,
+      s3SecretKey: false,
+      webdavPassword: false,
+    },
+    status: {
+      running: false,
+      lastErrorAt: minsAgo(48 * 60),
+      lastError: "未设置备份口令，无法开始加密备份。请先在「设置 → 备份」设置口令。",
+    },
+    workDirBytes: 42_500_000,
+  };
+  let mockBackupArchives: BackupArchiveInfo[] = [
+    {
+      name: "hob-backup-2026-05-15T04-00-00-000Z.tar.gz.enc",
+      size: 18_420_000,
+      createdAt: "2026-05-15T04:00:00.000Z",
+      encrypted: true,
+      preRestore: false,
+    },
+    {
+      name: "hob-backup-2026-05-14T04-00-00-000Z.tar.gz.enc",
+      size: 17_950_000,
+      createdAt: "2026-05-14T04:00:00.000Z",
+      encrypted: true,
+      preRestore: false,
+    },
+  ];
   const listeners = new Set<(ev: HobEvent) => void>();
   const emit = (ev: HobEvent) => listeners.forEach((l) => l(ev));
   const assistant = (id: string) => db.assistants.find((a) => a.id === id);
@@ -4642,7 +5035,13 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     return { runs: clone(runs) };
   };
   return {
-    stars: async () => ({ stars: clone(stars) }),
+    stars: async (conversation) => ({
+      stars: clone(
+        conversation
+          ? stars.filter((star) => star.conversation.kind === conversation.kind && star.conversation.id === conversation.id)
+          : stars,
+      ),
+    }),
     addStar: async ({ conversation, itemId }) => {
       if (conversation.kind === "feed") {
         const post = feedPosts.find((entry) => entry.id === itemId && entry.assistantId === conversation.id);
@@ -4651,10 +5050,10 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         const star: import("../../shared/types.ts").StarredMessage = { conversation, itemId, speaker: post.assistantId, at: post.at, starredAt: new Date().toISOString(), text: post.text };
         stars = [star, ...stars.filter((old) => old.conversation.kind !== conversation.kind || old.conversation.id !== conversation.id || old.itemId !== itemId)];
         emit({ type: "stars" });
-        emit({ type: "feed" });
+        emit({ type: "feed", unreadCount: feedPosts.filter((entry) => entry.unread).length });
         return { star: clone(star) };
       }
-      const item = (conversation.kind === "assistant" ? db.items[conversation.id] : db.groupItems[conversation.id])?.find((entry) => entry.id === itemId);
+      const item = (conversation.kind === "assistant" ? db.items[conversation.id] : conversation.kind === "topic" ? Object.values(db.items).flat() : db.groupItems[conversation.id])?.find((entry) => entry.id === itemId);
       if (!item || (item.kind !== "user" && item.kind !== "assistant")) throw new ApiError(404, "原消息已不在");
       const starItem = item as { id: string; at: string; text: string; speaker?: string };
       const speaker = starItem.speaker ?? (item.kind === "user" ? "user" : conversation.id);
@@ -4668,24 +5067,44 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (conversation.kind === "feed") {
         const post = feedPosts.find((entry) => entry.id === itemId);
         if (post) post.starred = false;
-        emit({ type: "feed" });
+        emit({ type: "feed", unreadCount: feedPosts.filter((entry) => entry.unread).length });
       }
       emit({ type: "stars" });
       return { ok: true };
     },
     feed: async () => ({ posts: clone(feedPosts) }),
+    // 设置 → 后台功能 → 动态里的只读清单（票 361）
+    feedWatch: async () => ({
+      groups: [
+        {
+          assistantId: "hob",
+          assistantName: L("Hob", "Hob"),
+          items: [
+            { id: "w-demo-1", kind: "github" as const, target: "acme/planner", why: L("你说过在等这个项目修掉导出乱码", "You said you were waiting for this project to fix garbled exports"), createdAt: minsAgo(3 * 24 * 60), checkedAt: minsAgo(8), foundAt: minsAgo(2 * 60) },
+            { id: "w-demo-2", kind: "rss" as const, target: "https://example.test/notices/feed.xml", why: L("你在等这份公告的下一版", "You are waiting for the next version of this notice"), createdAt: minsAgo(3 * 24 * 60), checkedAt: minsAgo(8) },
+          ],
+        },
+        {
+          assistantId: "travel",
+          assistantName: L("旅行助手", "Travel"),
+          items: [
+            { id: "w-demo-3", kind: "page" as const, target: "https://example.test/rail/updates", why: L("你说想确认带自行车上车的规则", "You wanted to confirm the bike-on-train rules"), createdAt: minsAgo(2 * 24 * 60), checkedAt: minsAgo(30), error: "请求超时", failedAt: minsAgo(30) },
+          ],
+        },
+      ],
+    }),
     feedReaction: async (id, reaction) => {
       const post = feedPosts.find((entry) => entry.id === id);
       if (!post) throw new ApiError(404, "这条动态已不在");
       if (reaction) post.reaction = reaction; else delete post.reaction;
-      emit({ type: "feed" });
+      emit({ type: "feed", unreadCount: feedPosts.filter((entry) => entry.unread).length });
       return { post: clone(post) };
     },
     feedSeen: async (id) => {
       const post = feedPosts.find((entry) => entry.id === id);
       if (!post) throw new ApiError(404, "这条动态已不在");
       post.unread = false;
-      emit({ type: "feed" });
+      emit({ type: "feed", unreadCount: feedPosts.filter((entry) => entry.unread).length });
       return { post: clone(post) };
     },
     apps: async () => ({ apps: clone(appList) }),
@@ -4740,6 +5159,51 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       emit({ type: "app", app: clone(app) });
       return { app: clone(app) };
     },
+    installMarketApp: async (body) => {
+      const app: AppSummary = {
+        id: body.appId,
+        name: body.appId,
+        summary: "演示市场应用",
+        assistantId: body.assistantId,
+        status: "running",
+        since: new Date().toISOString(),
+        autostart: true,
+        source: { sourceId: body.source ?? "official", sourceName: "Hob 官方", appId: body.appId, version: "1.0.0" },
+      };
+      appList.push(app);
+      emit({ type: "app", app: clone(app) });
+      return { app: clone(app) };
+    },
+    updateMarketApp: async (id) => {
+      const app = appList.find((entry) => entry.id === id);
+      if (!app) throw new ApiError(404, "没有这个应用");
+      return { app: clone(app) };
+    },
+    rollbackMarketApp: async (id) => {
+      const app = appList.find((entry) => entry.id === id);
+      if (!app) throw new ApiError(404, "没有这个应用");
+      return { app: clone(app) };
+    },
+    publishApp: async (id, body) => {
+      const app = appList.find((entry) => entry.id === id);
+      if (!app) throw new ApiError(404, "没有这个应用");
+      const now = new Date().toISOString();
+      const job: Job = {
+        id: uid("t"),
+        assistantId: app.assistantId,
+        assistantName: db.assistants.find((a) => a.id === app.assistantId)?.name ?? app.assistantId,
+        title: `发布应用「${app.name}」`,
+        instruction: body.note?.trim() ? `发布「${app.name}」（${body.note.trim()}）` : `发布「${app.name}」`,
+        status: "running",
+        createdAt: now,
+        startedAt: now,
+        stats: { reads: 0, commands: 0, edits: 0 },
+        activity: [],
+      };
+      db.jobs[job.id] = job;
+      emit({ type: "job", job: clone(job) });
+      return { job: clone(job) };
+    },
     appKey: async (id) => {
       const app = appList.find((entry) => entry.id === id);
       if (!app?.web) throw new ApiError(404, "没有这个应用");
@@ -4793,10 +5257,31 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       }).sort((a, b) => b.at.localeCompare(a.at));
       return { results: results.slice(0, 50), total: results.length };
     },
-    usage: async (): Promise<UsageView> => {
+    usage: async (range: UsageRange = "month"): Promise<UsageView> => {
       const timezone = db.settings.settings.general.timezone;
       if (usageData?.timezone !== timezone) usageData = { timezone, ...mockUsageRows(timezone) };
-      return { timezone, rows: usageData.rows, assistants: usageData.assistants, prices: usagePrices() };
+      const models = db.settings.settings.models;
+      const refs = [
+        ...models.roster.map((entry) => entry.ref),
+        models.conversation.ref,
+        models.work.ref,
+        ...(models.suggest ? [models.suggest.ref] : []),
+      ];
+      const configuredModels = [
+        ...refs.map((ref) => {
+          const slash = ref.indexOf("/");
+          return slash >= 0 ? ref.slice(slash + 1) : ref;
+        }),
+        ...Object.keys(db.settings.settings.usage?.prices ?? {}),
+      ];
+      return sliceUsageView({
+        timezone,
+        range,
+        rows: usageData.rows,
+        assistants: usageData.assistants,
+        prices: usagePrices(),
+        configuredModels,
+      });
     },
     putUsagePrice: async (body) => {
       if (body.revision !== db.settings.revision) throw new ApiError(409, "设置已在别处修改，已刷新");
@@ -4840,8 +5325,10 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       homeSuggestions: clone(homeSuggestions),
       update: clone(mockUpdate),
       pluginUpdates: mockPluginUpdates(),
+      appUpdates: [],
       avatars: clone(db.avatars),
       faces: clone(db.faces),
+      feedUnreadCount: feedPosts.filter((post) => post.unread).length,
     }),
     settings: async () => clone(db.settings),
     rules: async () => ({ rules: clone(globalRules) }),
@@ -4901,11 +5388,32 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       const next = { ...input, id } as unknown as ProviderSettings;
       delete (next as { key?: string }).key;
       const providers = db.settings.settings.providers.filter((provider) => provider.id !== id);
+      if (input.key) keys.add(id);
+      const prevModels = db.settings.settings.models;
+      let nextModels = prevModels;
+      if (prevModels.roster.length === 0) {
+        const available = mockThinking(next, prevModels.thinking);
+        const picked = next.kind === "custom" ? available : available.slice(0, 1);
+        if (picked.length > 0 && (next.kind === "custom" || keys.has(id))) {
+          const added: RosterEntry[] = picked.map((item) => ({
+            ref: item.ref,
+            note: "",
+            scores: guessModelScores({ id: item.id, name: item.name, reasoning: item.reasoning }),
+            scoresConfirmed: false,
+          }));
+          const firstRef = added[0]!.ref;
+          nextModels = {
+            ...prevModels,
+            roster: added,
+            conversation: prevModels.conversation.ref ? prevModels.conversation : { ref: firstRef, thinking: prevModels.conversation.thinking },
+            work: prevModels.work.ref ? prevModels.work : { ref: firstRef, thinking: prevModels.work.thinking },
+          };
+        }
+      }
       db.settings = {
         revision: db.settings.revision + 1,
-        settings: { ...db.settings.settings, providers: [...providers, next] },
+        settings: { ...db.settings.settings, providers: [...providers, next], models: nextModels },
       };
-      if (input.key) keys.add(id);
       return providersView();
     },
     deleteProvider: async (id: string) => {
@@ -5021,9 +5529,101 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (!desktop.url) return { ok: false, error: "请先填写云桌面地址。" };
       return { ok: true, health: clone(DESKTOP_HEALTH) };
     },
+    backup: async () => clone(mockBackup),
+    saveBackup: async (body) => {
+      const nextSecretsConfigured = {
+        password: body.clearSecrets?.password ? false : mockBackup.secretsConfigured.password || Boolean(body.secrets?.password),
+        sshPassword: body.clearSecrets?.sshPassword ? false : mockBackup.secretsConfigured.sshPassword || Boolean(body.secrets?.sshPassword),
+        sshKey: body.clearSecrets?.sshKey ? false : mockBackup.secretsConfigured.sshKey || Boolean(body.secrets?.sshKey),
+        s3AccessKey: body.clearSecrets?.s3AccessKey ? false : mockBackup.secretsConfigured.s3AccessKey || Boolean(body.secrets?.s3AccessKey),
+        s3SecretKey: body.clearSecrets?.s3SecretKey ? false : mockBackup.secretsConfigured.s3SecretKey || Boolean(body.secrets?.s3SecretKey),
+        webdavPassword: body.clearSecrets?.webdavPassword ? false : mockBackup.secretsConfigured.webdavPassword || Boolean(body.secrets?.webdavPassword),
+      };
+      if (body.backup.enabled) {
+        const missing = missingBackupFields(body.backup, nextSecretsConfigured);
+        if (missing.length > 0) {
+          throw new Error("填好备份目标和口令后才能开启");
+        }
+      }
+      const becameEnabled = !mockBackup.settings.enabled && body.backup.enabled;
+      const nowIso = new Date().toISOString();
+      const [hh = "04", mm = "00"] = body.backup.time.split(":");
+      const nextRun = new Date();
+      nextRun.setHours(Number(hh), Number(mm), 0, 0);
+      if (nextRun.getTime() <= Date.now()) nextRun.setDate(nextRun.getDate() + 1);
+      db.settings = {
+        revision: db.settings.revision + 1,
+        settings: { ...db.settings.settings, backup: clone(body.backup) },
+      };
+      mockBackup = {
+        ...mockBackup,
+        revision: db.settings.revision,
+        settings: clone(body.backup),
+        secretsConfigured: nextSecretsConfigured,
+        status: {
+          ...mockBackup.status,
+          lastConfigChangedAt: nowIso,
+          ...(becameEnabled ? { lastEnabledAt: nowIso } : {}),
+          ...(body.backup.enabled ? { nextRunAt: nextRun.toISOString() } : { nextRunAt: undefined }),
+        },
+      };
+      emit({ type: "backup" });
+      return clone(mockBackup);
+    },
+    testBackup: async () => ({ ok: true, archiveCount: mockBackupArchives.length }),
+    runBackup: async () => {
+      const name = `hob-backup-${new Date().toISOString().replace(/[:.]/g, "-")}${mockBackup.settings.encrypt ? ".tar.gz.enc" : ".tar.gz"}`;
+      const size = 18_500_000;
+      mockBackupArchives = [{ name, size, createdAt: new Date().toISOString(), encrypted: mockBackup.settings.encrypt, preRestore: false }, ...mockBackupArchives];
+      mockBackup = {
+        ...mockBackup,
+        status: { ...mockBackup.status, lastSuccessAt: new Date().toISOString(), lastSuccessSize: size, lastSuccessName: name, archiveCount: mockBackupArchives.length },
+      };
+      emit({ type: "backup" });
+      return { ok: true, archiveName: name, size, deleted: [], view: clone(mockBackup) };
+    },
+    backupRecoveryKit: async () => "Hob Recovery Kit (Demo)\nhob restore hob-backup.tar.gz.enc\n",
+    backupArchives: async () => ({ archives: clone(mockBackupArchives) }),
+    inspectBackupArchive: async (archiveName) => ({
+      manifest: {
+        formatVersion: 1,
+        hobVersion: "1.24.1",
+        createdAt: mockBackupArchives.find((a) => a.name === archiveName)?.createdAt ?? new Date().toISOString(),
+        categories: ["conversations", "knowledge", "avatars", "skills", "apps", "settings"],
+        fileCount: 328,
+        rawBytes: 48_200_000,
+        includeAssistantWork: false,
+        apps: [],
+      },
+      currentVersion: "1.24.1",
+      newerVersion: false,
+    }),
+    restoreBackup: async (body) => {
+      mockBackup = {
+        ...mockBackup,
+        pendingRestore: {
+          archiveName: body.archiveName,
+          createdAt: new Date().toISOString(),
+          stagedAt: new Date().toISOString(),
+          hobVersion: "1.24.1",
+          categories: body.categories,
+        },
+      };
+      emit({ type: "backup" });
+      return { pending: clone(mockBackup.pendingRestore!), preRestoreArchiveName: "hob-backup-pre-restore-demo.tar.gz.enc", view: clone(mockBackup) };
+    },
+    cancelBackupRestore: async () => {
+      delete mockBackup.pendingRestore;
+      emit({ type: "backup" });
+      return { view: clone(mockBackup) };
+    },
     openDesktopBrowser: async () => ({ ok: true as const }),
     plugins: async () => clone({ plugins: pluginViews, migrationErrors: [], providerHost: mockHost }),
-    pluginCatalog: async () => clone({ sources: pluginSources, plugins: pluginCatalog.map(p => ({ ...p, source: p.source ?? "official", sourceName: p.sourceName ?? "Hob 官方", installed: pluginViews.some(v => v.plugin.id === p.id && v.plugin.source === (p.source ?? "official")) })) }),
+    pluginCatalog: async () => clone({
+      sources: pluginSources,
+      plugins: pluginCatalog.map(p => ({ ...p, source: p.source ?? "official", sourceName: p.sourceName ?? "Hob 官方", installed: pluginViews.some(v => v.plugin.id === p.id && v.plugin.source === (p.source ?? "official")) })),
+      apps: [],
+    }),
     refreshPluginSources: async () => ({ ok: true }),
     addPluginSource: async url => { const source = { id: `source-${pluginSources.length}`, url, name: url }; pluginSources.push(source); return clone(source); },
     deletePluginSource: async id => { const index = pluginSources.findIndex(source => source.id === id); if (index >= 0) pluginSources.splice(index, 1); return { ok: true as const }; },
@@ -5035,7 +5635,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       emit({ type: "plugin-updates", updates: mockPluginUpdates() });
       return clone(p);
     },
-    patchPlugin: async (id, patch) => { const p = mockPlugin(id); if (patch.enabled !== undefined) p.plugin.enabled = patch.enabled; if (patch.assistants !== undefined) p.plugin.assistants = patch.assistants ?? undefined; if (patch.tools) { p.plugin.tools = patch.tools; for (const service of p.services) for (const tool of service.tools) tool.enabled = p.plugin.tools[tool.name]?.enabled !== false; } return clone(p); },
+    patchPlugin: async (id, patch) => { const p = mockPlugin(id); if (patch.enabled !== undefined) p.plugin.enabled = patch.enabled; if (patch.runMode !== undefined) p.plugin.runMode = patch.runMode; if (patch.assistants !== undefined) p.plugin.assistants = patch.assistants ?? undefined; if (patch.tools) { p.plugin.tools = patch.tools; for (const service of p.services) for (const tool of service.tools) tool.enabled = p.plugin.tools[tool.name]?.enabled !== false; } return clone(p); },
     savePluginConfig: async (id, values) => { const p = mockPlugin(id); for (const [key, value] of Object.entries(values)) { const field = p.config[key]; if (!field) throw new Error(`未声明的配置项 ${key}`); if (field.sensitive) field.configured = value !== null && value !== ""; else { field.value = value; if (value === null) delete p.plugin.config[key]; else p.plugin.config[key] = value; } } p.missing = Object.entries(p.config).filter(([, field]) => field.required && !(field.sensitive ? field.configured : field.value !== undefined && field.value !== null && field.value !== "")).map(([key]) => key); for (const service of p.services) { service.status = p.missing.length ? "pending_config" : service.oauth?.declared && !service.oauth.loggedIn ? "needs_login" : "connected"; service.missing = p.missing; } return clone(p); },
     addPluginProfile: async (id, name) => { const p = mockPlugin(id); if (!name.trim()) throw new Error("名称不能为空"); if ((p.profiles ?? []).some(profile => profile.name === name.trim())) throw new Error(`已经有叫「${name.trim()}」的配置了`); const profile = { id: `email-profile-${Date.now()}`, name: name.trim(), config: Object.fromEntries(Object.entries(p.config).map(([key, field]) => [key, { ...field, ...(field.sensitive ? { configured: false } : {}) }])), missing: Object.entries(p.config).filter(([, field]) => field.required).map(([key]) => key) }; (p.profiles ??= []).push(profile); return clone(p); },
     updatePluginProfile: async (id, profileId, name) => { const p = mockPlugin(id); const profile = p.profiles?.find(item => item.id === profileId); if (!profile) throw new Error("配置不存在"); if (!name.trim()) throw new Error("名称不能为空"); if ((p.profiles ?? []).some(item => item.id !== profileId && item.name === name.trim())) throw new Error(`已经有叫「${name.trim()}」的配置了`); profile.name = name.trim(); return clone(p); },
@@ -5061,9 +5661,9 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     },
     removePluginLoginAuto: async (id, host, username) => { const p = mockPlugin(id); p.autoLogins = (p.autoLogins ?? []).filter(entry => entry.host !== host || entry.username !== username); return clone(p); },
     pluginLogins: async id => { const p = mockPlugin(id); const logins = id === "vault" ? mockVaultLogins : []; return { service: p.services[0]?.name ?? id, logins: clone(logins), folders: [...new Set(logins.flatMap(login => login.folder ? [login.folder] : []))] }; },
-    pluginLoginSecret: async (_id, loginId) => ({ username: mockVaultLogins.find(login => login.id === loginId)?.username ?? "", password: "mock-vault-secret" }),
-    savePluginLogin: async (id, body) => { const p = mockPlugin(id); if (id === "vault") { const existing = mockVaultLogins.find(login => login.id === body.id); if (existing) Object.assign(existing, { name: body.name, username: body.username, uris: body.uris, folder: body.folder }); else mockVaultLogins.push({ id: body.id ?? `vault-${mockVaultLogins.length + 1}`, name: body.name, username: body.username, uris: body.uris, ...(body.folder ? { folder: body.folder } : {}), hasPassword: true, hasTotp: false }); } return { id: body.id ?? `mock-${p.plugin.id}` }; },
-    deletePluginLogin: async (_id, loginId) => { const index = mockVaultLogins.findIndex(login => login.id === loginId); if (index >= 0) mockVaultLogins.splice(index, 1); return { ok: true as const }; },
+    pluginLoginSecret: async (_id, loginId) => { const totp = mockVaultTotps.get(loginId); return { username: mockVaultLogins.find(login => login.id === loginId)?.username ?? "", password: "mock-vault-secret", ...(totp ? { totp } : {}) }; },
+    savePluginLogin: async (id, body) => { const p = mockPlugin(id); const savedId = body.id ?? `vault-${mockVaultLogins.length + 1}`; if (id === "vault") { const existing = mockVaultLogins.find(login => login.id === body.id); if (existing) Object.assign(existing, { name: body.name, username: body.username, uris: body.uris, folder: body.folder, ...(body.totp !== undefined ? { hasTotp: Boolean(body.totp) } : {}) }); else mockVaultLogins.push({ id: savedId, name: body.name, username: body.username, uris: body.uris, ...(body.folder ? { folder: body.folder } : {}), hasPassword: true, hasTotp: Boolean(body.totp) }); if (body.totp !== undefined) { if (body.totp) mockVaultTotps.set(existing?.id ?? savedId, body.totp); else mockVaultTotps.delete(existing?.id ?? savedId); } } return { id: body.id ?? (id === "vault" ? savedId : `mock-${p.plugin.id}`) }; },
+    deletePluginLogin: async (_id, loginId) => { const index = mockVaultLogins.findIndex(login => login.id === loginId); if (index >= 0) mockVaultLogins.splice(index, 1); mockVaultTotps.delete(loginId); return { ok: true as const }; },
     pluginProviderHost: async () => clone({ status: "running" as const, bunVersion: "1.4.2", bunInstalled: true, pid: 41234, idleMs: 600_000 }),
     approvePlugin: async (id) => {
       const p = mockPlugin(id);
@@ -5286,8 +5886,28 @@ export function createMock(scene: SceneId = "s1"): HobApi {
           usage: db.settings.settings.usage,
           work: { ...db.settings.settings.work, ...(patch.work ?? {}) },
           push: { ...db.settings.settings.push, ...(patch.push ?? {}) },
+          ...(db.settings.settings.desktop ? { desktop: db.settings.settings.desktop } : {}),
+          ...(db.settings.settings.claude ? { claude: db.settings.settings.claude } : {}),
+          ...(db.settings.settings.knowledge ? { knowledge: db.settings.settings.knowledge } : {}),
+          ...(db.settings.settings.backup ? { backup: db.settings.settings.backup } : {}),
+          ...(patch.cleanup || db.settings.settings.cleanup
+            ? {
+                cleanup: {
+                  enabled: false,
+                  jobWorkDays: 7,
+                  jobWorkMaxGb: 20,
+                  diskFreeMinPercent: 10,
+                  jobWork: true,
+                  cache: true,
+                  migrationBackups: true,
+                  ...(db.settings.settings.cleanup ?? {}),
+                  ...(patch.cleanup ?? {}),
+                },
+              }
+            : {}),
         },
       };
+      mockBackup = { ...mockBackup, revision: db.settings.revision };
       return clone(db.settings);
     },
     changePassword: async (old) => {
@@ -5509,19 +6129,20 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         localMemory: clone(memory.localMemory),
       };
     },
-    items: async (assistantId, before, limit = 50) => {
-      const all = db.items[assistantId] ?? [];
-      const found = before ? all.findIndex((item) => item.id === before) : all.length;
-      const end = found === -1 ? all.length : found;
-      const start = Math.max(0, end - limit);
+    items: async (assistantId, query) => {
+      const { slice, hasMore, hasMoreAfter } = mockSlice(db.items[assistantId] ?? [], query);
+      const pageIds = new Set(slice.map((item) => item.id));
+      const starredIds = stars.filter((s) => s.conversation.kind === "assistant" && s.conversation.id === assistantId && pageIds.has(s.itemId)).map((s) => s.itemId);
       return {
-        items: clone(all.slice(start, end)),
+        items: clone(slice),
         approvals: clone(Object.values(db.approvals)),
         jobs: clone(Object.values(db.jobs)),
         drafts: clone(Object.values(db.drafts)),
         delegations: clone(Object.values(db.delegations)),
         cards: clone(Object.values(db.cards)),
-        hasMore: start > 0,
+        hasMore,
+        ...(hasMoreAfter !== undefined ? { hasMoreAfter } : {}),
+        ...(starredIds.length ? { starredIds } : {}),
       };
     },
     exportAssistant: async (assistantId, topicId) => {
@@ -5589,7 +6210,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       };
       pushItem(assistantId, item);
       touch(assistantId, body.text);
-      setAssistant(assistantId, { busy: true });
+      setAssistant(assistantId, { busy: true, unread: 0, readAt: item.at });
       if (scene === "readme-assistant" && assistantId === "hob") {
         playReadmeJob();
         return { item };
@@ -5607,7 +6228,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       return { item };
     },
     stopAssistant: async (assistantId) => setAssistant(assistantId, { busy: false }),
-    markRead: async (assistantId) => setAssistant(assistantId, { unread: 0 }),
+    markRead: async (assistantId) => setAssistant(assistantId, { unread: 0, readAt: new Date().toISOString() }),
     assistantTopics: async (assistantId) => clone(db.assistantTopics.filter((t) => t.assistantId === assistantId)),
     createAssistantTopic: async (assistantId, body) => {
       const a = assistant(assistantId);
@@ -5630,6 +6251,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         createdAt: now,
         createdBy: "user",
         unread: 0,
+        readAt: now,
         busy: false,
         ...(text ? { last: { at: now, text } } : {}),
       };
@@ -5691,19 +6313,20 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       emit({ type: "assistant_topic", topic: clone(topic) });
       return clone(topic);
     },
-    assistantTopicItems: async (assistantId, topicId, before, limit = 50) => {
-      const all = db.items[`${assistantId}@${topicId}`] ?? [];
-      const found = before ? all.findIndex((item) => item.id === before) : all.length;
-      const end = found === -1 ? all.length : found;
-      const start = Math.max(0, end - limit);
+    assistantTopicItems: async (assistantId, topicId, query) => {
+      const { slice, hasMore, hasMoreAfter } = mockSlice(db.items[`${assistantId}@${topicId}`] ?? [], query);
+      const pageIds = new Set(slice.map((item) => item.id));
+      const starredIds = stars.filter((s) => s.conversation.kind === "topic" && s.conversation.id === topicId && pageIds.has(s.itemId)).map((s) => s.itemId);
       return {
-        items: clone(all.slice(start, end)),
+        items: clone(slice),
         approvals: clone(Object.values(db.approvals).filter((a) => a.assistantId === assistantId && a.topicId === topicId)),
         jobs: clone(Object.values(db.jobs).filter((j) => j.assistantId === assistantId && j.topicId === topicId)),
         drafts: [],
         delegations: [],
         cards: [],
-        hasMore: start > 0,
+        hasMore,
+        ...(hasMoreAfter !== undefined ? { hasMoreAfter } : {}),
+        ...(starredIds.length ? { starredIds } : {}),
       };
     },
     sendAssistantTopicMessage: async (assistantId, topicId, body) => {
@@ -5723,6 +6346,8 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       (db.items[key] ??= []).push(item);
       emit({ type: "item", assistantId, topicId, item: clone(item) });
       topic.last = { at: time, text: body.text };
+      topic.unread = 0;
+      topic.readAt = time;
       topic.busy = true;
       emit({ type: "assistant_topic", topic: clone(topic) });
       setTimeout(() => {
@@ -5737,8 +6362,9 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     },
     readAssistantTopic: async (assistantId, topicId) => {
       const topic = db.assistantTopics.find((t) => t.id === topicId && t.assistantId === assistantId);
-      if (!topic || !topic.unread) return;
+      if (!topic) return;
       topic.unread = 0;
+      topic.readAt = new Date().toISOString();
       emit({ type: "assistant_topic", topic: clone(topic) });
     },
     stopAssistantTopic: async (assistantId, topicId) => {
@@ -5884,46 +6510,31 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       const isTopic = Boolean(selected.parentId);
       const ov: TopicOverrides = isTopic ? (selected.overrides ?? {}) : {};
       const models = db.settings.settings.models;
-      const defaultModel = (key: "conversation" | "work"): GroupMemberModel => {
-        const topicPick = isTopic ? ov.models?.[key] : undefined;
-        const groupPick = group.models?.[key];
-        const inheritedPick = groupPick ?? models[key];
-        const inheritedSource: InheritedGroupModel["source"] = groupPick ? "group" : "global";
-        const pick = topicPick ?? inheritedPick;
-        const source: GroupMemberModel["source"] = topicPick ? "topic" : inheritedSource;
-        return { source, pick, inherited: isTopic ? { source: inheritedSource, pick: inheritedPick } : { source: "global", pick: models[key] } };
-      };
+      const groupDef = readGroupDefaultModel(group.models);
+      const topicDef = isTopic ? readGroupDefaultModel(ov.models) : undefined;
+      const defaultModel: GroupDefaultModel = topicDef
+        ? { source: "topic", pick: topicDef, ...(groupDef ? { inherited: { source: "group", pick: groupDef } } : {}) }
+        : groupDef
+          ? { source: "group", pick: groupDef }
+          : { source: "eachMember" };
       const memberModels = Object.fromEntries(group.members.map((aid) => {
         const member = db.assistants.find((a) => a.id === aid);
-        const convCandidates: readonly (readonly [GroupMemberModel["source"], ModelPick | undefined])[] = [
-          ...(isTopic ? ([["topic", ov.models?.conversation]] as const) : []),
-          ["group", group.models?.conversation],
+        const candidates: readonly (readonly [GroupMemberModel["source"], ModelPick | undefined])[] = [
+          ...(isTopic ? ([["topicMember", readGroupMemberModel(ov.memberModels?.[aid])]] as const) : []),
+          ["member", readGroupMemberModel(group.memberModels?.[aid])],
+          ...(isTopic ? ([["topic", topicDef]] as const) : []),
+          ["group", groupDef],
           ["assistant", member?.models?.conversation],
           ["global", models.conversation],
         ];
-        const convHit = convCandidates.find(([, pick]) => Boolean(pick))!;
-        const conversation: GroupMemberModel = {
-          source: convHit[0],
-          pick: convHit[1]!,
-          inherited: { source: convHit[0] as InheritedGroupModel["source"], pick: convHit[1]! },
+        const hit = candidates.find(([, pick]) => Boolean(pick))!;
+        const inheritedHit = candidates.slice(1).find(([, pick]) => Boolean(pick))!;
+        const resolved: GroupMemberModel = {
+          source: hit[0],
+          pick: hit[1]!,
+          inherited: { source: (inheritedHit[0] === "topicMember" ? "global" : inheritedHit[0]) as InheritedGroupModel["source"], pick: inheritedHit[1]! },
         };
-
-        const workCandidates: readonly (readonly [GroupMemberModel["source"], ModelPick | undefined])[] = [
-          ...(isTopic ? ([["topicMember", ov.memberModels?.[aid]?.work]] as const) : []),
-          ["member", group.memberModels?.[aid]?.work],
-          ...(isTopic ? ([["topic", ov.models?.work]] as const) : []),
-          ["group", group.models?.work],
-          ["assistant", member?.models?.work],
-          ["global", models.work],
-        ];
-        const workHit = workCandidates.find(([, pick]) => Boolean(pick))!;
-        const workInheritedHit = workCandidates.slice(1).find(([, pick]) => Boolean(pick))!;
-        const work: GroupMemberModel = {
-          source: workHit[0],
-          pick: workHit[1]!,
-          inherited: { source: workInheritedHit[0] as InheritedGroupModel["source"], pick: workInheritedHit[1]! },
-        };
-        return [aid, { conversation, work }];
+        return [aid, resolved];
       }));
       const parentRules = groupRules[group.id] ?? [];
       const rov = isTopic ? ruleOverridesOf(selected.id) : undefined;
@@ -5944,7 +6555,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         rules,
         hiddenRules,
         replyMode: { value: selected.replyMode ?? "owner", source: isTopic && ov.replyMode !== undefined ? "topic" as const : "group" as const },
-        models: { conversation: defaultModel("conversation"), work: defaultModel("work") },
+        defaultModel,
         memberModels,
       });
     },
@@ -6135,23 +6746,14 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (patch.models !== undefined) {
         if (group.parentId) {
           const ov: TopicOverrides = { ...group.overrides };
-          const models = { ...ov.models };
-          for (const key of ["conversation", "work"] as const) {
-            if (patch.models[key] === null) delete models[key];
-            else if (patch.models[key]) models[key] = patch.models[key];
-          }
-          if (models.conversation || models.work) ov.models = models;
-          else delete ov.models;
+          if (patch.models.default === null) delete ov.models;
+          else if (patch.models.default) ov.models = { default: patch.models.default };
           group.overrides = ov;
           const parent = db.groups.find((g) => g.id === group.parentId);
-          group.models = { ...parent?.models, ...ov.models };
+          group.models = ov.models ?? parent?.models;
         } else {
-          const models = { ...group.models };
-          for (const key of ["conversation", "work"] as const) {
-            if (patch.models[key] === null) delete models[key];
-            else if (patch.models[key]) models[key] = patch.models[key];
-          }
-          group.models = models;
+          if (patch.models.default === null) delete group.models;
+          else if (patch.models.default) group.models = { default: patch.models.default };
         }
       }
       if (patch.name !== undefined) group.name = patch.name.trim() || group.name;
@@ -6179,7 +6781,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       return clone(group);
     },
     patchGroupMemberModels: async (groupId, assistantId, patch) => {
-      if ("conversation" in patch) throw new ApiError(400, "成员只能单设任务模型，对话模型在群设置里改");
+      if (!("model" in patch) || "conversation" in patch || "work" in patch) throw new ApiError(400, "模型设置无效");
       const selected = db.groups.find((g) => g.id === groupId);
       if (!selected) throw new ApiError(404, "群不存在。");
       const group = selected.parentId ? db.groups.find((g) => g.id === selected.parentId) : selected;
@@ -6188,8 +6790,8 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       if (selected.parentId) {
         const ov: TopicOverrides = { ...selected.overrides };
         const memberModels = { ...ov.memberModels };
-        if (patch.work === null) delete memberModels[assistantId];
-        else if (patch.work) memberModels[assistantId] = { work: patch.work };
+        if (patch.model === null) delete memberModels[assistantId];
+        else if (patch.model) memberModels[assistantId] = { model: patch.model };
         if (Object.keys(memberModels).length) ov.memberModels = memberModels;
         else delete ov.memberModels;
         selected.overrides = ov;
@@ -6197,12 +6799,9 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         emitGroup(selected.id);
         return clone(selected);
       }
-      const models = { ...group.memberModels?.[assistantId] };
-      if (patch.work === null) delete models.work;
-      else if (patch.work) models.work = patch.work;
       const memberModels = { ...group.memberModels };
-      if (models.work) memberModels[assistantId] = { work: models.work };
-      else delete memberModels[assistantId];
+      if (patch.model === null) delete memberModels[assistantId];
+      else if (patch.model) memberModels[assistantId] = { model: patch.model };
       group.memberModels = memberModels;
       for (const topic of db.groups.filter((g) => g.parentId === group.id)) {
         topic.memberModels = { ...group.memberModels, ...topic.overrides?.memberModels };
@@ -6219,17 +6818,18 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       // 群归档，话题跟着归档：每个话题各发一个 group_removed
       for (const id of topics) emit({ type: "group_removed", id });
     },
-    groupItems: async (groupId, before, limit = 50): Promise<GroupItemsPage> => {
-      const all = db.groupItems[groupId] ?? [];
-      const found = before ? all.findIndex((item) => item.id === before) : all.length;
-      const end = found === -1 ? all.length : found;
-      const start = Math.max(0, end - limit);
+    groupItems: async (groupId, query): Promise<GroupItemsPage> => {
+      const { slice, hasMore, hasMoreAfter } = mockSlice(db.groupItems[groupId] ?? [], query);
+      const pageIds = new Set(slice.map((item) => item.id));
+      const starredIds = stars.filter((s) => s.conversation.kind === "group" && s.conversation.id === groupId && pageIds.has(s.itemId)).map((s) => s.itemId);
       return {
-        items: clone(all.slice(start, end)),
+        items: clone(slice),
         approvals: clone(Object.values(db.approvals).filter((a) => a.groupId === groupId)),
         jobs: clone(Object.values(db.jobs).filter((j) => j.groupId === groupId)),
         cards: clone(Object.values(db.cards).filter((card) => card.groupId === groupId)),
-        hasMore: start > 0,
+        hasMore,
+        ...(hasMoreAfter !== undefined ? { hasMoreAfter } : {}),
+        ...(starredIds.length ? { starredIds } : {}),
       };
     },
     exportGroup: async (groupId) => {
@@ -6638,6 +7238,105 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       d.status = "dismissed";
       emit({ type: "draft", draft: clone(d) });
     },
+    webhooks: async () => {
+      const pendingByAssistant: Record<string, number> = {};
+      for (const item of mockWebhooks) {
+        pendingByAssistant[item.assistantId] = (pendingByAssistant[item.assistantId] ?? 0) + item.pendingRuns;
+      }
+      for (const id of Object.keys(mockWebhookAssistantLimits)) {
+        pendingByAssistant[id] = pendingByAssistant[id] ?? 0;
+      }
+      return {
+        webhooks: clone(mockWebhooks),
+        attempts: clone(mockWebhookAttempts),
+        assistantLimits: clone(mockWebhookAssistantLimits),
+        assistantPendingRuns: pendingByAssistant,
+        defaultAssistantMaxPendingRuns: 3,
+        baseUrl: "http://127.0.0.1:30148",
+        maxBodyBytes: 256 * 1024,
+        rateLimit: 10,
+      };
+    },
+    createWebhook: async (body) => {
+      const secret = `whsec_${uid("demo")}`;
+      const webhook: WebhookView = {
+        id: uid("wb-"),
+        endpointId: `wh_${uid("demo")}`,
+        name: body.name,
+        assistantId: body.assistantId,
+        instruction: body.instruction ?? "",
+        delivery: body.delivery ?? "job",
+        ...(body.groupId ? { groupId: body.groupId } : {}),
+        ...(body.topicId ? { topicId: body.topicId } : {}),
+        auth: body.auth ?? "bearer",
+        enabled: body.enabled ?? true,
+        ...(body.eventTypes?.length ? { eventTypes: body.eventTypes } : {}),
+        ...(body.payloadFilter ? { payloadFilter: body.payloadFilter } : {}),
+        ...(body.maxPendingRuns ? { maxPendingRuns: body.maxPendingRuns } : {}),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        deliveryCount: 0,
+        secretMasked: `whsec_••••${secret.slice(-4)}`,
+        endpointPath: "",
+        pendingRuns: 0,
+      };
+      webhook.endpointPath = `/api/webhooks/in/${webhook.endpointId}`;
+      mockWebhooks.push(webhook);
+      emit({ type: "webhooks" });
+      return demoCredential(webhook, secret);
+    },
+    patchWebhook: async (id, patch) => {
+      const webhook = mockWebhooks.find((item) => item.id === id);
+      if (!webhook) throw new ApiError(404, "没有这条 Webhook");
+      const authChanged = patch.auth !== undefined && patch.auth !== webhook.auth;
+      Object.assign(webhook, patch, { updatedAt: new Date().toISOString() });
+      if (patch.delivery === "job") {
+        delete webhook.groupId;
+        delete webhook.topicId;
+      }
+      let credential: WebhookCredential | undefined;
+      if (authChanged) {
+        const secret = `whsec_${uid("rotated")}`;
+        webhook.secretMasked = `whsec_••••${secret.slice(-4)}`;
+        credential = demoCredential(webhook, secret);
+      }
+      emit({ type: "webhooks" });
+      return { webhook: clone(webhook), ...(credential ? { credential } : {}) };
+    },
+    deleteWebhook: async (id) => {
+      const index = mockWebhooks.findIndex((item) => item.id === id);
+      if (index >= 0) mockWebhooks.splice(index, 1);
+      emit({ type: "webhooks" });
+    },
+    rotateWebhookSecret: async (id) => {
+      const webhook = mockWebhooks.find((item) => item.id === id);
+      if (!webhook) throw new ApiError(404, "没有这条 Webhook");
+      const secret = `whsec_${uid("rotated")}`;
+      webhook.secretMasked = `whsec_••••${secret.slice(-4)}`;
+      emit({ type: "webhooks" });
+      return demoCredential(webhook, secret);
+    },
+    testWebhook: async () => {
+      emit({ type: "webhooks" });
+      return { runId: uid("t-") };
+    },
+    patchWebhookAssistantLimit: async (assistantId, maxPendingRuns) => {
+      if (maxPendingRuns === null || maxPendingRuns === 3) {
+        delete mockWebhookAssistantLimits[assistantId];
+      } else {
+        mockWebhookAssistantLimits[assistantId] = maxPendingRuns;
+      }
+      const pendingRuns = mockWebhooks
+        .filter((item) => item.assistantId === assistantId)
+        .reduce((sum, item) => sum + item.pendingRuns, 0);
+      emit({ type: "webhooks" });
+      return {
+        assistantId,
+        maxPendingRuns: mockWebhookAssistantLimits[assistantId] ?? 3,
+        customized: Object.prototype.hasOwnProperty.call(mockWebhookAssistantLimits, assistantId),
+        pendingRuns,
+      };
+    },
     createRoutine: async (body) => {
       const r: Routine = {
         ...body,
@@ -6673,7 +7372,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         const group = db.groups.find((item) => item.id === r.groupId);
         if (!group) throw new Error("群不存在");
         if (group.closedAt) throw new ApiError(400, "话题已关闭");
-        const item: GroupItem = { kind: "note", icon: "routine", id: uid("g-"), at: time, speaker: group.ownerId, text: `定时任务「${r.name}」已到执行时间` };
+        const item: GroupItem = { kind: "note", icon: "routine", id: uid("g-"), at: time, speaker: group.ownerId, text: `定时任务「${r.name}」开始本次运行` };
         (db.groupItems[group.id] ??= []).push(item);
         r.runs = [{ at: time, status: "handed" as const }, ...r.runs].slice(0, 20);
         emit({ type: "group-item", groupId: group.id, item });
@@ -6776,6 +7475,102 @@ export function createMock(scene: SceneId = "s1"): HobApi {
       ] : path === "src/checks" ? [file("src/checks/logs.ts")] : [];
       const directoryCount = files.filter((entry) => entry.type === "directory").length;
       return { files, total: files.length, directoryCount, fileCount: files.length - directoryCount };
+    },
+    setJobKeepWork: async (jobId, keepWork) => {
+      const job = db.jobs[jobId];
+      if (!job) throw new ApiError(404, "任务不存在");
+      if (keepWork && job.workCleaned) throw new ApiError(400, "这个任务的工作目录已经清理过了。");
+      const next = { ...job };
+      if (keepWork) next.keepWork = true;
+      else delete next.keepWork;
+      db.jobs[jobId] = next;
+      emit({ type: "job", job: clone(next) });
+      return { job: clone(next) };
+    },
+    storage: async () => ({
+      stats: {
+        computedAt: minsAgo(3),
+        diskTotalBytes: 256 * 1024 * 1024 * 1024,
+        diskFreeBytes: 118 * 1024 * 1024 * 1024,
+        categories: [
+          { key: "conversations", bytes: 86 * 1024 * 1024, autoClean: false },
+          { key: "knowledge", bytes: 410 * 1024 * 1024, autoClean: false },
+          { key: "avatars", bytes: 18 * 1024 * 1024, autoClean: false },
+          { key: "skills", bytes: 12 * 1024 * 1024, autoClean: false },
+          { key: "apps", bytes: 320 * 1024 * 1024, autoClean: false },
+          { key: "settings", bytes: 24 * 1024 * 1024, autoClean: false },
+          { key: "assistantWork", bytes: 1.8 * 1024 * 1024 * 1024, autoClean: false },
+          { key: "jobWork", bytes: 4.2 * 1024 * 1024 * 1024, autoClean: true },
+          { key: "cache", bytes: 640 * 1024 * 1024, autoClean: true },
+          { key: "backups", bytes: 180 * 1024 * 1024, autoClean: true },
+          { key: "other", bytes: 41 * 1024 * 1024, autoClean: false },
+        ],
+        lastCleanup: {
+          at: at(0, 9, 0),
+          trigger: "auto",
+          jobsCleaned: 2,
+          jobBytesFreed: 520 * 1024 * 1024,
+          cacheEntriesRemoved: 1,
+          cacheBytesFreed: 48 * 1024 * 1024,
+          backupsRemoved: 0,
+          backupBytesFreed: 0,
+          totalBytesFreed: 568 * 1024 * 1024,
+        },
+      } satisfies StorageStats,
+      refreshing: false,
+    }),
+    refreshStorage: async () => ({
+      stats: {
+        computedAt: new Date().toISOString(),
+        diskTotalBytes: 256 * 1024 * 1024 * 1024,
+        diskFreeBytes: 118 * 1024 * 1024 * 1024,
+        categories: [
+          { key: "conversations", bytes: 86 * 1024 * 1024, autoClean: false },
+          { key: "knowledge", bytes: 410 * 1024 * 1024, autoClean: false },
+          { key: "avatars", bytes: 18 * 1024 * 1024, autoClean: false },
+          { key: "skills", bytes: 12 * 1024 * 1024, autoClean: false },
+          { key: "apps", bytes: 320 * 1024 * 1024, autoClean: false },
+          { key: "settings", bytes: 24 * 1024 * 1024, autoClean: false },
+          { key: "assistantWork", bytes: 1.8 * 1024 * 1024 * 1024, autoClean: false },
+          { key: "jobWork", bytes: 4.2 * 1024 * 1024 * 1024, autoClean: true },
+          { key: "cache", bytes: 640 * 1024 * 1024, autoClean: true },
+          { key: "backups", bytes: 180 * 1024 * 1024, autoClean: true },
+          { key: "other", bytes: 41 * 1024 * 1024, autoClean: false },
+        ],
+      } satisfies StorageStats,
+    }),
+    runCleanup: async () => {
+      const result: CleanupRunResult = {
+        at: new Date().toISOString(),
+        trigger: "manual",
+        jobsCleaned: 3,
+        jobBytesFreed: 1.4 * 1024 * 1024 * 1024,
+        cacheEntriesRemoved: 2,
+        cacheBytesFreed: 140 * 1024 * 1024,
+        backupsRemoved: 1,
+        backupBytesFreed: 180 * 1024 * 1024,
+        totalBytesFreed: Math.round(1.72 * 1024 * 1024 * 1024),
+      };
+      const stats: StorageStats = {
+        computedAt: new Date().toISOString(),
+        diskTotalBytes: 256 * 1024 * 1024 * 1024,
+        diskFreeBytes: 120 * 1024 * 1024 * 1024,
+        categories: [
+          { key: "conversations", bytes: 86 * 1024 * 1024, autoClean: false },
+          { key: "knowledge", bytes: 410 * 1024 * 1024, autoClean: false },
+          { key: "avatars", bytes: 18 * 1024 * 1024, autoClean: false },
+          { key: "skills", bytes: 12 * 1024 * 1024, autoClean: false },
+          { key: "apps", bytes: 320 * 1024 * 1024, autoClean: false },
+          { key: "settings", bytes: 24 * 1024 * 1024, autoClean: false },
+          { key: "assistantWork", bytes: 1.8 * 1024 * 1024 * 1024, autoClean: false },
+          { key: "jobWork", bytes: 2.8 * 1024 * 1024 * 1024, autoClean: true },
+          { key: "cache", bytes: 500 * 1024 * 1024, autoClean: true },
+          { key: "backups", bytes: 0, autoClean: true },
+          { key: "other", bytes: 41 * 1024 * 1024, autoClean: false },
+        ],
+        lastCleanup: result,
+      };
+      return { result, stats };
     },
     push: async () => pushView(),
     subscribePush: async (subscription: PushSubscriptionJson, label: string) => {

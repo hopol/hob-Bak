@@ -32,9 +32,11 @@ import {
   type State,
 } from "../store.ts";
 import { cronText, fmtWhen } from "../util.ts";
+import { sideHiddenOf } from "../side-fit.ts";
 import { GroupCluster } from "./Groups.tsx";
 import { JOB_STATUS } from "./status-meta.tsx";
 import { exportConversationMarkdown } from "../download.ts";
+import { humanizeError } from "./ErrorState.tsx";
 
 export const CMDK_EVENT = "hob:open-cmdk";
 
@@ -85,7 +87,7 @@ function matchesWords(words: string[], label: string, keywords: string): boolean
 
 export function buildLocalPaletteItems(
   s: Pick<State, "assistants" | "assistantTopics" | "groups" | "jobs" | "routines" | "theme" | "page">
-    & Partial<Pick<State, "sel" | "gsel" | "tsel" | "groupPrefs" | "approvals" | "sideCollapsed" | "collapsed">>,
+    & Partial<Pick<State, "sel" | "gsel" | "tsel" | "groupPrefs" | "approvals" | "sideCollapsed" | "sideCrowded" | "sideOverride" | "collapsed">>,
   rawQuery: string,
 ): PaletteItem[] {
   const q = rawQuery.trim().toLocaleLowerCase();
@@ -277,7 +279,7 @@ export function buildLocalPaletteItems(
     ...(inChat ? [
       {
         id: "cmd:toggle-side",
-        label: s.sideCollapsed ? t("展开左栏") : t("收起左栏"),
+        label: sideHiddenOf({ sideCollapsed: Boolean(s.sideCollapsed), sideCrowded: Boolean(s.sideCrowded), sideOverride: Boolean(s.sideOverride) }) ? t("展开左栏") : t("收起左栏"),
         meta: mac ? "⌘\\" : "Ctrl \\",
         keywords: "sidebar left toggle collapse expand",
         icon: <span className="cmdk-ico"><Icon name="panel" size={15} style={{ transform: "scaleX(-1)" }} /></span>,
@@ -385,6 +387,7 @@ export function CommandPalette() {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [msgState, setMsgState] = useState<MessageSearchState | null>(null);
+  const [msgRetry, setMsgRetry] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const leave = useLeave(open, 165);
@@ -459,11 +462,11 @@ export function CommandPalette() {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [searchMessages, trimmed]);
+  }, [searchMessages, trimmed, msgRetry]);
 
   const localItems = useMemo(
     () => (leave.mounted ? buildLocalPaletteItems(s, query) : []),
-    [leave.mounted, s.assistants, s.assistantTopics, s.groups, s.groupPrefs, s.approvals, s.jobs, s.routines, s.theme, s.page, s.sel, s.gsel, s.sideCollapsed, s.collapsed, query],
+    [leave.mounted, s.assistants, s.assistantTopics, s.groups, s.groupPrefs, s.approvals, s.jobs, s.routines, s.theme, s.page, s.sel, s.gsel, s.sideCollapsed, s.sideCrowded, s.sideOverride, s.collapsed, query],
   );
 
   const messageItems = useMemo<PaletteItem[]>(() => {
@@ -624,7 +627,7 @@ export function CommandPalette() {
                     {currentMsg.loading
                       ? t("正在搜索消息…")
                       : currentMsg.error
-                        ? t("搜索失败：{error}", { error: currentMsg.error })
+                        ? <><span>{t("搜索失败：{error}", { error: humanizeError(currentMsg.error) })}</span> <button type="button" className="hob-btn hob-btn-sm" onClick={() => setMsgRetry((n) => n + 1)}>{t("重试")}</button></>
                         : t("没有找到包含「{query}」的消息", { query: trimmed })}
                   </div>
                 </>

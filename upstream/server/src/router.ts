@@ -1,8 +1,7 @@
 import { pluginCommandToolsForAssistant, pluginToolsForAssistant } from "./plugin-host.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { parseStreamingJson } from "@earendil-works/pi-ai/utils/json-parse";
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { newId } from "./ids.ts";
 import { placeFields, placeOf, samePlace, sessionKey } from "./place.ts";
@@ -51,12 +50,31 @@ import { pushAssistantTurnEnd, pushInteractiveCard } from "./push.ts";
 import { cardInteractive, cardSummary, cardTitle } from "./cards.ts";
 import { browserShellEnv, DesktopToolSession } from "./desktop-tools.ts";
 import { textOfContent } from "./transcript.ts";
-import { briefModelError } from "./text.ts";
+import { modelCallFailureText } from "./text.ts";
 import { mayBeNoReply, saysNoReply, stripNoReply } from "../../shared/no-reply.ts";
+import { createStreamRedactor, redactDeep, redactWebhookSecrets } from "../../shared/redact.ts";
 import { openHandedOverTopics, reactionsList, type AssistantState } from "./store.ts";
+import {
+  countAssistantMessagesInFile,
+  errorEcho,
+  EVENT_TYPE,
+  hasPossibleInterruptionFromTail,
+  ITEM_TYPE,
+  ITEM_UPDATE_TYPE,
+  readSessionHeadFromTail,
+  readSessionTailSliceFromEntries,
+  readSessionTailSliceFromFile,
+  readSessionWindowFromEntries,
+  readSessionWindowFromFile,
+  summarizeHeadFromEntryList,
+  TAIL_CHUNK_BYTES,
+  USER_TYPE,
+  walkSessionEntries,
+  type SessionHeadInfo,
+} from "./session-tail.ts";
 import { TOPIC_CLOSED } from "./groups.ts";
 import { assertAssistantTopic, TopicError } from "./assistant-topics.ts";
-import { generateFollowUpSuggestions, groupHistory, routerHistory } from "./follow-up.ts";
+import { generateFollowUpSuggestions, groupHistory, MAX_FOLLOW_UP_HISTORY_CHARS, routerHistory } from "./follow-up.ts";
 import { backgroundSettings } from "../../shared/background.ts";
 
 export const IDLE_COMPACTION_IDLE_MS = 6 * 60 * 60 * 1000;
@@ -67,15 +85,18 @@ const IDLE_COMPACTION_INTERVAL_MS = 10 * 60 * 1000;
  * 足够覆盖升级/部署/崩溃重启期间用户刚交代的长活，又避免把几小时或几天前已搁置的会话意外拉起。
  */
 export const INTERRUPTED_RESUME_WINDOW_MS = 60 * 60 * 1000;
+/** 启动 recover() 仅扫描最近 24 小时改过的会话（配合 state.inFlight 与 shutdown 列表）。 */
+const RECOVER_RECENT_WINDOW_MS = 24 * 3600 * 1000;
 
-export const ITEM_TYPE = "hob.item";
-export const ITEM_UPDATE_TYPE = "hob.item.update";
-export const USER_TYPE = "hob.user";
-export const EVENT_TYPE = "hob.event";
+export { EVENT_TYPE, ITEM_TYPE, ITEM_UPDATE_TYPE, USER_TYPE };
 /** 只给助手知道、不开一轮的事（用户直接对任务说的话）。 */
 const CONTEXT_TYPE = "hob.context";
 /** 内部重启恢复标记（不进上下文、不显示在界面），防止非续跑会话在多次重启时重复写提示行。 */
 const RESTART_TYPE = "hob.restart";
+/** 群成员会话回合来源标记（不进上下文、不显示在界面），供重启恢复准确还原 userInitiated / externalDriven。 */
+const TURN_ORIGIN_TYPE = "hob.turn_origin";
+/** 闲置整理失败标记（不进上下文、不显示在界面），防止同一轮同一模型每 10 分钟重复白试。 */
+const COMPACTION_FAILED_TYPE = "hob.compaction.failed";
 const SHUTDOWN_TURNS_FILE = "interrupted-turns.json";
 
 /** 执行成功后会通过 pi 的 terminate 直接结束本轮的工具（最后停在它们的 toolResult 属于正常结束）。 */
@@ -84,6 +105,7 @@ const TERMINATING_TOOLS = new Set([
   "ask_user",
   "login",
   "fill_new_password",
+  "request_secret",
   "send_card",
   "message_assistant",
   "message_group",
@@ -130,6 +152,10 @@ export interface EventDetails {
   workDone?: boolean;
   /** 本轮是否由用户主动触发（发消息、插话、答复审批/交互卡、直接交回） */
   userInitiated?: boolean;
+  /** 本轮是否包含外部/Webhook 触发内容（禁止读取密钥或篡改 Webhook） */
+  externalDriven?: boolean;
+  /** 触发或回流自哪条 Webhook（自动等价 externalDriven） */
+  webhookId?: string;
   /** 本轮是否需要越过“仍有在跑任务/转交”抑制（如任务失败/受阻、转交中断） */
   urgent?: boolean;
   /** 主动看一眼的事实清单 */
@@ -144,16 +170,15 @@ export interface TurnOutcome {
   dispatched: boolean;
   silent: boolean;
   userInitiated: boolean;
+  externalDriven: boolean;
   bypassBusy: boolean;
   delegation: boolean;
 }
 
-const ACTIVE_JOB_STATUSES = new Set<JobStatus>(["running", "queued", "waiting"]);
-
 /** 成功调用这些工具代表把活继续交出去异步执行，本轮收尾不推过渡语。 */
 const DISPATCH_TOOLS = new Set(["start_job", "message_assistant", "message_group", "open_topic", "hand_back", "reply_job"]);
 /** 这些工具在出审批/登录卡并结束本轮时已独立推送专用通知，本轮收尾不再重复推。 */
-const APPROVAL_TOOLS = new Set(["ask_user", "login", "fill_new_password"]);
+const APPROVAL_TOOLS = new Set(["ask_user", "login", "fill_new_password", "request_secret"]);
 
 interface PendingEvent {
   text: string;
@@ -184,7 +209,7 @@ async function eventContent(text: string, files: string[] | undefined, model: Ag
  * 群里给做事、沟通和管理本群规则、定时、技能的工具；页面按助手存，进群要另做。
  */
 const GROUP_TOOL_NAMES = new Set([
-  "read", "bash", "edit", "write", "search_history", "search_plugins", "check_job", "start_job", "reply_job", "stop_job", "ask_user", "send_card", "send_file", "react", "save_skill", "review_job", "set_rule", "remove_rule", "create_routine", "update_routine", "delete_routine", "delete_skill", "update_todos", "start_app", "stop_app", "show_app", "delete_app",
+  "read", "bash", "edit", "write", "search_history", "search_plugins", "check_job", "start_job", "reply_job", "stop_job", "ask_user", "send_card", "send_file", "react", "save_skill", "review_job", "set_rule", "remove_rule", "create_routine", "update_routine", "delete_routine", "show_webhook", "create_webhook", "update_webhook", "delete_webhook", "delete_skill", "update_todos", "start_app", "stop_app", "show_app", "delete_app",
   "find_knowledge", "search_knowledge", "web_search", "web_fetch", "generate_image", "login", "fill_new_password",
   "open_topic", "close_topic", "report_back",
 ]);
@@ -222,7 +247,7 @@ interface RouterState {
   /** 这次思考到目前为止的原文：只用来取最后一段给状态行 */
   thinkingText?: string;
   /** 正在流式的助手消息：条目 id 和 GET /items 推导出来的一致；shown 表示已经在对话里露过面 */
-  streaming?: { itemId: string; shown: boolean; text?: string };
+  streaming?: { itemId: string; shown: boolean; text?: string; redactor: ReturnType<typeof createStreamRedactor> };
   /** 事件那一轮（到用户消息为止）：文字照常边写边出，回了 NO_REPLY 的那一段整段收起 */
   eventTurn?: boolean;
   /** 这一轮最后一次有动静的时间，看门狗用它判断“没响应” */
@@ -233,11 +258,15 @@ interface RouterState {
   compactionPromise?: Promise<void>;
   /** 最近一次成功整理对应的回合结束时间；真实会话重启后由 compaction 条目判断 */
   compactedTurnAt?: number;
+  /** 最近一次失败的闲置整理（同一轮、同一模型不反复重试） */
+  compactionFailed?: { turnAt: number; model?: string; reason: string };
   stallTimer?: NodeJS.Timeout;
   /** 这一轮已经被叫停（没响应，或用户按了停止）：之后的报错不再写「没能回复」 */
   stalled: boolean;
   /** 这一轮最后一条模型回复是出错（连重试也放弃了）：这一轮收尾时写成一行给用户看 */
   turnError?: string;
+  /** 这一轮出错时用的模型显示名 */
+  turnErrorModel?: string;
   /** 这一轮最后一条可见回复，用于完成通知正文 */
   turnLastText?: string;
   /** 这一轮最后一段以 NO_REPLY 收尾：助手决定不出声，没有新内容给用户看，不推「做完了」 */
@@ -255,6 +284,8 @@ interface RouterState {
   turnWorkDone: boolean;
   /** 本轮是否由用户主动触发（或中途被用户插话） */
   turnUserInitiated: boolean;
+  /** 本轮是否混入了外部/Webhook 事件（一旦为 true，整轮结束前不可清除，即便同队列合并或被插话） */
+  turnExternalDriven: boolean;
   /** 本轮是否可跳过“仍有其他在跑任务/转交”抑制（用户主动、失败/受阻任务回流、定时汇报） */
   turnBypassBusy: boolean;
   turnDelegation: boolean;
@@ -304,6 +335,9 @@ interface RouterState {
   pendingMemoryUsers?: Array<{ promptText: string; text?: string }>;
   /** 会话压缩代数（用于单聊记忆 sessionId：hob:dm:<aid>:e<N>） */
   compactEpoch: number;
+  /** 已知已统计的条目数和 assistant 消息数（增量维护，避免每次从头扫 getEntries） */
+  knownEntryCount?: number;
+  knownAssistantCount?: number;
 }
 
 function readEntries(file: string): SessionEntry[] {
@@ -335,6 +369,7 @@ interface InterruptedInspection {
   interruptedReason?: InterruptedReason;
   interruptedToolNames: string[];
   eventDetails?: EventDetails;
+  turnOrigin: { userInitiated: boolean; externalDriven: boolean };
   undeliveredUser?: UndeliveredUser;
   lastUserMessageAt?: number;
   alreadyNoted: boolean;
@@ -345,6 +380,8 @@ interface ShutdownTurnRecord {
   assistantId: string;
   place: Place;
   stoppedAt: string;
+  userInitiated?: boolean;
+  externalDriven?: boolean;
 }
 
 interface ResumeTask {
@@ -353,7 +390,7 @@ interface ResumeTask {
   place: Place;
   file: string;
   inspection: InterruptedInspection;
-  token: { assistantId: string; place: Place; cancelled: boolean };
+  token: { assistantId: string; place: Place; cancelled: boolean; userInitiated?: boolean; externalDriven?: boolean };
 }
 
 function danglingToolCallResultText(toolName: string): string {
@@ -368,6 +405,62 @@ function parseEntryTimestamp(iso: unknown, fallbackMs?: unknown): number | undef
   }
   if (typeof fallbackMs === "number" && Number.isFinite(fallbackMs) && fallbackMs > 0) return fallbackMs;
   return undefined;
+}
+
+const IDLE_TAIL_WINDOWS = [64 * 1024, 512 * 1024, 4 * 1024 * 1024];
+
+function entryUsageTokens(usage: unknown): number {
+  if (!usage || typeof usage !== "object") return 0;
+  const u = usage as { totalTokens?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+  return u.totalTokens || (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+}
+
+/**
+ * 打开会话前从文件末尾快速判断该会话是否可能满足闲置压缩条件（距最后一条助手消息 >= 6h、
+ * 之后没有紧跟着压缩条目、且最后一次有效模型调用的 token 数超过阈值）。
+ */
+function needsIdleCompactionFromTail(file: string, now: number): boolean {
+  const stat = statSync(file, { throwIfNoEntry: false });
+  if (!stat || stat.size === 0 || now - stat.mtimeMs < IDLE_COMPACTION_IDLE_MS) return false;
+  for (const windowBytes of IDLE_TAIL_WINDOWS) {
+    const start = Math.max(0, stat.size - windowBytes);
+    const len = stat.size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(file, "r");
+    try {
+      readSync(fd, buf, 0, len, start);
+    } finally {
+      closeSync(fd);
+    }
+    const lines = buf.toString("utf8").split("\n");
+    const firstComplete = start > 0 ? 1 : 0;
+    let sawAssistantAt: number | undefined;
+    for (let i = lines.length - 1; i >= firstComplete; i--) {
+      const line = lines[i]!.trim();
+      if (!line) continue;
+      let entry: { type?: string; timestamp?: string; message?: { role?: string; timestamp?: number; stopReason?: string; usage?: unknown } };
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (entry.type === "compaction") {
+        // 压缩条目之后没有任何有效助手用量，说明不需要再压缩
+        return false;
+      }
+      if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+      if (sawAssistantAt === undefined) {
+        const endedAt = parseEntryTimestamp(entry.timestamp, entry.message.timestamp);
+        if (endedAt === undefined || now - endedAt < IDLE_COMPACTION_IDLE_MS) return false;
+        sawAssistantAt = endedAt;
+      }
+      if (entry.message.stopReason === "aborted" || entry.message.stopReason === "error") continue;
+      const tokens = entryUsageTokens(entry.message.usage);
+      if (tokens > 0) return tokens > IDLE_COMPACTION_TOKEN_THRESHOLD;
+    }
+    if (start === 0) return false;
+  }
+  return true;
 }
 
 function openExistingSessionManager(file: string, cwd: string): SessionManager | undefined {
@@ -393,6 +486,7 @@ function inspectInterruptedSession(
   branch: SessionEntry[],
   projectionEntries: ProjectedSessionEntry[],
   fromShutdown: boolean,
+  options: { isGroup?: boolean; shutdownRecord?: ShutdownTurnRecord } = {},
 ): InterruptedInspection {
   let lastUserMessageAt: number | undefined;
   for (const entry of branch) {
@@ -511,8 +605,125 @@ function inspectInterruptedSession(
     }
   }
 
+  const hasInterruptedExistingTurn = Boolean(interruptedReason);
   if (!interruptedReason && (undeliveredUser || fromShutdown)) {
     interruptedReason = undeliveredUser ? "user_message" : "shutdown";
+  }
+
+  if (undeliveredUser && !hasInterruptedExistingTurn && !fromShutdown) {
+    // 待续跑的是已结束回合之后的独立新用户消息，跳过旧已完成回合回溯，避免被上轮 Webhook 误降权
+    return {
+      danglingTools,
+      interruptedReason,
+      interruptedToolNames,
+      eventDetails,
+      turnOrigin: { userInitiated: true, externalDriven: false },
+      undeliveredUser,
+      lastUserMessageAt,
+      alreadyNoted,
+      alreadyDeclinedResume,
+    };
+  }
+
+  // 向上回溯至最近一条回合边界（用户消息或 EVENT_TYPE），还原被打断回合的真实来源（防重启洗白 externalDriven / 非用户事件）
+  const branchIndexById = new Map<string, number>();
+  for (let i = 0; i < branch.length; i += 1) {
+    branchIndexById.set(branch[i]!.id, i);
+  }
+  const groupOriginBefore = (entryId: string): { userInitiated: boolean; externalDriven: boolean } | undefined => {
+    const idx = branchIndexById.get(entryId);
+    if (idx === undefined) return undefined;
+    for (let j = idx - 1; j >= 0; j -= 1) {
+      const prev = branch[j]!;
+      if (prev.type === "custom" && prev.customType === TURN_ORIGIN_TYPE) {
+        const data = prev.data as { userInitiated?: boolean; externalDriven?: boolean } | undefined;
+        return { userInitiated: Boolean(data?.userInitiated), externalDriven: Boolean(data?.externalDriven) };
+      }
+      if (
+        prev.type === "message" ||
+        prev.type === "custom_message" ||
+        prev.type === "compaction" ||
+        prev.type === "branch_summary"
+      ) {
+        break;
+      }
+    }
+    return undefined;
+  };
+
+  let sawTrigger = false;
+  let sawUserTrigger = false;
+  let eventUserInitiated = false;
+  let eventExternalDriven = false;
+  let latestEventDetails: EventDetails | undefined;
+  let pendingToolResultsAfterTrigger: Array<{ toolName: string; isError?: boolean }> = [];
+
+  for (let i = lastTurnIdx; i >= 0; i -= 1) {
+    const proj = projectionEntries[i]!;
+    if (proj.messages.some((msg) => msg.role === "compactionSummary" || msg.role === "branchSummary")) break;
+    const src = proj.sourceEntry;
+    if (src.type === "custom_message" && src.customType === EVENT_TYPE) {
+      const details = src.details as EventDetails | undefined;
+      if (!latestEventDetails) latestEventDetails = details;
+      sawTrigger = true;
+      if (details?.externalDriven || details?.webhookId) eventExternalDriven = true;
+      if (details?.userInitiated) eventUserInitiated = true;
+      pendingToolResultsAfterTrigger = [];
+      continue;
+    }
+    if (src.type === "message" && src.message.role === "user") {
+      if (options.isGroup) {
+        const recorded = groupOriginBefore(src.id);
+        if (recorded) {
+          if (recorded.userInitiated) sawUserTrigger = true;
+          if (recorded.externalDriven) eventExternalDriven = true;
+        } else {
+          const text = messageText(src.message.content);
+          if (text.includes("[hob-event]")) {
+            if (/Webhook/i.test(text)) eventExternalDriven = true;
+          } else {
+            sawUserTrigger = true;
+          }
+        }
+      } else {
+        sawUserTrigger = true;
+      }
+      sawTrigger = true;
+      pendingToolResultsAfterTrigger = [];
+      continue;
+    }
+    if (src.type === "message" && src.message.role === "toolResult") {
+      if (sawTrigger) {
+        pendingToolResultsAfterTrigger.push({ toolName: src.message.toolName, isError: src.message.isError });
+      }
+      continue;
+    }
+    if (src.type === "message" && src.message.role === "assistant") {
+      if (!sawTrigger) continue;
+      const blocks = Array.isArray(src.message.content) ? src.message.content : [];
+      const hasToolCalls = blocks.some((part) => part && typeof part === "object" && part.type === "toolCall");
+      if (!hasToolCalls) break;
+      const terminatedPreviousTurn =
+        pendingToolResultsAfterTrigger.length > 0 &&
+        pendingToolResultsAfterTrigger.every((res) => TERMINATING_TOOLS.has(res.toolName) && !res.isError);
+      if (terminatedPreviousTurn) break;
+      if (pendingToolResultsAfterTrigger.length === 0 && (src.message.stopReason === "error" || src.message.stopReason === "aborted")) {
+        break;
+      }
+    }
+  }
+
+  if (!eventDetails && latestEventDetails) eventDetails = latestEventDetails;
+  const externalDriven = Boolean(eventExternalDriven || options.shutdownRecord?.externalDriven);
+  let userInitiated = false;
+  if (!externalDriven) {
+    if (undeliveredUser) {
+      userInitiated = true;
+    } else if (sawTrigger) {
+      userInitiated = (sawUserTrigger || eventUserInitiated) && options.shutdownRecord?.userInitiated !== false;
+    } else if (options.shutdownRecord) {
+      userInitiated = Boolean(options.shutdownRecord.userInitiated);
+    }
   }
 
   return {
@@ -520,6 +731,7 @@ function inspectInterruptedSession(
     interruptedReason,
     interruptedToolNames,
     eventDetails,
+    turnOrigin: { userInitiated, externalDriven },
     undeliveredUser,
     lastUserMessageAt,
     alreadyNoted,
@@ -541,15 +753,6 @@ function buildResumePrompt(inspection: InterruptedInspection): string {
     default:
       return "Hob 刚刚重启，你上一轮在回复用户消息时被打断。请结合上面的上下文，接着把用户交代的事做完。";
   }
-}
-
-/**
- * 有的服务商出错时把报错原文写进回复内容（如「API Error: Connection dropped」）：这条不是助手说的话，
- * 只留「回复失败」那行。断流前已经写出来的正文照常保留。
- */
-function errorEcho(message: { stopReason?: string; errorMessage?: string; content: unknown }): boolean {
-  const error = message.errorMessage?.trim();
-  return (message.stopReason === "error" || message.stopReason === "aborted") && !!error && messageText(message.content).includes(error);
 }
 
 function messageText(content: unknown): string {
@@ -585,115 +788,52 @@ function callSubject(name: string, args: unknown, memory: MemoryRegistry = memor
   return `${name}:${object === undefined ? "" : String(object)}`;
 }
 
-/**
- * 事件那一轮（一条 [hob-event] 到下一个用户消息或下一条事件）里回了 NO_REPLY 的那几段：整段不给用户看，
- * 别的段落照常显示（实时那边边写边出，刷新后要一致）。按助手消息的序号（对话条目的 a-N）返回要收起来的那些。
- * 卡片、文件、图片不受影响：它们不是这段文字。
- */
-function silentEventTexts(entries: SessionEntry[]): Set<number> {
-  const hidden = new Set<number>();
-  let assistantIndex = 0;
-  let inEvent = false;
-  for (const entry of entries) {
-    // 用户那一轮从模型真正读到用户消息算起（和实时那边 message_start 一致）；hob.user 条目在用户按发送时
-    // 就写了，事件那一轮还没跑完时它会夹在这一轮中间，不能拿它当分界
-    if (entry.type === "message" && entry.message.role === "user") {
-      inEvent = false;
-      continue;
-    }
-    if (entry.type === "custom_message" && entry.customType === EVENT_TYPE) {
-      inEvent = true;
-      continue;
-    }
-    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-    assistantIndex += 1;
-    if (inEvent && !errorEcho(entry.message) && saysNoReply(messageText(entry.message.content))) hidden.add(assistantIndex);
-  }
-  return hidden;
-}
-
-/**
- * 从会话条目按顺序推导对话条目：用户消息来自 hob.user 自定义条目（不走 pi 的 user 消息，
- * 事件消息也是 user 角色但不该出气泡），助手文本来自 assistant 消息，卡片来自 hob.item。
- *
- * 事件之后的第一条标 lead（新一轮回复，前端拉开间距）；事件带 cont 表示任务的图片已经先开了这一组，回复接着图片走。
- * 返回值里的 lead 是“下一条该不该标”，实时推送的条目用它，和刷新后推导的一致。
- */
-function walk(entries: SessionEntry[]): { items: Item[]; lead: boolean } {
-  const items: Item[] = [];
-  const silent = silentEventTexts(entries);
-  let assistantIndex = 0;
-  let routine: EventDetails["routine"];
-  let lead = false;
-  const push = (item: Item) => {
-    items.push(lead ? { ...item, lead: true } : item);
-    lead = false;
-  };
-  for (const entry of entries) {
-    if (entry.type === "custom" && entry.customType === USER_TYPE) {
-      const data = (entry.data ?? {}) as { text?: string; quote?: { itemId: string; text: string }; files?: string[]; from?: { assistantId: string; name: string; delegationId: string }; forwardedFrom?: { assistantId: string; itemId?: string } };
-      items.push({
-        kind: "user",
-        id: entry.id,
-        at: entry.timestamp,
-        text: data.text ?? "",
-        ...(data.quote ? { quote: data.quote } : {}),
-        ...(data.files?.length ? { files: data.files } : {}),
-        ...(data.from ? { from: data.from } : {}),
-        ...(data.forwardedFrom ? { forwardedFrom: data.forwardedFrom } : {}),
-      });
-      lead = false;
-      continue;
-    }
-    if (entry.type === "custom" && entry.customType === ITEM_TYPE) {
-      // 旧版本把别的助手的审批转述进主助手的对话（relay）；现在审批只在提问的助手那里，历史里的转述卡不再显示
-      if ((entry.data as { kind?: string; relay?: boolean } | undefined)?.relay) continue;
-      push({ ...(entry.data as object), id: entry.id, at: entry.timestamp } as Item);
-      continue;
-    }
-    if (entry.type === "custom" && entry.customType === ITEM_UPDATE_TYPE) {
-      const update = entry.data as { id: string; status: "done" | "failed"; path?: string; error?: string };
-      const index = items.findIndex((item) => item.id === update.id && item.kind === "image");
-      if (index !== -1) items[index] = { ...items[index], ...update } as Item;
-      continue;
-    }
-    if (entry.type === "custom_message" && entry.customType === EVENT_TYPE) {
-      const details = entry.details as EventDetails | undefined;
-      routine = details?.routine;
-      lead = !details?.cont;
-      continue;
-    }
-    // 定时任务那一轮一个字没出（只调工具或者回了 NO_REPLY）：「⏱ 名字」不能挂到用户下一轮的回复上
-    if (entry.type === "message" && entry.message.role === "user") {
-      routine = undefined;
-      continue;
-    }
-    if (entry.type === "message" && entry.message.role === "assistant") {
-      assistantIndex += 1;
-      if (silent.has(assistantIndex)) continue;
-      if (errorEcho(entry.message)) continue;
-      const text = stripNoReply(messageText(entry.message.content));
-      if (!text) continue;
-      push({
-        kind: "assistant",
-        id: `a-${assistantIndex}`,
-        at: entry.timestamp,
-        text,
-        ...(routine ? { routine } : {}),
-      });
-      routine = undefined;
-    }
-  }
-  return { items, lead };
-}
-
 export function deriveItems(entries: SessionEntry[]): Item[] {
-  return walk(entries).items;
+  return walkSessionEntries(entries).items;
+}
+
+/**
+ * 尾部条目缓存上限：只保留最近访问的 16 个会话、每个最多末尾 500 条可见条目。
+ * 按单条平均 ~1 KB 估算，缓存常驻内存控制在 10 MB 以内；被淘汰或翻到更早页时走尾部读取器。
+ */
+export const MAX_ITEM_CACHE_SESSIONS = 16;
+export const MAX_ITEM_CACHE_ITEMS = 500;
+const PENDING_IMAGE_NEEDLE = Buffer.from('"pending"');
+
+interface CachedTail {
+  manager?: SessionManager;
+  version: string;
+  items: Item[];
+  hasMoreBefore: boolean;
+  lead: boolean;
+  positions: Map<string, number>;
+  assistantTimes: string[];
+  last?: { text: string; at: Iso };
+}
+
+function hasPendingMarkerInTail(file: string): boolean {
+  const stat = statSync(file, { throwIfNoEntry: false });
+  if (!stat || stat.size === 0) return false;
+  const start = Math.max(0, stat.size - TAIL_CHUNK_BYTES);
+  const len = stat.size - start;
+  const buf = Buffer.allocUnsafe(len);
+  const fd = openSync(file, "r");
+  let readTotal = 0;
+  try {
+    while (readTotal < len) {
+      const n = readSync(fd, buf, readTotal, len - readTotal, start + readTotal);
+      if (n <= 0) break;
+      readTotal += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return buf.subarray(0, readTotal).includes(PENDING_IMAGE_NEEDLE);
 }
 
 export class RouterManager {
   private routers = new Map<string, RouterState>();
-  private itemCache = new Map<string, { manager?: SessionManager; version: string; result: ReturnType<typeof walk>; positions: Map<string, number>; assistantTimes: string[]; last?: { text: string; at: Iso } }>();
+  private itemCache = new Map<string, CachedTail>();
   private livePages = new Map<string, Map<string, { page: PageLive; timer?: NodeJS.Timeout; last: number }>>();
   private liveJson = new Map<string, string>();
   private idleCompactionTimer?: NodeJS.Timeout;
@@ -703,9 +843,10 @@ export class RouterManager {
   private idleChecked = new Map<string, number>();
   private disposed = false;
   /** 启动后正在排队的自动续跑会话（键 → 任务令牌，供 isBusy / waitIdle / cancelPendingResume 使用）。 */
-  private pendingResumes = new Map<string, { assistantId: string; place: Place; cancelled: boolean }>();
+  private pendingResumes = new Map<string, { assistantId: string; place: Place; cancelled: boolean; userInitiated?: boolean; externalDriven?: boolean }>();
   private resumeQueue: Promise<void> = Promise.resolve();
   private recoveringPromise?: Promise<void>;
+  private idleCompacting = false;
 
   private liveUpdate(assistantId: string, callId: string, args: Record<string, unknown>, flush = false, place?: Place): void {
     const key = sessionKey(assistantId, place);
@@ -751,16 +892,22 @@ export class RouterManager {
     this.idleCompactionTimer = setInterval(() => { void this.compactIdleSessions().catch((error) => console.error("闲置会话检查失败：", error)); }, IDLE_COMPACTION_INTERVAL_MS);
     this.idleCompactionTimer.unref?.();
     for (const assistant of runtime.store.assistants()) {
-      const files = [
-        runtime.store.routerFile(assistant.id),
-        ...runtime.store.assistantTopics(assistant.id).map((topic) => runtime.store.assistantTopicRouterFile(assistant.id, topic.id)),
+      const places: { place?: Place; file: string }[] = [
+        { file: runtime.store.routerFile(assistant.id) },
+        ...runtime.store.assistantTopics(assistant.id).map((topic) => ({
+          place: { topicId: topic.id },
+          file: runtime.store.assistantTopicRouterFile(assistant.id, topic.id),
+        })),
       ];
-      for (const file of files) {
-        if (!existsSync(file)) continue;
-        const pending = deriveItems(readEntries(file)).filter((item) => item.kind === "image" && item.status === "pending");
+      for (const { place, file } of places) {
+        if (!hasPendingMarkerInTail(file)) continue;
+        const pending = readSessionTailSliceFromFile(file, 100, 0).items.filter(
+          (item) => item.kind === "image" && item.status === "pending",
+        );
         if (!pending.length) continue;
         const manager = SessionManagerImpl.open(file, dirname(file), runtime.home);
         for (const item of pending) manager.appendCustomEntry(ITEM_UPDATE_TYPE, { id: item.id, status: "failed", error: "生成被中断" });
+        this.syncSessionHead(assistant.id, place);
       }
     }
     this.loadSuggestions();
@@ -795,41 +942,168 @@ export class RouterManager {
     return readEntries(this.sessionFile(assistantId, place));
   }
 
-  /** 读取某个助手（或助手话题）的完整派生日记条目，不分页。 */
+  /** 读取某个助手（或助手话题）的完整派生日记条目，不分页（不撑大有界缓存）。 */
   allItems(assistantId: string, place?: Place): Item[] {
-    return this.derived(assistantId, place).result.items;
+    const cached = this.tailCache(assistantId, place);
+    if (!cached.hasMoreBefore) return cached.items;
+    return walkSessionEntries(this.entries(assistantId, place)).items;
   }
 
-  private derived(assistantId: string, place?: Place) {
+  private cacheVersion(assistantId: string, place?: Place): { key: string; manager?: SessionManager; file: string; version: string; stat?: ReturnType<typeof statSync> } {
     const key = sessionKey(assistantId, place);
     const manager = this.routers.get(key)?.manager;
     const file = this.sessionFile(assistantId, place);
-    let version: string;
-    if (manager) version = String(manager.getEntryCount());
-    else {
-      try {
-        const stat = statSync(file);
-        version = `${stat.size}:${stat.mtimeMs}`;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        version = "missing";
+    if (manager) return { key, manager, file, version: String(manager.getEntryCount()) };
+    try {
+      const stat = statSync(file);
+      return { key, file, version: `${stat.size}:${stat.mtimeMs}`, stat };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return { key, file, version: "missing" };
+    }
+  }
+
+  private getCachedTailHit(key: string, manager: SessionManager | undefined, version: string): CachedTail | undefined {
+    const cached = this.itemCache.get(key);
+    if (!cached || cached.manager !== manager || cached.version !== version) return undefined;
+    // LRU 刷新：移到 Map 末尾
+    this.itemCache.delete(key);
+    this.itemCache.set(key, cached);
+    return cached;
+  }
+
+  private setCachedTail(key: string, next: CachedTail): void {
+    if (this.itemCache.has(key)) {
+      this.itemCache.delete(key);
+    } else if (this.itemCache.size >= MAX_ITEM_CACHE_SESSIONS) {
+      const oldest = this.itemCache.keys().next().value;
+      if (oldest !== undefined) this.itemCache.delete(oldest);
+    }
+    this.itemCache.set(key, next);
+  }
+
+  private getKnownAssistantCount(state: RouterState): number {
+    const manager = state.manager;
+    if (!manager) return 0;
+    const count = manager.getEntryCount();
+    if (state.knownEntryCount === count && state.knownAssistantCount !== undefined) {
+      return state.knownAssistantCount;
+    }
+    const entries = manager.getEntries();
+    let total: number;
+    if (state.knownEntryCount !== undefined && state.knownAssistantCount !== undefined && entries.length >= state.knownEntryCount) {
+      total = state.knownAssistantCount;
+      for (let i = state.knownEntryCount; i < entries.length; i += 1) {
+        const entry = entries[i]!;
+        if (entry.type === "message" && entry.message.role === "assistant") total += 1;
+      }
+    } else {
+      total = 0;
+      for (const entry of entries) {
+        if (entry.type === "message" && entry.message.role === "assistant") total += 1;
       }
     }
-    const cached = this.itemCache.get(key);
-    if (cached && cached.manager === manager && cached.version === version) return cached;
-    const result = walk(manager ? manager.getEntries() : readEntries(file));
+    state.knownEntryCount = count;
+    state.knownAssistantCount = total;
+    return total;
+  }
+
+  private ensureSessionHead(assistantId: string, place?: Place, needAssistantCount = false): SessionHeadInfo {
+    const file = this.sessionFile(assistantId, place);
+    const stat = statSync(file, { throwIfNoEntry: false });
+    const state = this.routers.get(sessionKey(assistantId, place));
+    if (state?.manager) {
+      const entries = state.manager.getEntries();
+      if (!stat || stat.size === 0) {
+        if (entries.length === 0) {
+          return { fileSize: 0, mtimeMs: 0, assistantCount: 0, recentAssistantTimes: [] };
+        }
+        return summarizeHeadFromEntryList(entries, 0, 0, this.getKnownAssistantCount(state));
+      }
+      if (!place?.groupId) {
+        const stored = this.stateOf(assistantId, place).head;
+        if (stored && stored.fileSize === stat.size && stored.mtimeMs === stat.mtimeMs) {
+          if (!needAssistantCount || stored.assistantCount !== undefined) return stored;
+        }
+      }
+      const assistantCount = this.getKnownAssistantCount(state);
+      const head = summarizeHeadFromEntryList(entries, stat.size, stat.mtimeMs, assistantCount);
+      if (!place?.groupId) this.saveStateOf(assistantId, { head }, place);
+      return head;
+    }
+    if (!stat || stat.size === 0) {
+      return { fileSize: 0, mtimeMs: 0, assistantCount: 0, recentAssistantTimes: [] };
+    }
+    if (!place?.groupId) {
+      const stored = this.stateOf(assistantId, place).head;
+      if (stored && stored.fileSize === stat.size && stored.mtimeMs === stat.mtimeMs) {
+        if (!needAssistantCount || stored.assistantCount !== undefined) return stored;
+        const assistantCount = countAssistantMessagesInFile(file);
+        const updated: SessionHeadInfo = { ...stored, assistantCount };
+        this.saveStateOf(assistantId, { head: updated }, place);
+        return updated;
+      }
+    }
+    const head = readSessionHeadFromTail(file, needAssistantCount);
+    if (!place?.groupId) {
+      this.saveStateOf(assistantId, { head }, place);
+    }
+    return head;
+  }
+
+  private syncSessionHead(assistantId: string, place?: Place, assistantDelta = 0): void {
+    if (place?.groupId) return;
+    const file = this.sessionFile(assistantId, place);
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (!stat || stat.size === 0) return;
+    const state = this.routers.get(sessionKey(assistantId, place));
+    if (state?.manager) {
+      const assistantCount = this.getKnownAssistantCount(state);
+      const head = summarizeHeadFromEntryList(state.manager.getEntries(), stat.size, stat.mtimeMs, assistantCount);
+      this.saveStateOf(assistantId, { head }, place);
+      return;
+    }
+    const prev = this.stateOf(assistantId, place).head;
+    const head = readSessionHeadFromTail(file, false);
+    if (head.assistantCount === undefined && prev?.assistantCount !== undefined && stat.size >= prev.fileSize) {
+      head.assistantCount = prev.assistantCount + assistantDelta;
+    }
+    this.saveStateOf(assistantId, { head }, place);
+  }
+
+  private tailCache(assistantId: string, place?: Place): CachedTail {
+    const { key, manager, file, version, stat } = this.cacheVersion(assistantId, place);
+    const hit = this.getCachedTailHit(key, manager, version);
+    if (hit) return hit;
+
+    let slice;
+    if (version === "missing" || (!manager && (!stat || stat.size === 0))) {
+      slice = { items: [] as Item[], hasMoreBefore: false, lead: false, assistantTimes: [] as Iso[] };
+    } else if (manager) {
+      slice = readSessionTailSliceFromEntries(manager.getEntries(), MAX_ITEM_CACHE_ITEMS);
+    } else {
+      const head = this.ensureSessionHead(assistantId, place, true);
+      slice = readSessionTailSliceFromFile(file, MAX_ITEM_CACHE_ITEMS, head.assistantCount ?? 0);
+    }
+
     const positions = new Map<string, number>();
-    const assistantTimes: string[] = [];
-    let last: { text: string; at: Iso } | undefined;
-    result.items.forEach((item, index) => {
-      positions.set(item.id, index);
-      if (item.kind === "assistant") assistantTimes.push(item.at);
-      if (item.kind === "assistant" || item.kind === "user" || item.kind === "note") last = { text: item.text, at: item.at };
-    });
-    assistantTimes.sort();
-    const next = { manager, version, result, positions, assistantTimes, last };
-    this.itemCache.set(key, next);
+    slice.items.forEach((item, index) => positions.set(item.id, index));
+    const next: CachedTail = {
+      manager,
+      version,
+      items: slice.items,
+      hasMoreBefore: slice.hasMoreBefore,
+      lead: slice.lead,
+      positions,
+      assistantTimes: slice.assistantTimes,
+      ...(slice.last ? { last: slice.last } : {}),
+    };
+    this.setCachedTail(key, next);
     return next;
+  }
+
+  private tailLead(assistantId: string, place?: Place): boolean {
+    return this.tailCache(assistantId, place).lead;
   }
 
   async ensure(assistantId: string, place?: Place): Promise<RouterState> {
@@ -840,38 +1114,51 @@ export class RouterManager {
       assertAssistantTopic(this.store, assistantId, normalized.topicId);
     }
     const key = sessionKey(assistantId, normalized);
-    let state = this.routers.get(key);
-    if (!state) {
-      state = {
-        key,
-        assistantId,
-        place: normalized,
-        running: 0,
-        lastEventAt: Date.now(),
-        stalled: false,
-        turnDispatched: false,
-        turnWorkDone: false,
-        turnUserInitiated: false,
-        turnBypassBusy: false,
-        turnDelegation: false,
-        compactEpoch: 0,
-      };
-      this.routers.set(key, state);
-    }
-    if (state.session) {
-      await this.compactIfIdle(state);
-      return state;
-    }
-    state.opening ??= this.openSession(state, assistant).catch((error: unknown) => {
-      state!.opening = undefined;
-      if (state!.desktop && !state!.session) {
-        void state!.desktop.dispose();
-        state!.desktop = undefined;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let state = this.routers.get(key);
+      if (state?.disposed) {
+        this.routers.delete(key);
+        state = undefined;
       }
-      throw error;
-    });
-    await state.opening;
-    return state;
+      if (!state) {
+        state = {
+          key,
+          assistantId,
+          place: normalized,
+          running: 0,
+          lastEventAt: Date.now(),
+          stalled: false,
+          turnDispatched: false,
+          turnWorkDone: false,
+          turnUserInitiated: false,
+          turnExternalDriven: false,
+          turnBypassBusy: false,
+          turnDelegation: false,
+          compactEpoch: 0,
+        };
+        this.routers.set(key, state);
+      }
+      if (state.session && state.manager) {
+        await this.compactIfIdle(state);
+        if (state.session && state.manager && this.routers.get(key) === state && !state.disposed) {
+          return state;
+        }
+        continue;
+      }
+      state.opening ??= this.openSession(state, assistant).catch((error: unknown) => {
+        state!.opening = undefined;
+        if (state!.desktop && !state!.session) {
+          void state!.desktop.dispose();
+          state!.desktop = undefined;
+        }
+        throw error;
+      });
+      await state.opening;
+      if (state.session && state.manager && this.routers.get(key) === state && !state.disposed) {
+        return state;
+      }
+    }
+    throw new Error(`无法打开会话：${key}`);
   }
 
   /** 这个会话的文件：群会话在 groups/<gid>/members/ 下，助手话题在 topics/<tid>/router.jsonl，单聊还是 router.jsonl。 */
@@ -890,12 +1177,38 @@ export class RouterManager {
     else this.store.saveState(assistantId, patch);
   }
 
+  private isInFlight(assistantId: string, place?: Place): boolean {
+    if (place?.groupId) return Boolean(this.store.groupState(place.groupId).inFlight?.[assistantId]);
+    return Boolean(this.stateOf(assistantId, place).inFlight);
+  }
+
+  private setInFlight(assistantId: string, place: Place | undefined, value: boolean): void {
+    if (place?.groupId) {
+      const current = this.store.groupState(place.groupId).inFlight ?? {};
+      if (Boolean(current[assistantId]) === value) return;
+      const next = { ...current };
+      if (value) next[assistantId] = true;
+      else delete next[assistantId];
+      this.store.saveGroupState(place.groupId, { inFlight: next });
+      return;
+    }
+    const current = Boolean(this.stateOf(assistantId, place).inFlight);
+    if (current === value) return;
+    this.saveStateOf(assistantId, { inFlight: value }, place);
+  }
+
+  private clearInFlightIfIdle(state: RouterState): void {
+    if (state.running === 0 && !state.pendingEvents?.length) {
+      this.setInFlight(state.assistantId, state.place, false);
+    }
+  }
+
   private emitItem(assistantId: string, item: Item, place?: Place): void {
-    this.bus.emit({ type: "item", assistantId, ...(place?.topicId ? { topicId: place.topicId } : {}), item });
+    this.bus.emit({ type: "item", assistantId, ...(place?.topicId ? { topicId: place.topicId } : {}), item: redactDeep(item) });
   }
 
   private emitDelta(assistantId: string, itemId: string, text: string, place?: Place): void {
-    this.bus.emit({ type: "delta", assistantId, ...(place?.topicId ? { topicId: place.topicId } : {}), itemId, text });
+    this.bus.emit({ type: "delta", assistantId, ...(place?.topicId ? { topicId: place.topicId } : {}), itemId, text: redactWebhookSecrets(text) });
   }
 
   private publishPlaceSummary(assistantId: string, place?: Place): void {
@@ -953,8 +1266,9 @@ export class RouterManager {
       }
     }
     const file = this.sessionFile(state.assistantId, place);
-    // 在调用 onSessionOpen / getCustomTools 之前先从既有会话文件恢复真实压缩代数
-    state.compactEpoch = countCompactions(readEntries(file));
+    // 在调用 onSessionOpen / getCustomTools 之前先从既有会话文件恢复真实压缩代数，并把这份 SessionManager 交给 pi.open 复用，避免同一文件读两遍
+    const existingManager = openExistingSessionManager(file, sessionCwd);
+    state.compactEpoch = existingManager ? countCompactions(existingManager.getEntries()) : 0;
     const memoryProvider = this.runtime.settings.memory().provider;
     state.memoryBoundCwd = workspacePrompt ? sessionCwd : undefined;
     const openMemoryCtx = this.memoryContext(state);
@@ -985,6 +1299,7 @@ export class RouterManager {
     const groupId = place.groupId;
     const opened = await this.runtime.pi.open({
       file,
+      ...(existingManager ? { sessionManager: existingManager } : {}),
       spillDir: groupId ? join(dirname(file), `${assistant.id}-spill`) : join(dirname(file), "spill"),
       turnProgressFact: {},
       cwd: sessionCwd,
@@ -995,7 +1310,7 @@ export class RouterManager {
           ...new Set([
             sessionCwd,
             ownWorkDir,
-            ...this.store.jobs().filter((job) => job.assistantId === assistant.id).map((job) => job.cwd ?? this.store.workDir(job.id)),
+            ...this.store.jobs().filter((job) => job.assistantId === assistant.id).map((job) => job.cwd ?? this.store.workDirPath(job.id, job.assistantId)),
           ]),
         ],
       },
@@ -1025,6 +1340,8 @@ export class RouterManager {
           thinkingChoice: this.runtime.settings.settings.models.thinkingChoice,
           abilities,
           knowledgeNames: state.knowledgeNames,
+          // 「## 应用」一节和 show_app 不填参数时列的是同一批
+          apps: this.runtime.apps.manageable(assistant.id),
           ...(group ? { group } : {}),
           ...(!group && place.topicId ? { topicId: place.topicId } : {}),
           ...(workspacePrompt ? { workspace: workspacePrompt } : {}),
@@ -1059,6 +1376,8 @@ export class RouterManager {
     state.manager = opened.manager;
     const existingEntries = opened.manager.getEntries();
     state.compactEpoch = countCompactions(existingEntries);
+    state.knownEntryCount = existingEntries.length;
+    state.knownAssistantCount = existingEntries.filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
     if (state.memoryBoot && hasTurnsSinceLastCompaction(existingEntries)) {
       state.memoryBoot.initialInjected = true;
     }
@@ -1234,9 +1553,15 @@ export class RouterManager {
         const assistant = this.store.assistant(state.assistantId);
         void this.note(state, "info", t("{assistant} 无响应，已停止，可重新发送", { assistant: assistant?.name ?? state.assistantId }));
       }
-      state.turnError = message.stopReason === "error" || (message.stopReason === "aborted" && !!message.errorMessage)
-        ? message.errorMessage ?? "模型服务出错"
-        : undefined;
+      const failed = message.stopReason === "error" || (message.stopReason === "aborted" && !!message.errorMessage);
+      state.turnError = failed ? message.errorMessage ?? "模型服务出错" : undefined;
+      if (failed) {
+        const sessionModel = state.session?.model;
+        const ref = sessionModel ? `${sessionModel.provider}/${sessionModel.id}` : message.provider && message.model ? `${message.provider}/${message.model}` : undefined;
+        state.turnErrorModel = (ref ? this.runtime.models.find(ref)?.name : undefined) ?? sessionModel?.name ?? (message.model || undefined);
+      } else {
+        state.turnErrorModel = undefined;
+      }
     }
     // 整轮结束（包括重试）：模型一直没答成就明说一句，用户和下一轮都看得到；
     // 答成了的这一轮，手上没活的待办在这里收起（出错的那一轮留到下一轮）
@@ -1279,11 +1604,18 @@ export class RouterManager {
     if (event.type === "compaction_start" && state.running > 0) this.setActivity(state, { state: "thinking", label: t("正在整理前面的对话…") });
     if (event.type === "compaction_end") {
       if (state.running > 0) this.setActivity(state, { state: "thinking", label: t("正在思考…") });
-      if (!event.aborted) void this.scheduleMemoryCompactionRefresh(state);
+      if (!event.aborted && event.errorMessage) {
+        if (event.reason !== "manual") console.error(`会话整理失败（${event.reason}）：${state.key} ${event.errorMessage}`);
+      } else if (!event.aborted) {
+        void this.scheduleMemoryCompactionRefresh(state);
+      }
     }
     if (event.type === "agent_end" || (event.type === "message_end" && event.message.role === "assistant" && ["error", "aborted"].includes(event.message.stopReason))) this.setActivity(state, null);
     // 一轮结束：有副作用的调用里没办成、后来也没办成的，各留一行提示
-    if (event.type === "agent_end") void this.flushTurnFailures(state).catch((error) => console.error("写失败提示失败：", error));
+    if (event.type === "agent_end") {
+      void this.flushTurnFailures(state).catch((error) => console.error("写失败提示失败：", error));
+      if (!state.place.groupId) setTimeout(() => this.syncSessionHead(assistantId, state.place), 0);
+    }
     // 用户中途插话：从这条起是回用户的话（和刷新后推导的分界一致）
     if (event.type === "message_start" && event.message.role === "user") {
       state.eventTurn = undefined;
@@ -1317,6 +1649,9 @@ export class RouterManager {
       const delegationId = details?.handoverTopicId ? this.runtime.delegations.resumeForTopic(details.handoverTopicId) : details?.delegationId;
       state.turnDelegation ||= Boolean(delegationId);
       state.turnWorkDone ||= details?.workDone !== false;
+      state.turnUserInitiated = Boolean(details?.userInitiated);
+      state.turnExternalDriven = Boolean(details?.externalDriven || details?.webhookId);
+      state.turnBypassBusy = Boolean(details?.userInitiated || details?.urgent || details?.routine || details?.routineTrigger);
       state.turnRoutine = details?.routineTrigger;
       if (delegationId && delegationId !== state.currentDelegationId) {
         state.currentDelegationId = delegationId;
@@ -1368,7 +1703,7 @@ export class RouterManager {
     if (event.type === "message_start" && event.message.role === "assistant") {
       // 群会话的条目 id 和时间线由 GroupManager 管，这里只把文字转过去
       if (state.place.groupId) return;
-      state.streaming = { itemId: `a-${this.assistantCount(assistantId, state.place) + 1}`, shown: false };
+      state.streaming = { itemId: `a-${this.assistantCount(assistantId, state.place) + 1}`, shown: false, redactor: createStreamRedactor() };
       return;
     }
     if (event.type === "message_update" && (event.assistantMessageEvent.type === "toolcall_start" || event.assistantMessageEvent.type === "toolcall_delta" || event.assistantMessageEvent.type === "toolcall_end")) {
@@ -1400,9 +1735,10 @@ export class RouterManager {
         this.runtime.groups?.delta(state.place.groupId, state.assistantId, event.assistantMessageEvent.delta);
         return;
       }
-      state.streaming ??= { itemId: `a-${this.assistantCount(assistantId, state.place) + 1}`, shown: false };
+      state.streaming ??= { itemId: `a-${this.assistantCount(assistantId, state.place) + 1}`, shown: false, redactor: createStreamRedactor() };
       const streaming = state.streaming;
-      let delta = event.assistantMessageEvent.delta;
+      let delta = streaming.redactor.push(event.assistantMessageEvent.delta);
+      if (!delta) return;
       if (!streaming.shown) {
         // 开头几个字还可能是 NO_REPLY：先攒着，确定不是再连同攒的一起推
         streaming.text = (streaming.text ?? "") + delta;
@@ -1415,14 +1751,15 @@ export class RouterManager {
           at: new Date().toISOString(),
           text: "",
           streaming: true,
-          ...(this.derived(assistantId, state.place).result.lead ? { lead: true } : {}),
+          ...(this.tailLead(assistantId, state.place) ? { lead: true } : {}),
         }, state.place);
       }
       this.emitDelta(assistantId, streaming.itemId, delta, state.place);
       return;
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
-      const text = errorEcho(event.message) ? "" : messageText(event.message.content).trim();
+      const rawText = errorEcho(event.message) ? "" : messageText(event.message.content).trim();
+      const text = redactWebhookSecrets(rawText);
       // 推送正文用用户看得到的文字：NO_REPLY 这个词不出现；以它收尾的一轮整轮不出声
       if (text) {
         state.turnSilent = saysNoReply(text);
@@ -1448,11 +1785,16 @@ export class RouterManager {
         return;
       }
       const streaming = state.streaming;
+      if (streaming?.shown) {
+        const tail = streaming.redactor.flush();
+        if (tail) this.emitDelta(assistantId, streaming.itemId, tail, state.place);
+      }
       state.streaming = undefined;
       // NO_REPLY 这个词永远不显示：去掉之后什么都不剩，就当作这一段没说；事件那一轮回了 NO_REPLY 的这一段整段收起
       const clean = state.eventTurn && saysNoReply(text) ? "" : stripNoReply(text);
       if (!clean) {
         if (streaming?.shown) this.emitItem(assistantId, { kind: "assistant", id: streaming.itemId, at: new Date().toISOString(), text: "" }, state.place);
+        if (!state.place.groupId) setTimeout(() => this.syncSessionHead(assistantId, state.place), 0);
         return;
       }
       // pi 在 message_end 之后才把消息写进会话文件，等一拍再按条目发，内容和 id 才和刷新后一致
@@ -1481,17 +1823,18 @@ export class RouterManager {
   }
 
   private emitSettledAssistant(assistantId: string, text: string, expectedId?: string, place?: Place): void {
-    const list = this.derived(assistantId, place).result.items.filter((item) => item.kind === "assistant");
+    const list = this.tailCache(assistantId, place).items.filter((item) => item.kind === "assistant");
     const item = list.find((entry) => entry.id === expectedId) ?? list.filter((entry) => entry.text === text).pop();
     if (item) this.emitItem(assistantId, item, place);
+    this.syncSessionHead(assistantId, place);
     const state = this.routers.get(sessionKey(assistantId, place));
     if (state) this.touch(state);
   }
 
   private assistantCount(assistantId: string, place?: Place): number {
-    return this.entries(assistantId, place).filter(
-      (entry) => entry.type === "message" && entry.message.role === "assistant",
-    ).length;
+    const state = this.routers.get(sessionKey(assistantId, place));
+    if (state?.manager) return this.getKnownAssistantCount(state);
+    return this.ensureSessionHead(assistantId, place, true).assistantCount ?? 0;
   }
 
   private setActivity(state: RouterState, activity: RouterActivity | null): void {
@@ -1505,6 +1848,7 @@ export class RouterManager {
   private armStall(state: RouterState): void {
     state.stalled = false;
     state.turnError = undefined;
+    state.turnErrorModel = undefined;
     if (state.running === 1 && !state.session?.isStreaming) this.setActivity(state, { state: "thinking", label: t("正在思考…") });
     this.progress(state);
   }
@@ -1578,6 +1922,8 @@ export class RouterManager {
     state.memoryBootRefresh = undefined;
     state.memoryTurn = undefined;
     state.pendingMemoryUsers = undefined;
+    state.knownEntryCount = undefined;
+    state.knownAssistantCount = undefined;
     this.itemCache.delete(state.key);
   }
 
@@ -1585,8 +1931,10 @@ export class RouterManager {
    * 记忆提供者或能派的模型换了：空闲的 Router 立刻释放，下一轮从 router.jsonl 重新打开
    * （上下文还在，插件和 start_job 的模型说明按新设置来）；正在回复的等这一轮跑完再释放。
    */
-  releaseSessions(): void {
+  releaseSessions(assistantIds?: readonly string[]): void {
+    const targets = assistantIds ? new Set(assistantIds) : undefined;
     for (const state of this.routers.values()) {
+      if (targets && !targets.has(state.assistantId)) continue;
       state.releaseAfterTurn = true;
       this.maybeRelease(state);
     }
@@ -1676,13 +2024,16 @@ export class RouterManager {
     return Number.isFinite(endedAt) ? endedAt : undefined;
   }
 
+  private hasIdleWorkFor(assistantId: string, place?: Place): boolean {
+    const normalized = placeOf(place);
+    if (this.runtime.jobs?.hasActiveForPlace(assistantId, normalized)) return true;
+    const topicId = normalized.topicId || undefined;
+    if (!normalized.groupId && this.store.delegations().some((record) => record.from === assistantId && (record.fromTopicId || undefined) === topicId && !record.reportedAt && (record.status === "running" || record.status === "waiting"))) return true;
+    return this.store.approvals().some((approval) => approval.status === "pending" && samePlace(placeOf(approval), normalized) && (normalized.groupId !== undefined || approval.assistantId === assistantId));
+  }
+
   private hasIdleWork(state: RouterState): boolean {
-    const active = new Set(["running", "queued", "waiting"]);
-    const jobs = this.store.jobs().some((job) => samePlace(placeOf(job), state.place) && active.has(job.status) && (state.place.groupId !== undefined || job.assistantId === state.assistantId));
-    if (jobs) return true;
-    const topicId = state.place.topicId || undefined;
-    if (!state.place.groupId && this.store.delegations().some((record) => record.from === state.assistantId && (record.fromTopicId || undefined) === topicId && !record.reportedAt && (record.status === "running" || record.status === "waiting"))) return true;
-    return this.store.approvals().some((approval) => approval.status === "pending" && samePlace(placeOf(approval), state.place) && (state.place.groupId !== undefined || approval.assistantId === state.assistantId));
+    return this.hasIdleWorkFor(state.assistantId, state.place);
   }
 
   private alreadyCompactedAfterLastTurn(state: RouterState): boolean {
@@ -1694,24 +2045,64 @@ export class RouterManager {
     return !!compaction && Date.parse(compaction.timestamp) >= assistantAt;
   }
 
+  private currentModelRef(state: RouterState): string | undefined {
+    const model = state.session?.model;
+    return model ? `${model.provider}/${model.id}` : undefined;
+  }
+
+  private lastCompactionFailure(state: RouterState): { turnAt?: number; model?: string } | undefined {
+    const entry = state.manager?.getEntries().findLast(
+      (item) => item.type === "custom" && item.customType === COMPACTION_FAILED_TYPE,
+    );
+    if (!entry || entry.type !== "custom" || !entry.data || typeof entry.data !== "object") return undefined;
+    const data = entry.data as { turnAt?: unknown; model?: unknown };
+    return {
+      ...(typeof data.turnAt === "number" && Number.isFinite(data.turnAt) ? { turnAt: data.turnAt } : {}),
+      ...(typeof data.model === "string" ? { model: data.model } : {}),
+    };
+  }
+
+  private alreadyFailedIdleCompaction(state: RouterState, endedAt: number): boolean {
+    const model = this.currentModelRef(state);
+    const inMemory = state.compactionFailed;
+    if (inMemory && inMemory.turnAt === endedAt && (!inMemory.model || !model || inMemory.model === model)) {
+      return true;
+    }
+    const persisted = this.lastCompactionFailure(state);
+    return Boolean(persisted && persisted.turnAt === endedAt && (!persisted.model || !model || persisted.model === model));
+  }
+
   private canCompactIdle(state: RouterState, now: number): boolean {
     if (!state.session || state.running > 0 || state.session.isStreaming || state.session.isCompacting || state.compactionPromise) return false;
     const endedAt = state.lastTurnEndedAt ?? this.lastTurnEndedAt(state);
-    if (endedAt === undefined || now - endedAt < IDLE_COMPACTION_IDLE_MS || state.compactedTurnAt === endedAt || this.hasIdleWork(state) || this.alreadyCompactedAfterLastTurn(state)) return false;
+    if (
+      endedAt === undefined ||
+      now - endedAt < IDLE_COMPACTION_IDLE_MS ||
+      state.compactedTurnAt === endedAt ||
+      this.hasIdleWork(state) ||
+      this.alreadyCompactedAfterLastTurn(state) ||
+      this.alreadyFailedIdleCompaction(state, endedAt)
+    ) {
+      return false;
+    }
     const tokens = state.session.getContextUsage()?.tokens;
     return tokens !== null && tokens !== undefined && tokens > IDLE_COMPACTION_TOKEN_THRESHOLD;
   }
 
   private async compactIfIdle(state: RouterState, now = Date.now()): Promise<void> {
-    if (!this.canCompactIdle(state, now)) return;
+    if (this.runtime.draining || !this.canCompactIdle(state, now)) return;
     const session = state.session!;
     const endedAt = state.lastTurnEndedAt ?? this.lastTurnEndedAt(state);
+    const modelRef = this.currentModelRef(state);
+    let ran = false;
     const run = (async () => {
+      ran = true;
       try {
         const compactionsBefore = countCompactions(state.manager?.getEntries() ?? []);
         const epochBefore = state.compactEpoch;
         await session.compact();
         if (endedAt !== undefined) state.compactedTurnAt = endedAt;
+        state.compactionFailed = undefined;
         const compactionsAfter = countCompactions(state.manager?.getEntries() ?? []);
         // 仅当会话文件里实际新增了 compaction 条目时才推进代数并刷新记忆 Boot，避免中止时虚增 compactEpoch
         if (compactionsAfter > compactionsBefore) {
@@ -1722,6 +2113,21 @@ export class RouterManager {
           }
         }
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const aborted =
+          state.disposed ||
+          !state.session ||
+          state.session !== session ||
+          /aborted|cancelled/i.test(message);
+        if (!aborted && endedAt !== undefined) {
+          state.compactionFailed = { turnAt: endedAt, ...(modelRef ? { model: modelRef } : {}), reason: message };
+          state.manager?.appendCustomEntry(COMPACTION_FAILED_TYPE, {
+            turnAt: endedAt,
+            ...(modelRef ? { model: modelRef } : {}),
+            reason: message,
+            at: new Date().toISOString(),
+          });
+        }
         console.error(`闲置会话整理失败：${state.key}`, error);
       }
     })();
@@ -1731,35 +2137,65 @@ export class RouterManager {
     } finally {
       if (state.compactionPromise === run) state.compactionPromise = undefined;
       this.maybeRelease(state);
-      this.touch(state);
+      if (ran) this.touch(state);
     }
   }
 
   /**
-   * 定时检查所有会话。会话空闲 30 分钟就从内存里放掉了，闲置满 6 小时的几乎都不在内存里，
-   * 所以按会话文件找：文件够久没动的打开查一次（openSession 里走同一条判定），同一个版本的文件只查一次。
+   * 定时检查所有未关闭的会话。会话空闲 30 分钟就从内存里放掉了，闲置满 6 小时的几乎都不在内存里：
+   * 先从会话文件末尾确认最后一次模型调用过线且未刚压缩，真正需要压缩时才打开，压完立即关闭释放。
    * 一个一个来：整理要调一次模型，不同时压好几个。
    */
   async compactIdleSessions(now = Date.now()): Promise<void> {
-    const sessions: { assistantId: string; place?: Place }[] = [
-      ...this.store.assistants().flatMap((assistant) => [
-        { assistantId: assistant.id },
-        ...this.store.assistantTopics(assistant.id).map((topic) => ({ assistantId: assistant.id, place: { topicId: topic.id } })),
-      ]),
-      ...this.store.groups().flatMap((group) => group.members.map((assistantId) => ({ assistantId, place: { groupId: group.id } }))),
-    ];
-    for (const { assistantId, place } of sessions) {
-      const key = sessionKey(assistantId, place);
-      const state = this.routers.get(key);
-      if (state?.session) {
-        await this.compactIfIdle(state, now);
-        continue;
+    if (this.runtime.draining) return;
+    this.idleCompacting = true;
+    try {
+      const sessions: { assistantId: string; place?: Place }[] = [
+        ...this.store.assistants().flatMap((assistant) => [
+          { assistantId: assistant.id },
+          ...this.store
+            .assistantTopics(assistant.id)
+            .filter((topic) => !topic.closedAt)
+            .map((topic) => ({ assistantId: assistant.id, place: { topicId: topic.id } })),
+        ]),
+        ...this.store
+          .groups()
+          .filter((group) => !group.closedAt)
+          .flatMap((group) => group.members.map((assistantId) => ({ assistantId, place: { groupId: group.id } }))),
+      ];
+      for (const { assistantId, place } of sessions) {
+        if (this.runtime.draining) break;
+        const key = sessionKey(assistantId, place);
+        const state = this.routers.get(key);
+        if (state?.session) {
+          await this.compactIfIdle(state, now);
+          continue;
+        }
+        const file = this.sessionFile(assistantId, place);
+        const changedAt = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+        if (changedAt === undefined || now - changedAt < IDLE_COMPACTION_IDLE_MS || this.idleChecked.get(key) === changedAt) continue;
+        if (this.hasIdleWorkFor(assistantId, place)) continue;
+        if (!needsIdleCompactionFromTail(file, now)) {
+          this.idleChecked.set(key, changedAt);
+          continue;
+        }
+        this.idleChecked.set(key, changedAt);
+        const opened = await this.ensure(assistantId, place).catch((error) => {
+          console.error(`闲置会话检查失败：${key}`, error);
+          return undefined;
+        });
+        if (!opened) continue;
+        await this.compactIfIdle(opened, now);
+        const afterMtime = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+        if (afterMtime !== undefined) this.idleChecked.set(key, afterMtime);
+        opened.releaseAfterTurn = true;
+        this.maybeRelease(opened);
+        if (!opened.session && !opened.opening && opened.running === 0 && !opened.releaseAfterTurn) {
+          this.routers.delete(key);
+        }
       }
-      const file = this.sessionFile(assistantId, place);
-      const changedAt = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
-      if (changedAt === undefined || now - changedAt < IDLE_COMPACTION_IDLE_MS || this.idleChecked.get(key) === changedAt) continue;
-      this.idleChecked.set(key, changedAt);
-      await this.ensure(assistantId, place).catch((error) => console.error(`闲置会话检查失败：${key}`, error));
+    } finally {
+      this.idleCompacting = false;
     }
   }
 
@@ -1793,7 +2229,8 @@ export class RouterManager {
    * 卡片进对话：在群里就进群的时间线（speaker 是这个助手），否则照旧进单聊。
    * 群已归档、成员已被移出时落回单聊，前端照常能看到，东西不丢。
    */
-  async addItem(assistantId: string, item: NewItem, place?: Place): Promise<Item> {
+  async addItem(assistantId: string, rawItem: NewItem, place?: Place): Promise<Item> {
+    const item = redactDeep(rawItem);
     const group = this.groupFor(assistantId, place);
     let full: Item;
     if (group) {
@@ -1807,7 +2244,7 @@ export class RouterManager {
         await state.opening.catch(() => undefined);
         state = this.routers.get(key);
       }
-      const lead = this.derived(assistantId, normalized).result.lead;
+      const lead = this.tailLead(assistantId, normalized);
       if (!state?.manager) {
         const assistant = this.assistant(assistantId);
         const file = this.prepareTimelineFile(assistantId, normalized);
@@ -1817,16 +2254,19 @@ export class RouterManager {
           const at = manager.getEntry(id)?.timestamp ?? new Date().toISOString();
           full = { ...item, ...(lead ? { lead: true } : {}), id, at } as Item;
           this.itemCache.delete(key);
+          this.syncSessionHead(assistantId, normalized);
           this.emitItem(assistantId, full, normalized);
         } else {
           state = await this.ensure(assistantId, normalized);
           const id = state.manager!.appendCustomEntry(ITEM_TYPE, item);
           full = { ...item, ...(lead ? { lead: true } : {}), id, at: this.entryAt(state, id) } as Item;
+          this.syncSessionHead(assistantId, normalized);
           this.emitItem(assistantId, full, normalized);
         }
       } else {
         const id = state.manager.appendCustomEntry(ITEM_TYPE, item);
         full = { ...item, ...(lead ? { lead: true } : {}), id, at: this.entryAt(state, id) } as Item;
+        this.syncSessionHead(assistantId, normalized);
         this.emitItem(assistantId, full, normalized);
       }
     }
@@ -1850,18 +2290,19 @@ export class RouterManager {
       await state.opening.catch(() => undefined);
       state = this.routers.get(key);
     }
-    const item = { kind: "note" as const, icon: "info" as const, text };
+    const item = { kind: "note" as const, icon: "info" as const, text: redactWebhookSecrets(text) };
     const file = this.sessionFile(assistantId, normalized);
     // 尚无消息落盘且当前空闲的会话在内存中未 flush，先关掉再走直写路径确保立刻落盘
     if (state?.manager && !existsSync(file) && state.running === 0 && !state.session?.isStreaming && !state.session?.isCompacting && !state.compactionPromise) {
       this.close(state);
       state = undefined;
     }
-    const lead = this.derived(assistantId, normalized).result.lead;
+    const lead = this.tailLead(assistantId, normalized);
     let full: Item;
     if (state?.manager) {
       const id = state.manager.appendCustomEntry(ITEM_TYPE, item);
       full = { ...item, ...(lead ? { lead: true } : {}), id, at: this.entryAt(state, id) };
+      this.syncSessionHead(assistantId, normalized);
       this.emitItem(assistantId, full, normalized);
       state.releaseAfterTurn = true;
       this.maybeRelease(state);
@@ -1873,13 +2314,14 @@ export class RouterManager {
       const at = manager.getEntries().find((entry) => entry.id === id)?.timestamp ?? new Date().toISOString();
       full = { ...item, ...(lead ? { lead: true } : {}), id, at };
       this.itemCache.delete(key);
+      this.syncSessionHead(assistantId, normalized);
       this.emitItem(assistantId, full, normalized);
     }
     return full;
   }
 
   async addCard(assistantId: string, record: CardRecord, place?: Place): Promise<Item> {
-    const card: CardRecord = { ...record, ...placeFields(place) };
+    const card: CardRecord = redactDeep({ ...record, ...placeFields(place) });
     this.store.saveCard(card);
     const item = await this.addItem(assistantId, { kind: "card", cardId: card.id }, place);
     this.bus.emit({ type: "card", card });
@@ -1897,8 +2339,9 @@ export class RouterManager {
   }
 
   updateCard(record: CardRecord): void {
-    this.store.saveCard(record);
-    this.bus.emit({ type: "card", card: record });
+    const safe = redactDeep(record);
+    this.store.saveCard(safe);
+    this.bus.emit({ type: "card", card: safe });
   }
 
   /** 插件出的卡（回调卡、MCP 表单卡）放进对话，返回卡片 id；之后用 actions 的 settlePluginCard 结算。 */
@@ -1935,9 +2378,12 @@ export class RouterManager {
     }
     const fallback = place?.groupId ? undefined : place;
     const state = await this.ensure(assistantId, fallback);
-    const item = this.derived(assistantId, fallback).result.items.find((entry) => entry.id === id && entry.kind === "image");
+    const cached = this.tailCache(assistantId, fallback);
+    const item = cached.items.find((entry) => entry.id === id && entry.kind === "image")
+      ?? (cached.hasMoreBefore ? this.allItems(assistantId, fallback).find((entry) => entry.id === id && entry.kind === "image") : undefined);
     if (!item) throw new Error(`图片条目不存在：${id}`);
     state.manager!.appendCustomEntry(ITEM_UPDATE_TYPE, { id, ...update });
+    this.syncSessionHead(assistantId, fallback);
     this.emitItem(assistantId, { ...item, ...update }, fallback);
     this.collectGeneratedImage(item, assistantId, update, fallback);
   }
@@ -1972,6 +2418,7 @@ export class RouterManager {
     const data = { text, from, ...(files.length ? { files } : {}) };
     const id = state.manager!.appendCustomEntry(USER_TYPE, data);
     const item: Item = { kind: "user", id, at: this.entryAt(state, id), ...data };
+    this.syncSessionHead(assistantId, place);
     this.emitItem(assistantId, item, place);
     return item;
   }
@@ -1983,6 +2430,7 @@ export class RouterManager {
     const data = { text, forwardedFrom: { assistantId }, ...(files.length ? { files } : {}) };
     const id = state.manager!.appendCustomEntry(USER_TYPE, data);
     const item: Item = { kind: "user", id, at: this.entryAt(state, id), ...data };
+    this.syncSessionHead(assistantId, place);
     this.emitItem(assistantId, item, place);
     return item;
   }
@@ -1995,6 +2443,7 @@ export class RouterManager {
         .deliverEvent(group.id, assistantId, () => this.eventText(text, details), "", {
           workDone: details?.workDone !== false,
           userInitiated: Boolean(details?.userInitiated),
+          externalDriven: Boolean(details?.externalDriven || details?.webhookId),
           bypassBusy: Boolean(details?.userInitiated || details?.urgent || details?.routine || details?.routineTrigger),
         })
         .catch((error) => console.error("群事件投递失败：", error));
@@ -2003,9 +2452,12 @@ export class RouterManager {
     const fallback = place?.groupId ? undefined : place;
     try {
       await this.ensure(assistantId, fallback);
-      void this.pushEvent(assistantId, text, details, undefined, fallback, onOutcome).catch(() => undefined);
+      void this.pushEvent(assistantId, text, details, undefined, fallback, onOutcome).catch((error) => {
+        console.error(`事件投递失败（${sessionKey(assistantId, fallback)}）：`, error);
+      });
       return true;
-    } catch {
+    } catch (error) {
+      console.error(`事件投递失败（无法打开会话 ${sessionKey(assistantId, fallback)}）：`, error);
       return false;
     }
   }
@@ -2042,6 +2494,7 @@ export class RouterManager {
     place?: Place,
     onOutcome?: (outcome: TurnOutcome) => void,
   ): Promise<boolean> {
+    this.setInFlight(assistantId, place, true);
     const state = await this.ensure(assistantId, place);
     return await new Promise<boolean>((resolve) => {
       const jobId = details?.job?.id;
@@ -2092,19 +2545,30 @@ export class RouterManager {
     onOutcome?: (outcome: TurnOutcome) => void,
   ): Promise<boolean> {
     const assistantId = state.assistantId;
-    const session = state.session;
-    // 会话已经被丢掉（助手归档等）：这条事件没处可送
-    if (!session) {
+    if (!state.session || !state.manager) {
+      if (state.disposed || this.routers.get(state.key) !== state || !this.store.assistant(assistantId)) {
+        state.running = Math.max(0, state.running - 1);
+        this.clearInFlightIfIdle(state);
+        console.error(`事件投递失败：会话已丢弃或助手不存在（${state.key}）`);
+        return false;
+      }
+      try {
+        await this.ensure(assistantId, state.place);
+      } catch (error) {
+        state.running = Math.max(0, state.running - 1);
+        this.clearInFlightIfIdle(state);
+        console.error(`事件投递失败（无法打开会话 ${state.key}）：`, error);
+        return false;
+      }
+    }
+    if (!state.session) {
       state.running = Math.max(0, state.running - 1);
+      this.clearInFlightIfIdle(state);
+      console.error(`事件投递失败：会话未打开（${state.key}）`);
       return false;
     }
     try {
       this.touch(state);
-      state.turnWorkDone ||= details?.workDone !== false;
-      state.turnOnOutcome = onOutcome;
-      state.turnUserInitiated ||= Boolean(details?.userInitiated);
-      state.turnBypassBusy ||= Boolean(details?.userInitiated || details?.urgent || details?.routine || details?.routineTrigger);
-      state.turnDelegation ||= Boolean(details?.delegationId);
       this.armStall(state);
       this.publishBusy(state);
       await this.waitForCompaction(state);
@@ -2116,6 +2580,14 @@ export class RouterManager {
             this.automaticMemoryRecall(state, knowledgeQuery),
           ]);
       const memoryInitial = knowledgeQuery !== undefined ? this.peekMemoryInitialContext(state) : "";
+      if (!state.session && !state.disposed && this.routers.get(state.key) === state && this.store.assistant(assistantId)) {
+        await this.ensure(assistantId, state.place);
+      }
+      const session = state.session;
+      if (!session) {
+        console.error(`事件投递失败：等待期间会话已关闭（${state.key}）`);
+        return false;
+      }
       await this.refreshTools(state);
       await this.applyConversationModel(state);
       const prompt = `${nowBlock(this.runtime, assistantId, state.place)}\n\n[hob-event] ${this.eventText(text, details)}${memoryInitial}${knowledge}${memoryRecall}`;
@@ -2123,10 +2595,17 @@ export class RouterManager {
       const message = { customType: EVENT_TYPE, content, display: false, details };
       if (session.isStreaming) {
         // 上面几步等待的空当里用户的话先开了一轮：排在它后面，不插进那一轮中间，也不提前污染正在跑的用户回合
+        if (onOutcome) state.turnOnOutcome = onOutcome;
         await session.sendCustomMessage(message, { deliverAs: "followUp" });
         if (memoryInitial) this.markMemoryInitialInjected(state);
         await session.waitForIdle();
       } else {
+        state.turnWorkDone = details?.workDone !== false;
+        state.turnOnOutcome = onOutcome;
+        state.turnUserInitiated = Boolean(details?.userInitiated);
+        state.turnExternalDriven = Boolean(details?.externalDriven || details?.webhookId);
+        state.turnBypassBusy = Boolean(details?.userInitiated || details?.urgent || details?.routine || details?.routineTrigger);
+        state.turnDelegation = Boolean(details?.delegationId);
         state.turnDispatched = false;
         state.turnSilent = undefined;
         state.turnReacted = undefined;
@@ -2144,17 +2623,22 @@ export class RouterManager {
       state.eventTurn = undefined;
       state.running = Math.max(0, state.running - 1);
       if (!state.running) this.setActivity(state, null);
+      this.clearInFlightIfIdle(state);
       this.clearStall(state);
       this.publishBusy(state);
       this.maybeRelease(state);
       this.finishTurn(state);
+      if (state.running <= (state.pendingEvents?.length ?? 0) && !state.session?.isStreaming) {
+        state.turnUserInitiated = false;
+        state.turnExternalDriven = false;
+      }
       this.touch(state);
     }
   }
-  async delegationResult(assistantId: string, id: string, text: string, urgent = false, place?: Place, files?: string[]): Promise<boolean> {
+  async delegationResult(assistantId: string, id: string, text: string, urgent = false, place?: Place, files?: string[], externalDriven = false): Promise<boolean> {
     const target = placeOf(place);
-    const state = await this.ensure(assistantId, target);
-    const received = () => state.manager!.getEntries().some((entry) => entry.type === "custom_message" && entry.customType === EVENT_TYPE && (entry.details as EventDetails | undefined)?.returnedDelegationId === id);
+    const received = () => this.entries(assistantId, target).some((entry) => entry.type === "custom_message" && entry.customType === EVENT_TYPE && (entry.details as EventDetails | undefined)?.returnedDelegationId === id);
+    await this.ensure(assistantId, target);
     if (received()) return true;
     if (target.topicId) {
       const delegation = this.store.delegation(id);
@@ -2168,23 +2652,33 @@ export class RouterManager {
     const success = await this.pushEvent(
       assistantId,
       text,
-      { returnedDelegationId: id, workDone: true, ...(urgent ? { urgent: true } : {}), ...(files?.length ? { files } : {}) },
+      {
+        returnedDelegationId: id,
+        workDone: true,
+        ...(urgent ? { urgent: true } : {}),
+        ...(externalDriven ? { externalDriven: true } : {}),
+        ...(files?.length ? { files } : {}),
+      },
       undefined,
       target,
     );
-    return success && received();
+    const delivered = received();
+    if (!delivered) {
+      console.error(`转交结果未能写入会话（assistant=${assistantId}, delegation=${id}${target.topicId ? `, topic=${target.topicId}` : ""}, push=${success}）`);
+    }
+    return success && delivered;
   }
 
   /** 将交给群的话题的结论送回发起助手的会话（主对话或话题）；会话条目是去重依据。 */
-  async handoverResult(assistantId: string, topicId: string, text: string, place?: Place, handoverAt?: string, files?: string[]): Promise<boolean> {
+  async handoverResult(assistantId: string, topicId: string, text: string, place?: Place, handoverAt?: string, files?: string[], externalDriven = false): Promise<boolean> {
     const target = placeOf(place);
-    const state = await this.ensure(assistantId, target);
-    const received = () => state.manager!.getEntries().some((entry) => {
+    const received = () => this.entries(assistantId, target).some((entry) => {
       if (entry.type !== "custom_message" || entry.customType !== EVENT_TYPE) return false;
       const details = entry.details as EventDetails | undefined;
       if (details?.handoverTopicId !== topicId) return false;
       return handoverAt ? details.handoverAt === handoverAt : true;
     });
+    await this.ensure(assistantId, target);
     if (received()) return true;
     if (target.topicId) {
       const groupTopic = this.store.group(topicId);
@@ -2199,7 +2693,13 @@ export class RouterManager {
     await this.pushEvent(
       assistantId,
       text,
-      { handoverTopicId: topicId, ...(handoverAt ? { handoverAt } : {}), workDone: true, ...(files?.length ? { files } : {}) },
+      {
+        handoverTopicId: topicId,
+        ...(handoverAt ? { handoverAt } : {}),
+        workDone: true,
+        ...(externalDriven ? { externalDriven: true } : {}),
+        ...(files?.length ? { files } : {}),
+      },
       undefined,
       target,
     );
@@ -2208,21 +2708,22 @@ export class RouterManager {
       const latest = this.store.delegation(resumedId);
       const moved = (latest?.toTopicId || undefined) !== (target.topicId || undefined);
       if (!moved && !latest?.turnFinished) {
-        if (state.currentDelegationId === resumedId) this.clearCurrentDelegation(assistantId, target);
+        if (this.currentDelegation(assistantId, target) === resumedId) this.clearCurrentDelegation(assistantId, target);
         this.runtime.delegations.turnEnded(resumedId, "目标助手处理失败或转交被中断", true);
       }
     }
     // 接手助手当轮报错时，已写入会话的结论仍然送达了。
-    return received();
+    const delivered = received();
+    if (!delivered) {
+      console.error(`话题结论未能写入会话（assistant=${assistantId}, topic=${topicId}${target.topicId ? `, targetTopic=${target.topicId}` : ""}）`);
+    }
+    return delivered;
   }
 
   /** 当前会话/话题里是否还有未收口的后台任务、未结转交或未关闭的交群话题。 */
   hasPendingWork(assistantId: string, place?: Place): boolean {
     const normalized = placeOf(place);
-    const activeJobs = this.store
-      .jobs()
-      .some((job) => samePlace(placeOf(job), normalized) && ACTIVE_JOB_STATUSES.has(job.status) && (normalized.groupId !== undefined || job.assistantId === assistantId));
-    if (activeJobs) return true;
+    if (this.runtime.jobs?.hasActiveForPlace(assistantId, normalized)) return true;
     if (normalized.groupId !== undefined) return false;
     const topicId = normalized.topicId || undefined;
     const openDelegations = this.store
@@ -2232,12 +2733,13 @@ export class RouterManager {
     return openHandedOverTopics(this.store, assistantId, normalized).length > 0;
   }
 
-  /** 读取当前正在进行的轮次来源（open_topic 转入话题时沿用）。 */
-  turnOrigin(assistantId: string, place?: Place): { userInitiated: boolean; bypassBusy: boolean } {
+  /** 读取当前正在进行的轮次来源（open_topic 转入话题及 Webhook 安全边界检查沿用）。 */
+  turnOrigin(assistantId: string, place?: Place): { userInitiated: boolean; bypassBusy: boolean; externalDriven: boolean } {
     const state = this.routers.get(sessionKey(assistantId, place));
     return {
       userInitiated: Boolean(state?.turnUserInitiated),
       bypassBusy: Boolean(state?.turnBypassBusy),
+      externalDriven: Boolean(state?.turnExternalDriven),
     };
   }
 
@@ -2262,6 +2764,7 @@ export class RouterManager {
       dispatched: state.turnDispatched,
       silent,
       userInitiated: state.turnUserInitiated,
+      externalDriven: state.turnExternalDriven,
       bypassBusy: state.turnBypassBusy,
       delegation: state.turnDelegation,
     };
@@ -2291,6 +2794,7 @@ export class RouterManager {
     state.turnDispatched = false;
     state.turnWorkDone = false;
     state.turnUserInitiated = false;
+    state.turnExternalDriven = false;
     state.turnBypassBusy = false;
     state.turnDelegation = false;
     state.turnOnOutcome = undefined;
@@ -2328,9 +2832,11 @@ export class RouterManager {
    */
   private async reportTurnFailure(state: RouterState): Promise<void> {
     const error = state.turnError;
+    const modelName = state.turnErrorModel;
     state.turnError = undefined;
+    state.turnErrorModel = undefined;
     if (!error || state.stalled) return;
-    const text = t("未能回复：模型调用失败（{error}）。可重新发送。", { error: briefModelError(error) });
+    const text = modelCallFailureText(error, modelName, true);
     await this.note(state, "info", text);
     // 单聊里这一行是卡片，不进模型上下文：另记一句，下一轮它知道上一轮没有回出去。群里那行本来就在时间线上
     if (!state.place.groupId) await this.remember(state.assistantId, text, state.place).catch(() => undefined);
@@ -2384,7 +2890,9 @@ export class RouterManager {
     for (const path of body.files ?? []) void this.runtime.knowledge.collect({ origin: "chat", path, assistantId, itemId: id, ...(place?.topicId ? { topicId: place.topicId } : {}) }).catch((error) => console.error("知识库收集失败：", error));
     this.emitItem(assistantId, item, place);
     const noteId = manager.appendCustomEntry(ITEM_TYPE, { kind: "note", icon: "info", text: note });
+    this.syncSessionHead(assistantId, place);
     this.emitItem(assistantId, { kind: "note", id: noteId, at: new Date().toISOString(), icon: "info", text: note }, place);
+    this.publishPlaceSummary(assistantId, place);
     return item;
   }
 
@@ -2396,6 +2904,7 @@ export class RouterManager {
       const topic = assertAssistantTopic(this.store, assistantId, target.topicId);
       if (topic.closedAt) throw new TopicError(TOPIC_CLOSED, 400);
     }
+    this.advanceReadAtForSend(assistantId, target);
     this.clearSuggestions(assistantId, target);
     this.runtime.homeSuggestions.dismiss(assistantId);
     this.runtime.delegations.takeOver(assistantId, target);
@@ -2423,6 +2932,7 @@ export class RouterManager {
       ...(body.quote ? { quote: body.quote } : {}),
       ...(body.files?.length ? { files: body.files } : {}),
     };
+    this.syncSessionHead(assistantId, target);
     this.emitItem(assistantId, item, target);
     for (const path of body.files ?? []) void this.runtime.knowledge.collect({ origin: "chat", path, assistantId, itemId: id, ...(target.topicId ? { topicId: target.topicId } : {}) }).catch((error) => console.error("知识库收集失败：", error));
 
@@ -2433,6 +2943,7 @@ export class RouterManager {
     const basePrompt = `${nowBlock(this.runtime, assistantId, target)}\n\n${lines.filter(Boolean).join("\n")}`;
     // 模型收到这条时记下来：你的消息下面挂 👀，看得出到了
     const received = () => { state.turnUserItem = id; };
+    this.setInFlight(assistantId, target, true);
     void this.deliver(state, basePrompt, {
       ...(body.files?.length ? { files: body.files } : {}),
       knowledgeQuery: body.text,
@@ -2453,8 +2964,9 @@ export class RouterManager {
   async remember(assistantId: string, text: string, place?: Place): Promise<void> {
     const gid = this.groupFor(assistantId, place)?.id;
     const target = gid ? { groupId: gid } : place?.groupId ? undefined : place;
-    const state = await this.ensure(assistantId, target);
+    let state = await this.ensure(assistantId, target);
     await this.waitForCompaction(state);
+    if (!state.session) state = await this.ensure(assistantId, target);
     await state.session!.sendCustomMessage({ customType: CONTEXT_TYPE, content: `${nowBlock(this.runtime, assistantId, target)}\n\n[hob-event] ${text}`, display: false }, { triggerTurn: false });
   }
 
@@ -2465,7 +2977,7 @@ export class RouterManager {
     received?: () => void,
     files: string[] = [],
     workDone = true,
-    origin: { userInitiated?: boolean; bypassBusy?: boolean; memoryRecallQuery?: string } = {},
+    origin: { userInitiated?: boolean; externalDriven?: boolean; bypassBusy?: boolean; memoryRecallQuery?: string } = {},
   ): Promise<TurnOutcome | undefined> {
     const state = await this.ensure(assistantId, { groupId });
     return this.deliver(state, text, {
@@ -2473,6 +2985,7 @@ export class RouterManager {
       files,
       workDone,
       ...(origin.userInitiated ? { userInitiated: true } : {}),
+      ...(origin.externalDriven ? { externalDriven: true } : {}),
       ...(origin.bypassBusy ? { bypassBusy: true } : {}),
       ...(origin.memoryRecallQuery !== undefined ? { memoryRecallQuery: origin.memoryRecallQuery } : {}),
     });
@@ -2514,6 +3027,9 @@ export class RouterManager {
     if (!state?.session?.isStreaming) return false;
     const images = state.session.model?.input.includes("image") ? imageContents(this.safeImageFiles(files)) : [];
     const unsubscribe = this.onUserReceived(state, text, received);
+    if (state.manager) {
+      state.manager.appendCustomEntry(TURN_ORIGIN_TYPE, { userInitiated: true, externalDriven: false });
+    }
     try { await state.session.steer(text, images.length ? images : undefined); }
     catch (error) { unsubscribe(); throw error; }
     state.turnWorkDone = true;
@@ -2530,7 +3046,7 @@ export class RouterManager {
   private async deliver(
     state: RouterState,
     text: string,
-    options: { files?: string[]; knowledgeQuery?: string; memoryRecallQuery?: string; memoryUserText?: string; received?: () => void; workDone?: boolean; userInitiated?: boolean; bypassBusy?: boolean } = {},
+    options: { files?: string[]; knowledgeQuery?: string; memoryRecallQuery?: string; memoryUserText?: string; received?: () => void; workDone?: boolean; userInitiated?: boolean; externalDriven?: boolean; bypassBusy?: boolean } = {},
   ): Promise<TurnOutcome | undefined> {
     this.clearSuggestions(state.assistantId, state.place);
     const previousDelivery = state.pendingDelivery;
@@ -2540,13 +3056,12 @@ export class RouterManager {
 
     this.touch(state);
     state.running += 1;
-    // 用户发来的话（单聊、群里成员接话）默认面向用户推送；后台维护事件才显式传 workDone: false
-    state.turnWorkDone ||= options.workDone ?? true;
-    state.turnUserInitiated ||= Boolean(options.userInitiated);
-    state.turnBypassBusy ||= Boolean(options.bypassBusy || options.userInitiated);
+    this.setInFlight(state.assistantId, state.place, true);
     const rawUserText = options.memoryUserText?.trim();
-    state.turnLastText = undefined;
-    state.turnFailure = undefined;
+    if (!state.session?.isStreaming) {
+      state.turnLastText = undefined;
+      state.turnFailure = undefined;
+    }
     this.armStall(state);
     this.publishBusy(state);
     let unsubscribeReceived = () => {};
@@ -2560,6 +3075,9 @@ export class RouterManager {
       ]);
       await previousDelivery;
       await this.waitForCompaction(state);
+      if (!state.session && !state.disposed && this.routers.get(state.key) === state && this.store.assistant(state.assistantId)) {
+        await this.ensure(state.assistantId, state.place);
+      }
       if (state.memoryBootRefresh) await state.memoryBootRefresh;
       const memoryInitial = this.peekMemoryInitialContext(state);
       const promptText = `${text}${memoryInitial}${knowledge}${memoryRecall}`;
@@ -2582,6 +3100,12 @@ export class RouterManager {
         if (queue.length > 32) queue.splice(0, queue.length - 32);
       }
       if (state.session!.isStreaming) {
+        if (state.place.groupId && state.manager) {
+          state.manager.appendCustomEntry(TURN_ORIGIN_TYPE, {
+            userInitiated: Boolean(options.userInitiated),
+            externalDriven: Boolean(options.externalDriven),
+          });
+        }
         await state.session!.steer(promptText, images.length ? images : undefined);
         commitInitial();
         if (options.workDone !== false) {
@@ -2592,9 +3116,30 @@ export class RouterManager {
           state.turnUserInitiated = true;
           state.turnBypassBusy = true;
         }
+        if (options.externalDriven) {
+          state.turnExternalDriven = true;
+        }
         queued = true;
         releaseDelivery();
       } else {
+        // 新开独立回合：直接覆盖回合来源标志，避免继承上轮残留的 turnUserInitiated / turnExternalDriven
+        state.turnWorkDone = options.workDone ?? true;
+        state.turnUserInitiated = Boolean(options.userInitiated);
+        state.turnExternalDriven = Boolean(options.externalDriven);
+        state.turnBypassBusy = Boolean(options.bypassBusy || options.userInitiated);
+        state.turnDelegation = false;
+        state.turnDispatched = false;
+        state.turnSilent = undefined;
+        state.turnReacted = undefined;
+        state.turnLastText = undefined;
+        state.turnCardTitle = undefined;
+        state.turnFailure = undefined;
+        if (state.place.groupId && state.manager) {
+          state.manager.appendCustomEntry(TURN_ORIGIN_TYPE, {
+            userInitiated: Boolean(options.userInitiated),
+            externalDriven: Boolean(options.externalDriven),
+          });
+        }
         await state.session!.prompt(promptText, {
           ...(images.length ? { images } : {}),
           preflightResult: () => {
@@ -2616,10 +3161,15 @@ export class RouterManager {
       if (state.pendingDelivery === delivery) state.pendingDelivery = undefined;
       state.running = Math.max(0, state.running - 1);
       if (!state.running) this.setActivity(state, null);
+      this.clearInFlightIfIdle(state);
       this.clearStall(state);
       this.publishBusy(state);
       this.maybeRelease(state);
       outcome = this.finishTurn(state);
+      if (state.running <= (state.pendingEvents?.length ?? 0) && !state.session?.isStreaming) {
+        state.turnUserInitiated = false;
+        state.turnExternalDriven = false;
+      }
       this.touch(state);
     }
     return outcome;
@@ -2654,6 +3204,7 @@ export class RouterManager {
       state.turnDispatched = false;
       state.turnWorkDone = false;
       state.turnUserInitiated = false;
+      state.turnExternalDriven = false;
       state.turnBypassBusy = false;
       state.turnCardTitle = undefined;
       const pending = state.pendingEvents?.splice(0) ?? [];
@@ -2748,13 +3299,15 @@ export class RouterManager {
 
   /** 单聊或话题里用户和助手说过的可见消息；卡片、工具调用和系统事件已排除。 */
   messageHistory(assistantId: string, place?: Place): Array<Extract<Item, { kind: "user" | "assistant" }>> {
-    return this.derived(assistantId, place).result.items.filter((item): item is Extract<Item, { kind: "user" | "assistant" }> => item.kind === "user" || item.kind === "assistant");
+    return this.allItems(assistantId, place).filter((item): item is Extract<Item, { kind: "user" | "assistant" }> => item.kind === "user" || item.kind === "assistant");
   }
 
   /** 给单聊或话题里最新的一条用户消息（或指定的那条）点表情回应；再点会换掉。 */
   react(assistantId: string, emoji: string, itemId?: string, place?: Place): { ok: true; itemId: string } | { ok: false; error: string } {
     this.assistant(assistantId);
-    const target = this.derived(assistantId, place).result.items.findLast((item) => item.kind === "user" && (!itemId || item.id === itemId));
+    const cached = this.tailCache(assistantId, place);
+    const target = cached.items.findLast((item) => item.kind === "user" && (!itemId || item.id === itemId))
+      ?? (cached.hasMoreBefore && itemId ? this.allItems(assistantId, place).findLast((item) => item.kind === "user" && item.id === itemId) : undefined);
     if (!target || target.kind !== "user") return { ok: false, error: "对话里还没有用户的消息，无法添加表情回应。" };
     const all = this.stateOf(assistantId, place).reactions ?? {};
     const forItem = { ...(all[target.id] ?? {}), [assistantId]: emoji };
@@ -2764,14 +3317,73 @@ export class RouterManager {
     return { ok: true, itemId: target.id };
   }
 
-  items(assistantId: string, options: { before?: string; limit?: number } = {}, place?: Place): ItemsPage {
-    const derived = this.derived(assistantId, place);
-    const all = derived.result.items;
-    const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
-    const end = options.before ? derived.positions.get(options.before) ?? all.length : all.length;
-    const start = Math.max(0, end - limit);
+  items(assistantId: string, options: { before?: string; around?: string; limit?: number } = {}, place?: Place): ItemsPage {
+    const rawLimit = options.limit ?? 50;
+    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) ? rawLimit : 50, 200));
+    const cached = this.tailCache(assistantId, place);
+
+    let slice: Item[];
+    let hasMore: boolean;
+    let hasMoreAfter: boolean | undefined;
+
+    if (options.around) {
+      const idx = cached.positions.get(options.around);
+      const halfBefore = Math.floor((limit - 1) / 2);
+      if (idx !== undefined && (!cached.hasMoreBefore || idx >= halfBefore)) {
+        let start = Math.max(0, idx - halfBefore);
+        const end = Math.min(cached.items.length, start + limit);
+        start = Math.max(0, end - limit);
+        slice = cached.items.slice(start, end);
+        hasMore = start > 0 || cached.hasMoreBefore;
+        hasMoreAfter = end < cached.items.length;
+      } else if (!cached.hasMoreBefore) {
+        const start = Math.max(0, cached.items.length - limit);
+        slice = cached.items.slice(start);
+        hasMore = start > 0;
+        hasMoreAfter = false;
+      } else {
+        const state = this.routers.get(sessionKey(assistantId, place));
+        const res = state?.manager
+          ? readSessionWindowFromEntries(state.manager.getEntries(), { around: options.around, limit })
+          : readSessionWindowFromFile(
+              this.sessionFile(assistantId, place),
+              { around: options.around, limit },
+              this.ensureSessionHead(assistantId, place, true).assistantCount ?? 0,
+            );
+        slice = res.items;
+        hasMore = res.hasMore;
+        hasMoreAfter = res.hasMoreAfter;
+      }
+    } else if (options.before) {
+      const idx = cached.positions.get(options.before);
+      if (idx !== undefined && (idx >= limit || !cached.hasMoreBefore)) {
+        const start = Math.max(0, idx - limit);
+        slice = cached.items.slice(start, idx);
+        hasMore = start > 0 || cached.hasMoreBefore;
+      } else if (!cached.hasMoreBefore) {
+        const start = Math.max(0, cached.items.length - limit);
+        slice = cached.items.slice(start);
+        hasMore = start > 0;
+      } else {
+        const state = this.routers.get(sessionKey(assistantId, place));
+        const res = state?.manager
+          ? readSessionWindowFromEntries(state.manager.getEntries(), { before: options.before, limit })
+          : readSessionWindowFromFile(
+              this.sessionFile(assistantId, place),
+              { before: options.before, limit },
+              this.ensureSessionHead(assistantId, place, true).assistantCount ?? 0,
+            );
+        slice = res.items;
+        hasMore = res.hasMore;
+      }
+    } else {
+      const start = Math.max(0, cached.items.length - limit);
+      slice = cached.items.slice(start);
+      hasMore = start > 0 || cached.hasMoreBefore;
+    }
+
     const storedReactions = this.stateOf(assistantId, place).reactions;
-    const page = all.slice(start, end).map((item) => {
+    const page = slice.map((item) => {
       if (item.kind !== "user") return item;
       const reactions = reactionsList(storedReactions?.[item.id]);
       return reactions ? { ...item, reactions } : item;
@@ -2787,26 +3399,63 @@ export class RouterManager {
       page.filter((item) => item.kind === "card").map((item) => (item as { cardId: string }).cardId),
     );
     const ids = new Set(page.filter((item) => item.kind === "delegation").map((item) => (item as { delegationId: string }).delegationId));
-    const delegations = this.store.delegations().filter((item) => ids.has(item.id));
+    const delegations = ids.size ? this.store.delegations().filter((item) => ids.has(item.id)) : [];
     for (const delegation of delegations) {
       for (const id of delegation.jobIds) jobIds.add(id);
       for (const id of delegation.approvalIds ?? []) approvalIds.add(id);
     }
+    const convKind = place?.topicId ? "topic" : "assistant";
+    const convId = place?.topicId ?? assistantId;
+    const pageIds = new Set(page.map((item) => item.id));
+    const starredIds = pageIds.size
+      ? this.store.stars().filter((star) => star.conversation.kind === convKind && star.conversation.id === convId && pageIds.has(star.itemId)).map((star) => star.itemId)
+      : [];
     return {
-      ...(!options.before ? { pageLive: [...(this.livePages.get(sessionKey(assistantId, place))?.values() ?? [])].map((live) => live.page) } : {}),
+      ...(!options.before && !options.around ? { pageLive: [...(this.livePages.get(sessionKey(assistantId, place))?.values() ?? [])].map((live) => live.page) } : {}),
       items: page,
-      approvals: this.store.approvals().filter((approval) => approvalIds.has(approval.id)),
+      approvals: approvalIds.size ? this.store.approvals().filter((approval) => approvalIds.has(approval.id)) : [],
       jobs: [...jobIds].flatMap((id) => { const job = this.store.job(id); return job ? [job] : []; }),
-      drafts: this.store.drafts().filter((draft) => draftIds.has(draft.id)),
-      cards: this.store.cards().filter((card) => cardIds.has(card.id)),
+      drafts: draftIds.size ? this.store.drafts().filter((draft) => draftIds.has(draft.id)) : [],
+      cards: cardIds.size ? this.store.cards().filter((card) => cardIds.has(card.id)) : [],
       delegations,
-      hasMore: start > 0,
+      hasMore,
+      ...(hasMoreAfter !== undefined ? { hasMoreAfter } : {}),
+      ...(starredIds.length ? { starredIds } : {}),
     };
   }
 
+  private advanceReadAt(assistantId: string, at: Iso, place?: Place): void {
+    const current = this.stateOf(assistantId, place).readAt;
+    if (!current || at > current) {
+      this.saveStateOf(assistantId, { readAt: at }, place);
+    }
+  }
+
+  /**
+   * 用户主动发消息时推进该会话的已读时间：在此之前结束的任务/转交与历史消息都算看过。
+   * 默认取 now - 1ms，确保同一毫秒内紧随其后的本轮助手回复仍严格晚于 readAt、正确计入未读；
+   * 若本会话已有落在同一毫秒内结束的任务/转交，则推进到该时间戳（不超过 now），且绝不倒退已有 readAt。
+   */
+  private advanceReadAtForSend(assistantId: string, place?: Place): void {
+    if (place?.groupId) return;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let targetAt = new Date(nowMs - 1).toISOString();
+    const topicId = place?.topicId || undefined;
+    for (const job of this.store.jobs()) {
+      if (job.assistantId !== assistantId || job.groupId || (job.topicId || undefined) !== topicId) continue;
+      if (job.endedAt && job.endedAt <= nowIso && job.endedAt > targetAt) targetAt = job.endedAt;
+    }
+    for (const delegation of this.store.delegations()) {
+      if (delegation.from !== assistantId || (delegation.fromTopicId || undefined) !== topicId) continue;
+      if (delegation.endedAt && delegation.endedAt <= nowIso && delegation.endedAt > targetAt) targetAt = delegation.endedAt;
+    }
+    this.advanceReadAt(assistantId, targetAt, place);
+  }
+
   read(assistantId: string, place?: Place): void {
-    this.saveStateOf(assistantId, { readAt: new Date().toISOString() }, place);
-    if (place?.topicId) this.publishPlaceSummary(assistantId, place);
+    this.advanceReadAt(assistantId, new Date().toISOString(), place);
+    this.publishPlaceSummary(assistantId, place);
   }
 
   unread(assistantId: string, place?: Place): number {
@@ -2816,7 +3465,9 @@ export class RouterManager {
       this.saveStateOf(assistantId, { readAt: new Date().toISOString() }, place);
       return 0;
     }
-    const times = this.derived(assistantId, place).assistantTimes;
+    const { key, manager, version } = this.cacheVersion(assistantId, place);
+    const hit = this.getCachedTailHit(key, manager, version);
+    const times = hit ? hit.assistantTimes : this.ensureSessionHead(assistantId, place, false).recentAssistantTimes;
     let lo = 0, hi = times.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -2827,7 +3478,10 @@ export class RouterManager {
   }
 
   last(assistantId: string, place?: Place): { text: string; at: Iso } | undefined {
-    return this.derived(assistantId, place).last;
+    const { key, manager, version } = this.cacheVersion(assistantId, place);
+    const hit = this.getCachedTailHit(key, manager, version);
+    if (hit) return hit.last;
+    return this.ensureSessionHead(assistantId, place, false).last;
   }
 
   activityOf(assistantId: string, place?: Place): RouterActivity | null {
@@ -2950,7 +3604,7 @@ export class RouterManager {
       if (!pick) return;
       const model = await this.runtime.pi.model(pick.ref);
       const turns = place?.groupId
-        ? groupHistory(this.store.groupItems(place.groupId), (speaker) => speaker === "user" ? "用户" : this.store.assistant(speaker)?.name ?? speaker)
+        ? groupHistory(this.store.groupItems(place.groupId), (speaker) => speaker === "user" ? "用户" : this.store.assistant(speaker)?.name ?? speaker, MAX_FOLLOW_UP_HISTORY_CHARS)
         : routerHistory(this.entries(assistantId, place));
       const suggestions = await generateFollowUpSuggestions(await this.runtime.pi.runtime(), model, turns, { home: this.runtime.home, assistantId });
       if ((this.suggestionEpoch.get(key) ?? 0) !== epoch || !suggestions.length) return;
@@ -2992,14 +3646,13 @@ export class RouterManager {
     const jobCutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
     const update = this.runtime.update.status();
     const pluginUpdates = this.runtime.pluginUpdates.sync();
+    const appUpdates = this.runtime.appUpdates.sync();
     return {
       assistants: this.store.assistants().map((assistant) => this.summary(assistant)),
       assistantTopics: this.runtime.assistantTopics.allSummaries(),
-      jobs: this.store
-        .jobs()
-        .filter((job) => job.status === "running" || job.status === "queued" || job.status === "waiting" || (job.endedAt ?? job.createdAt) > jobCutoff),
+      jobs: this.runtime.jobs.bootstrapJobs(jobCutoff),
       routines: this.store.routines(),
-      approvals: this.store.approvals().filter((approval) => approval.status === "pending" && approval.source !== "job"),
+      approvals: this.store.pendingApprovals().filter((approval) => approval.status === "pending" && approval.source !== "job"),
       delegations: this.store.delegations(),
       settings: this.runtime.settings.get(),
       homeSuggestions: this.runtime.homeSuggestions.items(),
@@ -3007,6 +3660,8 @@ export class RouterManager {
       faces: [...this.runtime.faces.list()],
       ...(update ? { update } : {}),
       pluginUpdates,
+      appUpdates,
+      feedUnreadCount: this.runtime.feed.unreadCount(),
     };
   }
 
@@ -3017,12 +3672,24 @@ export class RouterManager {
     for (const state of this.routers.values()) {
       if (state.stalled || state.disposed) continue;
       if (state.running > 0 || state.session?.isStreaming || Boolean(state.opening)) {
-        records.set(state.key, { assistantId: state.assistantId, place: placeOf(state.place), stoppedAt: now });
+        records.set(state.key, {
+          assistantId: state.assistantId,
+          place: placeOf(state.place),
+          stoppedAt: now,
+          userInitiated: state.turnUserInitiated,
+          externalDriven: state.turnExternalDriven,
+        });
       }
     }
     for (const [key, pending] of this.pendingResumes) {
       if (pending.cancelled || records.has(key)) continue;
-      records.set(key, { assistantId: pending.assistantId, place: placeOf(pending.place), stoppedAt: now });
+      records.set(key, {
+        assistantId: pending.assistantId,
+        place: placeOf(pending.place),
+        stoppedAt: now,
+        ...(pending.userInitiated !== undefined ? { userInitiated: pending.userInitiated } : {}),
+        ...(pending.externalDriven !== undefined ? { externalDriven: pending.externalDriven } : {}),
+      });
     }
     const file = join(systemDir(this.runtime.home), SHUTDOWN_TURNS_FILE);
     if (!records.size) {
@@ -3035,19 +3702,28 @@ export class RouterManager {
     renameSync(tmp, file);
   }
 
-  private takeShutdownKeys(): Set<string> {
+  private takeShutdownTurns(): Map<string, ShutdownTurnRecord> {
     const file = join(systemDir(this.runtime.home), SHUTDOWN_TURNS_FILE);
-    if (!existsSync(file)) return new Set();
+    if (!existsSync(file)) return new Map();
     try {
       const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
-      if (!Array.isArray(raw)) return new Set();
-      return new Set(
-        raw
-          .filter((item): item is { assistantId: string; place?: Place } => Boolean(item && typeof item === "object" && typeof (item as { assistantId?: unknown }).assistantId === "string"))
-          .map((item) => sessionKey(item.assistantId, placeOf(item.place))),
-      );
+      if (!Array.isArray(raw)) return new Map();
+      const map = new Map<string, ShutdownTurnRecord>();
+      for (const item of raw) {
+        if (!item || typeof item !== "object" || typeof (item as { assistantId?: unknown }).assistantId !== "string") continue;
+        const rec = item as Partial<ShutdownTurnRecord> & { assistantId: string };
+        const place = placeOf(rec.place);
+        map.set(sessionKey(rec.assistantId, place), {
+          assistantId: rec.assistantId,
+          place,
+          stoppedAt: typeof rec.stoppedAt === "string" ? rec.stoppedAt : "",
+          ...(typeof rec.userInitiated === "boolean" ? { userInitiated: rec.userInitiated } : {}),
+          ...(typeof rec.externalDriven === "boolean" ? { externalDriven: rec.externalDriven } : {}),
+        });
+      }
+      return map;
     } catch {
-      return new Set();
+      return new Map();
     } finally {
       rmSync(file, { force: true });
     }
@@ -3066,7 +3742,7 @@ export class RouterManager {
   }
 
   private hasPendingRouterApproval(assistantId: string, place: Place): boolean {
-    return this.store.approvals().some((approval) =>
+    return this.store.pendingApprovals().some((approval) =>
       approval.status === "pending" &&
       approval.source === "router" &&
       samePlace(placeOf(approval), place) &&
@@ -3089,11 +3765,12 @@ export class RouterManager {
     mkdirSync(dirname(file), { recursive: true });
     if (!existsSync(file)) writeFileSync(file, "");
     const manager = openExistingSessionManager(file, this.store.home) ?? SessionManagerImpl.open(file, dirname(file), this.store.home);
-    const lead = this.derived(assistantId, place).result.lead;
+    const lead = this.tailLead(assistantId, place);
     const id = manager.appendCustomEntry(ITEM_TYPE, { kind: "note", icon: "info", text });
     const at = manager.getEntries().find((entry) => entry.id === id)?.timestamp ?? new Date().toISOString();
     if (restartResumed !== undefined) manager.appendCustomEntry(RESTART_TYPE, { resumed: restartResumed });
     this.itemCache.delete(key);
+    this.syncSessionHead(assistantId, place);
     this.emitItem(assistantId, { kind: "note", icon: "info", text, ...(lead ? { lead: true } : {}), id, at }, place);
   }
 
@@ -3107,7 +3784,7 @@ export class RouterManager {
     this.recoveringPromise = lock;
     const tasks: ResumeTask[] = [];
     try {
-      const shutdownKeys = this.takeShutdownKeys();
+      const shutdownTurns = this.takeShutdownTurns();
       const targets: { assistantId: string; place: Place; file: string }[] = [
         ...this.store.assistants().flatMap((assistant) => [
           { assistantId: assistant.id, place: {}, file: this.store.routerFile(assistant.id) },
@@ -3129,14 +3806,20 @@ export class RouterManager {
       const detected: { assistantId: string; place: Place; key: string; file: string; inspection: InterruptedInspection }[] = [];
       for (const target of targets) {
         const key = sessionKey(target.assistantId, target.place);
-        const fromShutdown = shutdownKeys.has(key);
+        const shutdownRecord = shutdownTurns.get(key);
+        const fromShutdown = Boolean(shutdownRecord);
+        const inFlight = this.isInFlight(target.assistantId, target.place);
+        const stat = statSync(target.file, { throwIfNoEntry: false });
+        const recentlyModified = stat !== undefined && stat.size > 0 && now - stat.mtimeMs <= RECOVER_RECENT_WINDOW_MS;
+        if (!inFlight && !fromShutdown && !recentlyModified) continue;
+
         const existingState = this.routers.get(key);
         if (existingState && !existingState.running && !existingState.session?.isStreaming) {
           this.close(existingState);
           this.routers.delete(key);
         }
-        const manager = openExistingSessionManager(target.file, this.store.home);
-        if (!manager) {
+
+        if (!stat || stat.size === 0) {
           if (fromShutdown && target.place.groupId) {
             const lastGroupUser = this.store.groupItems(target.place.groupId).findLast((item) => item.kind === "user");
             const lastUserMessageAt = lastGroupUser ? parseEntryTimestamp(lastGroupUser.at) : undefined;
@@ -3147,16 +3830,36 @@ export class RouterManager {
                 danglingTools: [],
                 interruptedReason: "shutdown",
                 interruptedToolNames: [],
+                turnOrigin: {
+                  userInitiated: Boolean(shutdownRecord?.userInitiated) && !shutdownRecord?.externalDriven,
+                  externalDriven: Boolean(shutdownRecord?.externalDriven),
+                },
                 lastUserMessageAt,
                 alreadyNoted: false,
                 alreadyDeclinedResume: false,
               },
             });
+          } else if (inFlight) {
+            this.setInFlight(target.assistantId, target.place, false);
           }
           continue;
         }
 
-        const inspection = inspectInterruptedSession(manager.getBranch(), manager.buildSessionProjection().entries, fromShutdown);
+        if (!fromShutdown && !hasPossibleInterruptionFromTail(target.file, stat.size, TERMINATING_TOOLS)) {
+          if (inFlight) this.setInFlight(target.assistantId, target.place, false);
+          continue;
+        }
+
+        const manager = openExistingSessionManager(target.file, this.store.home);
+        if (!manager) {
+          if (inFlight && !fromShutdown) this.setInFlight(target.assistantId, target.place, false);
+          continue;
+        }
+
+        const inspection = inspectInterruptedSession(manager.getBranch(), manager.buildSessionProjection().entries, fromShutdown, {
+          isGroup: Boolean(target.place.groupId),
+          ...(shutdownRecord ? { shutdownRecord } : {}),
+        });
         if (inspection.danglingTools.length > 0) {
           for (const tool of inspection.danglingTools) {
             manager.appendMessage({
@@ -3169,10 +3872,17 @@ export class RouterManager {
             });
           }
           this.itemCache.delete(key);
+          this.syncSessionHead(target.assistantId, target.place);
         }
 
-        if (!inspection.interruptedReason) continue;
-        if (inspection.alreadyDeclinedResume && !fromShutdown) continue;
+        if (!inspection.interruptedReason) {
+          if (inFlight) this.setInFlight(target.assistantId, target.place, false);
+          continue;
+        }
+        if (inspection.alreadyDeclinedResume && !fromShutdown) {
+          if (inFlight) this.setInFlight(target.assistantId, target.place, false);
+          continue;
+        }
         if (inspection.lastUserMessageAt === undefined && target.place.groupId && fromShutdown) {
           const lastGroupUser = this.store.groupItems(target.place.groupId).findLast((item) => item.kind === "user");
           if (lastGroupUser) inspection.lastUserMessageAt = parseEntryTimestamp(lastGroupUser.at);
@@ -3199,13 +3909,22 @@ export class RouterManager {
           const manager = openExistingSessionManager(item.file, this.store.home);
           manager?.appendCustomEntry(RESTART_TYPE, { resumed: canResume });
           this.itemCache.delete(item.key);
+          this.syncSessionHead(item.assistantId, item.place);
         }
 
         if (canResume) {
-          const token = { assistantId: item.assistantId, place: item.place, cancelled: false };
+          const token = {
+            assistantId: item.assistantId,
+            place: item.place,
+            cancelled: false,
+            userInitiated: item.inspection.turnOrigin.userInitiated,
+            externalDriven: item.inspection.turnOrigin.externalDriven,
+          };
           this.pendingResumes.set(item.key, token);
           this.publishPlaceSummary(item.assistantId, item.place);
           tasks.push({ key: item.key, assistantId: item.assistantId, place: item.place, file: item.file, inspection: item.inspection, token });
+        } else {
+          this.setInFlight(item.assistantId, item.place, false);
         }
       }
     } finally {
@@ -3228,13 +3947,15 @@ export class RouterManager {
       if (this.disposed || token.cancelled) return;
       if (this.sessionClosed(assistantId, place)) return;
       const resumePrompt = buildResumePrompt(inspection);
+      const origin = inspection.turnOrigin;
       if (place.groupId) {
         const group = this.store.group(place.groupId);
         if (!group || !group.members.includes(assistantId)) return;
         const isHandoverPending = Boolean(group.parentId && group.handover && (!group.handover.result || !group.handover.deliveredAt));
         await this.runtime.groups.deliverEvent(place.groupId, assistantId, resumePrompt, "", {
           workDone: true,
-          userInitiated: !isHandoverPending,
+          userInitiated: !isHandoverPending && origin.userInitiated && !origin.externalDriven,
+          ...(origin.externalDriven ? { externalDriven: true } : {}),
           bypassBusy: true,
         });
         return;
@@ -3251,12 +3972,24 @@ export class RouterManager {
           knowledgeQuery: inspection.undeliveredUser.text,
           memoryRecallQuery: inspection.undeliveredUser.text,
           memoryUserText: inspection.undeliveredUser.text,
-          userInitiated: true,
+          userInitiated: !origin.externalDriven,
+          ...(origin.externalDriven ? { externalDriven: true } : {}),
           bypassBusy: true,
         });
         return;
       }
-      await this.pushEvent(assistantId, resumePrompt, { workDone: true, userInitiated: true }, undefined, place);
+      await this.pushEvent(
+        assistantId,
+        resumePrompt,
+        {
+          workDone: true,
+          userInitiated: origin.userInitiated && !origin.externalDriven,
+          ...(origin.externalDriven ? { externalDriven: true } : {}),
+          ...(inspection.eventDetails?.webhookId ? { webhookId: inspection.eventDetails.webhookId } : {}),
+        },
+        undefined,
+        place,
+      );
     } catch (error) {
       console.error(`重启续跑失败（${key}）：`, error);
     } finally {
@@ -3265,7 +3998,56 @@ export class RouterManager {
         this.pendingResumes.delete(key);
         this.publishPlaceSummary(assistantId, place);
       }
+      if (!this.routers.get(key)?.running && !this.pendingResumes.has(key)) {
+        this.setInFlight(assistantId, place, false);
+      }
     }
+  }
+
+  hasActiveWork(): boolean {
+    if (this.idleCompacting || this.pendingResumes.size > 0) return true;
+    for (const state of this.routers.values()) {
+      if (
+        state.opening ||
+        state.running > 0 ||
+        state.session?.isStreaming ||
+        state.session?.isCompacting ||
+        state.compactionPromise
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  busyDetails(): string[] {
+    const out: string[] = [];
+    for (const state of this.routers.values()) {
+      const active =
+        Boolean(state.opening) ||
+        state.running > 0 ||
+        Boolean(state.session?.isStreaming) ||
+        Boolean(state.session?.isCompacting) ||
+        Boolean(state.compactionPromise);
+      if (!active) continue;
+      const assistantName = this.store.assistant(state.assistantId)?.name ?? state.assistantId;
+      const where = state.place.groupId
+        ? `群「${this.store.group(state.place.groupId)?.name ?? state.place.groupId}」`
+        : state.place.topicId
+          ? `话题「${this.store.assistantTopic(state.assistantId, state.place.topicId)?.name ?? state.place.topicId}」`
+          : "主对话";
+      const what = state.compactionPromise || state.session?.isCompacting
+        ? "闲置整理中"
+        : state.activity?.label || (state.opening ? "正在打开会话" : "对话轮次进行中");
+      out.push(`助手「${assistantName}」（${where}，${what}）`);
+    }
+    for (const pending of this.pendingResumes.values()) {
+      if (pending.cancelled) continue;
+      const assistantName = this.store.assistant(pending.assistantId)?.name ?? pending.assistantId;
+      out.push(`助手「${assistantName}」（重启待续回合）`);
+    }
+    if (this.idleCompacting) out.push("闲置会话检查中");
+    return out;
   }
 
   /** 进程退出或测试收尾：释放所有 Router 会话。 */

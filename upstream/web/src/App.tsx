@@ -19,14 +19,15 @@ import { Apps } from "./components/Apps.tsx";
 import { Rail, Sidebar } from "./components/Sidebar.tsx";
 import { AssistantSidebar, GroupSidebar, MobileAssistantTopics, MobileTopics } from "./components/Topics.tsx";
 import { Home } from "./components/Home.tsx";
-import { FeedPage } from "./components/HomeBoard.tsx";
+import { FeedPage, FeedWatchPage } from "./components/HomeBoard.tsx";
 import { assistantSidebarFor, groupSidebarFor } from "./topics.ts";
 import { useLeave } from "./motion.ts";
 import { applyUpdate } from "./pwa.ts";
 import { gonePages, layerList, pageKey, panelAssistant, panelDesk, type GonePage } from "./panel-stack.ts";
-import { backPanel, clearNotice, closeLoginDesktop, finishLoginDesktop, panelLogin, goHome, loadDesktopWidth, loadSideWidth, openAssistant, openGroup, saveDesktopWidth, saveSideWidth, start, tick, togglePanel, toggleSideCollapsed, useApp, type PanelPage } from "./store.ts";
+import { setSideCrowded, backPanel, clearNotice, closeLoginDesktop, finishLoginDesktop, panelLogin, goHome, loadDesktopWidth, loadSideWidth, openAssistant, openGroup, saveDesktopWidth, saveSideWidth, shallow, start, tick, togglePanel, toggleSideCollapsed, useAppSelect, type PanelPage, type State } from "./store.ts";
 import { conversations, pinList } from "./home.ts";
 import { isEditableElement, resolveDesktopShortcut } from "./shortcuts.ts";
+import { sideCrowded, sideHiddenOf, type PanelMode } from "./side-fit.ts";
 import { clampSideWidth, SIDE_WIDTH_DEFAULT, SIDE_WIDTH_MAX, SIDE_WIDTH_MIN, sideWidthForKey } from "./sidebar-resize.ts";
 import { isNarrow, updateStatusColor } from "./theme.ts";
 import { useDesktopScreens } from "./desktop-screens.ts";
@@ -34,21 +35,61 @@ import { Avatar, AvatarSeriesProvider } from "./sprites.tsx";
 
 const LoginDesktop = lazy(() => import("./components/DesktopView.tsx").then((module) => ({ default: module.DesktopView })));
 
-/** 右栏的页一层层盖上去：新页从右边滑进来，下面的页不动也不隐藏；退掉的页滑出去以后再卸。换了助手直接换，不滑。 */
-function useLayers(stack: PanelPage[], owner: string | null) {
-  const [shown, setShown] = useState({ stack, owner });
-  const [gone, setGone] = useState<GonePage[]>([]);
+/** 右栏的页一层层盖上去：新页从右边滑进来，下面的页不动也不隐藏；退掉的页滑出去以后再卸。换了助手直接换，不滑。退场页锁定退出前的精确像素宽度避免重排。 */
+function useLayers(stack: PanelPage[], owner: string | null, panelWidth: number) {
+  const [shown, setShown] = useState({ stack, owner, width: panelWidth });
+  const [gone, setGone] = useState<(GonePage & { width: number })[]>([]);
   if (shown.stack !== stack || shown.owner !== owner) {
     const keys = new Set(stack.map(pageKey));
-    setGone(shown.owner !== owner ? [] : [...gone.filter((g) => !keys.has(pageKey(g.page))), ...gonePages(shown.stack, stack)]);
-    setShown({ stack, owner });
+    const added = gonePages(shown.stack, stack).map((g) => ({ ...g, width: shown.width }));
+    setGone(shown.owner !== owner ? [] : [...gone.filter((g) => !keys.has(pageKey(g.page))), ...added]);
+    setShown({ stack, owner, width: panelWidth });
+  } else if (shown.width !== panelWidth) {
+    setShown({ stack, owner, width: panelWidth });
   }
   useEffect(() => {
     if (!gone.length) return;
     const timer = setTimeout(() => setGone([]), 240);
     return () => clearTimeout(timer);
   }, [gone]);
-  return layerList(stack, gone);
+  const widthByKey = new Map<string, number>();
+  for (const g of gone) widthByKey.set(pageKey(g.page), g.width);
+  return layerList(stack, gone).map((entry) => ({
+    ...entry,
+    leaveWidth: entry.leaving ? widthByKey.get(pageKey(entry.page)) : undefined,
+  }));
+}
+
+function isOpaqueWidePage(page: PanelPage): boolean {
+  return page.kind === "file" || page.kind === "job" || page.kind === "jobs";
+}
+
+/** 按当前视口与布局纯数学算出右栏宽度（零 DOM 读取），供退场层锁定原宽。 */
+function computePanelWidth(
+  mode: PanelMode,
+  viewportWidth: number,
+  viewportHeight: number,
+  sideW: number,
+  sideHidden: boolean,
+  deskWidth?: number,
+): number {
+  const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
+  const vh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 900;
+  const gap = sideHidden ? 0 : sideW;
+  switch (mode) {
+    case "full":
+      return Math.max(360, Math.round(vw - 72 - gap));
+    case "page":
+      return Math.round(Math.min(640, Math.max(360, vw - 72 - gap - 420)));
+    case "wide":
+      return Math.round(Math.min(640, vw * 0.48));
+    case "focus":
+      return Math.round(Math.max(360, Math.min(deskWidth ?? 720, vw - 72 - gap - 420, (vh - 110) * 1.6 + 32)));
+    case "normal":
+      return Math.round(vw <= 1040 ? Math.min(360, Math.max(280, vw * 0.34)) : 360);
+    case "off":
+      return 360;
+  }
 }
 
 /** 页面已经写了「无法连接 Hob」，原始错误里重复的前缀去掉。 */
@@ -78,9 +119,49 @@ export class Crashed extends Component<{ children: ReactNode }, { error: Error |
   }
 }
 
+const EMPTY_LIST: never[] = [];
+const EMPTY_MAP: Record<string, never> = {};
+
+function pickAvatarSeries(s: State) {
+  return s.settings.settings.general.avatarSeries;
+}
+
+function pickAppShell(s: State) {
+  return {
+    phase: s.phase,
+    error: s.error,
+    notice: s.notice,
+    offline: s.offline,
+    updateReady: s.updateReady,
+    page: s.page,
+    mobile: s.mobile,
+    sel: s.sel,
+    gsel: s.gsel,
+    tsel: s.tsel,
+    hasNewTopic: Boolean(s.newTopic),
+    sideHome: s.sideHome,
+    collapsed: s.collapsed,
+    sideCollapsed: s.sideCollapsed,
+    sideCrowded: s.sideCrowded,
+    sideOverride: s.sideOverride,
+    nowWide: s.nowWide,
+    theme: s.theme,
+    sheet: s.sheet,
+    viewer: s.viewer,
+    desktopLogin: s.desktopLogin,
+    feedWatchOpen: s.feedWatchOpen,
+    panelStack: s.panelStack,
+    assistants: s.assistants ?? EMPTY_LIST,
+    assistantTopics: s.assistantTopics ?? EMPTY_LIST,
+    groups: s.groups ?? EMPTY_LIST,
+    groupPrefs: s.groupPrefs ?? EMPTY_MAP,
+    approvals: s.approvals ?? EMPTY_MAP,
+  };
+}
+
 export function App() {
-  const s = useApp();
-  const series = getAvatarSeries(s.settings.settings.general.avatarSeries);
+  const avatarSeries = useAppSelect(pickAvatarSeries);
+  const series = getAvatarSeries(avatarSeries);
   return (
     <AvatarSeriesProvider series={series}>
       <AppShell />
@@ -89,9 +170,10 @@ export function App() {
 }
 
 function AppShell() {
-  const s = useApp();
+  const s = useAppSelect(pickAppShell, shallow);
   const desktop = useDesktopScreens();
   const [narrow, setNarrow] = useState(isNarrow);
+  const [viewport, setViewport] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }));
   const chat = useLeave(s.mobile === "chat" && Boolean(s.sel ?? s.gsel), 240);
   const settings = useLeave(s.page === "settings", 180);
   const knowledge = useLeave(s.page === "knowledge", 180);
@@ -103,25 +185,29 @@ function AppShell() {
   const hasSecondarySide = Boolean(sideGroup || sideAssistant);
   const groupSide = useLeave(hasSecondarySide, 180);
   const sideTarget = useRef<{ kind: "group" | "assistant"; id: string } | undefined>(undefined);
-  if (sideGroup) sideTarget.current = { kind: "group", id: sideGroup.id };
-  else if (sideAssistant) sideTarget.current = { kind: "assistant", id: sideAssistant.id };
+  const sideSelected = useRef<{ gsel: string | null; sel: string | null; tsel: string | null; hasNewTopic: boolean }>({ gsel: null, sel: null, tsel: null, hasNewTopic: false });
+  if (sideGroup) {
+    sideTarget.current = { kind: "group", id: sideGroup.id };
+    sideSelected.current = { gsel: s.gsel, sel: s.sel, tsel: s.tsel, hasNewTopic: s.hasNewTopic };
+  } else if (sideAssistant) {
+    sideTarget.current = { kind: "assistant", id: sideAssistant.id };
+    sideSelected.current = { gsel: s.gsel, sel: s.sel, tsel: s.tsel, hasNewTopic: s.hasNewTopic };
+  }
   // 打开页面时就在群或助手二级页：直接在那，不播推入
   const sideStill = useRef(hasSecondarySide);
   if (!groupSide.mounted) sideStill.current = false;
   const mobileAssistant = !s.gsel && s.sel ? s.assistants.find((a) => a.id === s.sel && Boolean(a.topics)) : undefined;
   const topicsPane = useLeave(s.mobile !== "list" && Boolean(s.gsel || mobileAssistant), 180);
   const topicsTarget = useRef<{ kind: "group" | "assistant"; id: string } | undefined>(undefined);
-  if (s.mobile !== "list" && s.gsel) topicsTarget.current = { kind: "group", id: s.gsel };
-  else if (s.mobile !== "list" && mobileAssistant) topicsTarget.current = { kind: "assistant", id: mobileAssistant.id };
+  const topicsSelected = useRef<string | null>(null);
+  if (s.mobile !== "list" && s.gsel) {
+    topicsTarget.current = { kind: "group", id: s.gsel };
+    topicsSelected.current = s.gsel;
+  } else if (s.mobile !== "list" && mobileAssistant) {
+    topicsTarget.current = { kind: "assistant", id: mobileAssistant.id };
+    topicsSelected.current = null;
+  }
   const top = s.panelStack.at(-1);
-  const layers = useLayers(s.panelStack, s.sel);
-  const mobileLayers = layers.map(({ page, leaving }) => (
-    <div key={pageKey(page)} className={`mlayer${leaving ? " leaving" : ""}`}>
-      {page.kind === "file" ? <FilePreviewOverlay page={page} />
-        : page.kind === "job" || page.kind === "jobs" ? <JobOverlay page={page} />
-        : <Sheet page={page} leaving={false} />}
-    </div>
-  ));
 
   useLayoutEffect(() => {
     updateStatusColor(s, narrow);
@@ -153,7 +239,7 @@ function AppShell() {
   }, [s.panelStack]);
 
   useEffect(() => {
-    const onResize = () => setNarrow(isNarrow());
+    const onResize = () => { setNarrow(isNarrow()); setViewport({ width: window.innerWidth, height: window.innerHeight }); };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -218,8 +304,7 @@ function AppShell() {
   const [sideWidth, setSideWidth] = useState(loadSideWidth);
   const startSideResize = (event: React.PointerEvent<HTMLDivElement>) => {
     const stack = sidestack.current;
-    const appEl = stack?.parentElement;
-    if (!stack || !appEl || event.button !== 0) return;
+    if (!stack || event.button !== 0) return;
     event.preventDefault();
     const handle = event.currentTarget;
     handle.setPointerCapture(event.pointerId);
@@ -228,7 +313,8 @@ function AppShell() {
     stack.classList.add("resizing");
     const move = (e: PointerEvent) => {
       const next = clampSideWidth(startWidth + e.clientX - startX);
-      appEl.style.setProperty("--side-width", `${next}px`);
+      stack.style.setProperty("--side-width", `${next}px`);
+      panelwrap.current?.style.setProperty("--panel-side-w", `${next}px`);
     };
     const up = () => {
       handle.removeEventListener("pointermove", move);
@@ -274,6 +360,45 @@ function AppShell() {
     handle.addEventListener("pointerup", up);
     handle.addEventListener("pointercancel", up);
   };
+  // 右栏展开成云桌面（助手唤醒自动展开、用户点展开、接管、去登录）：要在下面的提前返回之前算，钩子顺序才不变
+  const desktopFocus = Boolean(panelLogin(s)) || s.nowWide && (!s.gsel || !top || top.kind === "member") && panelDesk(
+    s.panelStack,
+    s.sel,
+    s.gsel,
+    s.groups,
+    desktop,
+    !s.gsel && s.tsel ? { topicId: s.tsel } : undefined,
+    Boolean(!s.gsel && !s.tsel && s.assistants.find((a) => a.id === panelAssistant(s.panelStack, s.sel))?.topics),
+  ).awake;
+  const fullPage = (top?.kind === "file" || top?.kind === "job") && top.full;
+  // 任务、文件这类宽页打开时右栏自己变宽，把对话区挤窄，不盖在对话上
+  const widePage = top?.kind === "file" || top?.kind === "job" || top?.kind === "jobs";
+  // 桌面没打开对话就是首页：右栏收起，点开的任务、文件照样盖上来
+  const home = !s.sel && !s.gsel;
+  const panelMode: PanelMode = fullPage ? "full" : widePage ? "page" : home || s.collapsed ? "off" : desktopFocus ? "focus" : s.nowWide ? "wide" : "normal";
+  // 三栏摆不下时左栏先让位（side-fit.ts）；渲染期即同步得出 sideHidden，避免 useEffect 晚一帧触发对话区反向宽度抖动
+  const crowded = !narrow && s.page === "main" && sideCrowded({ viewportWidth: viewport.width, viewportHeight: viewport.height, sideWidth, panel: panelMode, deskWidth: desktopWidth });
+  useEffect(() => setSideCrowded(crowded), [crowded]);
+  const effectiveSideOverride = crowded === s.sideCrowded ? s.sideOverride : false;
+  const sideHidden = sideHiddenOf({ sideCollapsed: s.sideCollapsed, sideCrowded: crowded, sideOverride: effectiveSideOverride }) && !home;
+  const panelOpen = panelMode !== "off" && panelMode !== "full";
+  const effectiveSideMax = Math.max(248, (Number.isFinite(viewport.width) && viewport.width > 0 ? viewport.width : 1440) - 72 - (panelOpen ? 780 : 420));
+  const effectiveSideW = Math.min(sideWidth ?? SIDE_WIDTH_DEFAULT, effectiveSideMax);
+  const currentPanelWidth = computePanelWidth(panelMode, viewport.width, viewport.height, effectiveSideW, sideHidden, desktopWidth);
+  const layers = useLayers(s.panelStack, s.sel, currentPanelWidth);
+  const isCoveredJob = (page: PanelPage, leaving: boolean) => {
+    if (leaving || (page.kind !== "job" && page.kind !== "jobs")) return false;
+    const key = pageKey(page);
+    const idx = s.panelStack.findIndex((entry) => pageKey(entry) === key);
+    return idx >= 0 && s.panelStack.slice(idx + 1).some(isOpaqueWidePage);
+  };
+  const mobileLayers = layers.map(({ page, leaving }) => (
+    <div key={pageKey(page)} className={`mlayer${leaving ? " leaving" : ""}`}>
+      {page.kind === "file" ? <FilePreviewOverlay page={page} leaving={leaving} />
+        : page.kind === "job" || page.kind === "jobs" ? <JobOverlay page={page} leaving={leaving} covered={isCoveredJob(page, leaving)} />
+        : <Sheet page={page} leaving={leaving} />}
+    </div>
+  ));
   if (s.phase === "login") return <Login />;
 
   if (s.phase === "error") {
@@ -296,12 +421,12 @@ function AppShell() {
   const toast = s.notice ? (
     <div className="toast">{s.notice}</div>
   ) : s.updateReady ? (
-    <button className="upd" onClick={() => void applyUpdate()}>
+    <button type="button" className="upd" onClick={() => void applyUpdate()}>
       {t("有新版本，点击更新")}
     </button>
   ) : null;
 
-  const pushPrompt = <PushPrompt />;
+  const pushPrompt = <PushPrompt narrow={narrow} />;
   const commandPalette = <CommandPalette />;
 
   // 拖文件进窗口：只在界面里接管，登录页/连不上时不管
@@ -326,6 +451,15 @@ function AppShell() {
   const rail = narrow ? null : <Rail fixed />;
   if (s.page === "stars") return <>{rail}<Stars narrow={narrow} />{toast}{pushPrompt}{loginOverlay}{commandPalette}</>;
   if (s.page === "apps") return <>{rail}<Apps narrow={narrow} />{toast}{pushPrompt}{loginOverlay}{commandPalette}</>;
+  if (s.page === "feed") {
+    return (
+      <>
+        {rail}
+        {s.feedWatchOpen ? <FeedWatchPage narrow={narrow} /> : <FeedPage full={!narrow} standalone={narrow} />}
+        {toast}{pushPrompt}{loginOverlay}{commandPalette}
+      </>
+    );
+  }
   if (plugins.mounted) return <>{rail}<Plugins narrow={narrow} leaving={plugins.leaving} />{toast}{pushPrompt}{loginOverlay}{commandPalette}</>;
 
   if (knowledge.mounted) {
@@ -343,22 +477,6 @@ function AppShell() {
     );
   }
 
-  const fullPage = (top?.kind === "file" || top?.kind === "job") && top.full;
-  // 任务、文件这类宽页打开时右栏自己变宽，把对话区挤窄，不盖在对话上
-  const widePage = top?.kind === "file" || top?.kind === "job" || top?.kind === "jobs";
-  // 桌面没打开对话就是首页：右栏收起，点开的任务、文件照样盖上来
-  const home = !s.sel && !s.gsel;
-  const sideHidden = s.sideCollapsed && !home;
-  const desktopFocus = Boolean(panelLogin(s)) || s.nowWide && (!s.gsel || !top || top.kind === "member") && panelDesk(
-    s.panelStack,
-    s.sel,
-    s.gsel,
-    s.groups,
-    desktop,
-    !s.gsel && s.tsel ? { topicId: s.tsel } : undefined,
-    Boolean(!s.gsel && !s.tsel && s.assistants.find((a) => a.id === panelAssistant(s.panelStack, s.sel))?.topics),
-  ).awake;
-
   if (narrow) {
     return (
       <>
@@ -369,8 +487,8 @@ function AppShell() {
           {topicsPane.mounted && topicsTarget.current ? (
             <div className={`mpane topics${topicsPane.leaving ? " out" : s.mobile === "chat" ? " back" : ""}`}>
               {topicsTarget.current.kind === "group"
-                ? <MobileTopics groupId={topicsTarget.current.id} />
-                : <MobileAssistantTopics assistantId={topicsTarget.current.id} />}
+                ? <MobileTopics groupId={topicsTarget.current.id} selectedId={topicsSelected.current} leaving={topicsPane.leaving} />
+                : <MobileAssistantTopics assistantId={topicsTarget.current.id} leaving={topicsPane.leaving} />}
             </div>
           ) : null}
           {chat.mounted ? (
@@ -391,26 +509,30 @@ function AppShell() {
     );
   }
 
-  // 动态是整页：竖栏固定在最左，不算对话列表也不算右栏（像应用页）
-  if (s.page === "feed") {
-    return <>{rail}<FeedPage full />{toast}{pushPrompt}{loginOverlay}{commandPalette}</>;
-  }
+  const panelWrapStyle = desktopWidth || sideWidth
+    ? {
+        ...(desktopWidth ? { ["--desk-w" as string]: `${desktopWidth}px` } : {}),
+        ...(sideWidth ? { ["--panel-side-w" as string]: `${sideWidth}px` } : {}),
+      }
+    : undefined;
 
   return (
-    <div
-      className={`app${fullPage ? " preview-full" : ""}${sideHidden ? " side-collapsed" : ""}`}
-      style={!sideHidden && sideWidth ? { ["--side-width" as string]: `${sideWidth}px` } : undefined}
-    >
+    <div className={`app${fullPage ? " preview-full" : ""}${sideHidden ? " side-collapsed" : ""}`}>
       <Rail />
-      <div ref={sidestack} className="sidestack" inert={sideHidden}>
-        <div className={`sidepane home${hasSecondarySide ? " away" : ""}`} aria-hidden={hasSecondarySide ? true : undefined}>
+      <div
+        ref={sidestack}
+        className={`sidestack${panelOpen ? " panel-open" : ""}`}
+        style={!sideHidden && sideWidth ? { ["--side-width" as string]: `${sideWidth}px` } : undefined}
+        inert={sideHidden}
+      >
+        <div className={`sidepane home${hasSecondarySide ? " away" : ""}`} inert={hasSecondarySide} aria-hidden={hasSecondarySide ? true : undefined}>
           <Sidebar />
         </div>
         {groupSide.mounted && sideTarget.current ? (
           <div className={`sidepane grp${groupSide.leaving ? " out" : ""}${sideStill.current ? " still" : ""}`}>
             {sideTarget.current.kind === "group"
-              ? <GroupSidebar groupId={sideTarget.current.id} />
-              : <AssistantSidebar assistantId={sideTarget.current.id} />}
+              ? <GroupSidebar groupId={sideTarget.current.id} selectedId={sideSelected.current.gsel} leaving={groupSide.leaving} />
+              : <AssistantSidebar assistantId={sideTarget.current.id} selectedSel={sideSelected.current.sel} selectedTopicId={sideSelected.current.tsel} isNewTopic={sideSelected.current.hasNewTopic} leaving={groupSide.leaving} />}
           </div>
         ) : null}
         {!sideHidden ? (
@@ -426,7 +548,8 @@ function AppShell() {
             onPointerDown={startSideResize}
             onKeyDown={onSideResizeKeyDown}
             onDoubleClick={() => {
-              sidestack.current?.parentElement?.style.removeProperty("--side-width");
+              sidestack.current?.style.removeProperty("--side-width");
+              panelwrap.current?.style.removeProperty("--panel-side-w");
               setSideWidth(undefined);
               saveSideWidth(null);
             }}
@@ -434,16 +557,25 @@ function AppShell() {
         ) : null}
       </div>
       {home ? <Home /> : <Chat />}
-      {/* 右栏宽度跟根页走（收起、云桌面展开），宽页（任务、文件）打开时变宽、把对话区挤窄；上面的页一层层盖在右栏里 */}
-      <div ref={panelwrap} className={`panelwrap${fullPage ? " full" : widePage ? " wide page" : home || s.collapsed ? " off" : desktopFocus ? " wide focus" : s.nowWide ? " wide" : ""}`} style={desktopWidth ? { ["--desk-w" as string]: `${desktopWidth}px` } : undefined}>
+      {/* 右栏宽度跟根页走（收起、云桌面展开），宽页（任务、文件）打开时即时就位，上面的页纯 transform 滑入滑出 */}
+      <div
+        ref={panelwrap}
+        className={`panelwrap${fullPage ? " full" : widePage ? " wide page" : home || s.collapsed ? " off" : desktopFocus ? " wide focus" : s.nowWide ? " wide" : ""}`}
+        data-side-hidden={sideHidden ? "" : undefined}
+        style={panelWrapStyle}
+      >
         {desktopFocus && !widePage && !fullPage && !home && !s.collapsed ? <div className="panel-resize" role="separator" aria-orientation="vertical" aria-label={t("拖动调整云桌面宽度")} onPointerDown={startResize} /> : null}
         {/* 首页右栏是收起的：不渲染根页，免得回首页那一刻在滑出去的面板里重画一遍主助手的资料 */}
         {home ? null : <Panel page={null} />}
-        {layers.map(({ page, leaving }) => (
-          <div key={pageKey(page)} className={`panel-layer${page.kind === "file" || page.kind === "job" || page.kind === "jobs" ? " wide" : ""}${page.kind === "job" && page.instant ? " instant" : ""}${leaving ? " leaving" : ""}`}>
-            {page.kind === "file" ? <FilePreviewOverlay embedded page={page} />
-              : page.kind === "job" || page.kind === "jobs" ? <JobOverlay embedded page={page} />
-              : <Panel page={page} />}
+        {layers.map(({ page, leaving, leaveWidth }) => (
+          <div
+            key={pageKey(page)}
+            className={`panel-layer${page.kind === "file" || page.kind === "job" || page.kind === "jobs" ? " wide" : ""}${page.kind === "job" && page.instant ? " instant" : ""}${leaving ? " leaving" : ""}`}
+            style={leaving && leaveWidth ? { ["--leave-w" as string]: `${leaveWidth}px` } : undefined}
+          >
+            {page.kind === "file" ? <FilePreviewOverlay embedded page={page} leaving={leaving} />
+              : page.kind === "job" || page.kind === "jobs" ? <JobOverlay embedded page={page} leaving={leaving} covered={isCoveredJob(page, leaving)} />
+              : <Panel page={page} leaving={leaving} />}
           </div>
         ))}
       </div>

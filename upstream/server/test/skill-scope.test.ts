@@ -7,8 +7,12 @@ import { buildRouterTools } from "../src/router-tools.ts";
 import { assistantJobResultEvent, sedimentHint } from "../src/jobs.ts";
 import { buildSystemPrompt } from "../src/prompt.ts";
 import { generalSkillsDir, skillViews, syncGeneralIndex, visibleSkills } from "../src/skills.ts";
-import { archiveSkill, groupSkillsDir, listSkills, moveSkill, rollbackSkill, saveAssistantSkill, saveSkill, setSkillEnabled, skillIndex } from "../src/assistant-skills.ts";
+import { saveSkillDirectory } from "../src/save-skill.ts";
+import { archiveSkill, assistantSkillsDir, groupSkillsDir, listSkills, rollbackSkill, saveSkill, setSkillEnabled, skillIndex } from "../src/assistant-skills.ts";
 import { call, makeHob, text, waitFor } from "./helpers.ts";
+
+const saveAssistantSkill = (home: string, assistantId: string, skillInput: Parameters<typeof saveSkill>[1]) =>
+  saveSkill(assistantSkillsDir(home, assistantId), skillInput);
 
 const hobSkill = { name: "weekly-report", title: "每周周报", description: "每周五写周报", content: "按项目分组写" };
 
@@ -50,17 +54,18 @@ describe("谁能用哪些技能", () => {
       saveAssistantSkill(hob.home, "hob", { name: "own-only", title: "自己的", description: "单聊也能用", content: "个人步骤" });
       saveSkill(groupSkillsDir(hob.home, group.id), { name: "shared", title: "本群的", description: "群里用", content: "群步骤" });
 
-      const solo = visibleSkills(hob.runtime, "hob");
+      const solo = visibleSkills(hob.runtime, "hob").filter((skill) => skill.source !== "builtin");
       expect(solo.map((skill) => `${skill.name}:${skill.scope}`)).toEqual(["shared:assistant", "own-only:assistant"]);
-      const inGroup = visibleSkills(hob.runtime, "hob", group);
+      const inGroup = visibleSkills(hob.runtime, "hob", group).filter((skill) => skill.source !== "builtin");
       expect(inGroup.map((skill) => `${skill.name}:${skill.scope}`)).toEqual(["shared:group", "own-only:assistant"]);
-      const inTopic = visibleSkills(hob.runtime, "hob", topic);
+      const inTopic = visibleSkills(hob.runtime, "hob", topic).filter((skill) => skill.source !== "builtin");
       expect(inTopic.map((skill) => `${skill.name}:${skill.scope}`)).toEqual(["shared:group", "own-only:assistant"]);
 
       // 通用那档在前两份被盖住后只剩停用的一份，停用的不出现
       setSkillEnabled(groupSkillsDir(hob.home, group.id), "shared", false);
-      expect(visibleSkills(hob.runtime, "other").map((skill) => `${skill.name}:${skill.scope}`)).toEqual(["shared:general"]);
-      expect(visibleSkills(hob.runtime, "other")[0].version).toBe(1);
+      const otherVisible = visibleSkills(hob.runtime, "other").filter((skill) => skill.source !== "builtin");
+      expect(otherVisible.map((skill) => `${skill.name}:${skill.scope}`)).toEqual(["shared:general"]);
+      expect(otherVisible[0].version).toBe(1);
     } finally { hob.close(); }
   });
 
@@ -76,7 +81,7 @@ describe("谁能用哪些技能", () => {
       writeFileSync(join(lore, "shared", "SKILL.md"), "---\nname: shared\ndescription: Lore 里的同名技能\n---\n正文\n");
       saveSkill(generalSkillsDir(hob.home), { name: "shared", title: "通用的", description: "Hob 的", content: "步骤" });
       hob.runtime.pi.loreSkillPaths = [lore];
-      const skills = visibleSkills(hob.runtime, "hob", undefined, temp);
+      const skills = visibleSkills(hob.runtime, "hob", undefined, temp).filter((skill) => skill.source !== "builtin");
       expect(skills.map((skill) => `${skill.name}:${skill.scope}:${skill.source ?? "hob"}`)).toEqual(["shared:general:hob", "local-only:general:local"]);
       expect(skills.find((skill) => skill.name === "local-only")?.editable).toBe(false);
       // Lore 的同名那份被 Hob 的盖住，不出现
@@ -274,9 +279,9 @@ describe("新建在哪、换范围", () => {
       saveSkill(generalSkillsDir(hob.home), hobSkill);
       const routine = hob.runtime.routines.create({ assistantId: "hob", name: "周报", instruction: "写周报", schedules: ["0 9 * * *"], skill: hobSkill.name } as never);
       expect(routine).not.toHaveProperty("skill");
-      expect(() => moveSkill(join(hob.home, "assistants", "hob", "skills"), generalSkillsDir(hob.home), hobSkill.name, "已有名为 weekly-report 的通用技能")).toThrow("已有名为 weekly-report 的通用技能");
+      expect(() => saveSkillDirectory(hob.runtime, "hob", undefined, hob.home, { name: hobSkill.name, general: true }, { kind: "user" })).toThrow(`目标范围里已经有叫 ${hobSkill.name} 的技能`);
       archiveSkill(generalSkillsDir(hob.home), hobSkill.name);
-      moveSkill(join(hob.home, "assistants", "hob", "skills"), generalSkillsDir(hob.home), hobSkill.name, "冲突");
+      saveSkillDirectory(hob.runtime, "hob", undefined, hob.home, { name: hobSkill.name, general: true }, { kind: "user" });
       expect(visibleSkills(hob.runtime, "hob").map((skill) => skill.name)).toContain(hobSkill.name);
       expect(hob.runtime.store.routine(routine.id)).not.toHaveProperty("skill");
     } finally { hob.close(); }

@@ -1,4 +1,5 @@
 import { t } from "../../shared/i18n.ts";
+import { redactWebhookSecrets } from "../../shared/redact.ts";
 import { basename } from "node:path";
 import { memoryRegistry, type MemoryRegistry } from "./memory/registry.ts";
 import { browserCommandLabel } from "./transcript.ts";
@@ -24,9 +25,12 @@ export function activityLabel(
     case "reply_job": labelText = t("补充任务要求"); break;
     case "stop_job": labelText = t("停止任务"); break;
     case "ask_user": labelText = t("准备提问"); break;
+    case "submit_app_release": labelText = t("提交应用发布确认"); break;
     case "login": labelText = withValue(t("登录"), value("site")); break;
     case "set_rule": case "remove_rule": labelText = t("编辑规则"); break;
     case "create_routine": case "update_routine": case "delete_routine": labelText = withValue(t("设置定时任务"), value("name")); break;
+    case "show_webhook": labelText = t("查看 Webhook"); break;
+    case "create_webhook": case "update_webhook": case "delete_webhook": labelText = withValue(t("设置 Webhook"), value("name")); break;
     case "send_file": labelText = withValue(t("发送文件"), basename(value("path"))); break;
     case "set_avatar": labelText = t("更换头像"); break;
     case "create_assistant": labelText = t("新建助手"); break;
@@ -47,6 +51,9 @@ export function activityLabel(
     case "browser_screenshot": labelText = t("浏览器 · 截图"); break;
     case "generate_image": labelText = t("生成图片"); break;
     case "overview": labelText = t("查看工作概况"); break;
+    case "show_settings": labelText = t("查看设置"); break;
+    case "update_settings": labelText = t("修改设置"); break;
+    case "request_secret": labelText = t("请求填写密钥"); break;
     case "read_skill": labelText = withValue(t("查看技能"), value("name")); break;
     case "review_job": labelText = t("沉淀技能"); break;
     default: {
@@ -55,7 +62,8 @@ export function activityLabel(
       break;
     }
   }
-  return [...labelText].length > 24 ? `${[...labelText].slice(0, 23).join("")}…` : labelText;
+  const safeLabel = redactWebhookSecrets(labelText);
+  return [...safeLabel].length > 24 ? `${[...safeLabel].slice(0, 23).join("")}…` : safeLabel;
 }
 
 /**
@@ -63,7 +71,7 @@ export function activityLabel(
  * 最后一段太短（如「写吧。」）就带上前一段；太长就留最新的尾巴，前面用 … 代替。
  */
 export function thinkingLine(thinking: string): string | undefined {
-  const parts = thinking
+  const parts = redactWebhookSecrets(thinking)
     .split(/\n+/)
     .map((part) => part.replace(/^\s*(?:[-*#>]+|\d+[.)])\s*/, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim())
     .filter(Boolean);

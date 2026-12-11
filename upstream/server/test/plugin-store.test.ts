@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { PluginStore } from "../src/plugin-store.ts";
 import { writeSecret } from "../src/secrets.ts";
-import { seedPluginSource } from "./helpers.ts";
+import { call, makeHob, seedPluginSource, text } from "./helpers.ts";
 
 const homes: string[] = [];
 function store(): PluginStore {
@@ -153,5 +154,56 @@ describe("plugin storage", () => {
     expect(plugins.get("email")).not.toHaveProperty("config");
     expect(readFileSync(join(plugins.home, "system/secrets.json"), "utf8")).toContain(`plugin:email:profile:${profile?.id}:config:EMAIL_PASSWORD`);
     expect(readFileSync(join(plugins.home, "system/secrets.json"), "utf8")).not.toContain("plugin:email:config:EMAIL_PASSWORD");
+  });
+
+  it("旧服务迁移后可由任务调用", async () => {
+    const fixture = fileURLToPath(new URL("./fixtures/mcp-fixture.mjs", import.meta.url));
+    const hob = makeHob();
+    try {
+      const dir = join(hob.home, "system", "engine");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: { fx: { command: process.execPath, args: [fixture], exposure: "direct" } } }));
+      hob.runtime.plugins.store.migrateLegacy();
+      await hob.runtime.plugins.start();
+      hob.faux.setResponses([call("fx_echo", { message: "你好" }), call("report", { outcome: "done", result: "echo 完成" })]);
+      hob.faux.appendResponses([text("完成了。")]);
+      const job = await hob.runtime.jobs.start("hob", { title: "测 MCP", instruction: "调用 echo" });
+      await hob.runtime.jobs.waitIdle(30_000);
+      expect(hob.runtime.store.job(job.id)?.status).toBe("done");
+      expect(hob.runtime.jobs.transcript(job.id).some((step) => step.name === "fx · echo" && step.output?.includes("echo: 你好"))).toBe(true);
+    } finally {
+      await hob.runtime.plugins.close();
+      hob.close();
+    }
+  }, 60_000);
+
+  it("defaults runMode to resident without migration and enforces keepAlive and remote rules", () => {
+    const plugins = store();
+    plugins.install("email");
+    const pluginsJsonPath = join(plugins.home, "system/plugins.json");
+    const rawBefore = readFileSync(pluginsJsonPath, "utf8");
+    expect(rawBefore).not.toContain("runMode");
+    expect(plugins.runMode("email")).toBe("resident");
+    expect(plugins.view("email")).toMatchObject({ canSleep: true, plugin: { runMode: "resident" } });
+    // Reading does not rewrite plugins.json
+    expect(readFileSync(pluginsJsonPath, "utf8")).toBe(rawBefore);
+
+    plugins.patch("email", { runMode: "idle" });
+    expect(plugins.view("email").plugin.runMode).toBe("idle");
+    plugins.patch("email", { runMode: "resident" });
+    expect(plugins.view("email").plugin.runMode).toBe("resident");
+
+    // keepAlive: true plugin cannot sleep and rejects runMode changes
+    const manifestPath = join(plugins.home, "plugins/email/plugin.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.extensions["com.hob.plugins"].keepAlive = true;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    expect(plugins.view("email")).toMatchObject({ canSleep: false, plugin: { runMode: "resident" } });
+    expect(() => plugins.patch("email", { runMode: "idle" })).toThrow(/常驻/);
+
+    // Remote HTTP plugin does not expose sleep option and rejects runMode changes
+    plugins.install("gmail");
+    expect(plugins.view("gmail")).toMatchObject({ canSleep: false, plugin: { runMode: "resident" } });
+    expect(() => plugins.patch("gmail", { runMode: "idle" })).toThrow(/远程/);
   });
 });

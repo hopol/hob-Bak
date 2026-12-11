@@ -1,6 +1,6 @@
 // 文件预览：桌面右侧抽屉（可切全宽），手机全屏页。按类型选展示方式，元数据来自 /api/files/meta。
 import { t } from "../../../shared/i18n.ts";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { FileMeta, PageLive } from "../../../shared/types.ts";
 import { livePageHtml } from "../../../shared/page-shell.ts";
 import { Icon } from "../icons.tsx";
@@ -8,10 +8,12 @@ import { fileIcon } from "../file-icons.ts";
 import { numericColumns } from "../csv-columns.ts";
 import { useLeave } from "../motion.ts";
 import { copyText } from "../clipboard.ts";
-import { closeImageViewer, closePanelPages, fetchFileMeta, fileUrl, localImage, photoUrl, setNotice, togglePreviewFull, useApp, type PanelPage } from "../store.ts";
+import { closeImageViewer, closePanelPages, fetchFileMeta, fileUrl, localImage, photoUrl, setNotice, shallow, togglePreviewFull, useAppSelect, type PanelPage, type State } from "../store.ts";
 import { PanelHead } from "./PanelHead.tsx";
 import { ImageViewer } from "./ImageViewer.tsx";
 import { DelayedText } from "./Empty.tsx";
+import { ErrorState } from "./ErrorState.tsx";
+import { DelayedSkeleton } from "./Skeleton.tsx";
 import { fmtBytes, fmtWhen } from "../util.ts";
 import { Markdown } from "./Markdown.tsx";
 import { matchKnowledgeText } from "../knowledge-highlight.ts";
@@ -24,9 +26,20 @@ type Load =
   | { state: "error"; outside: boolean; message: string }
   | { state: "ok"; meta: FileMeta };
 
-export function FilePreviewOverlay({ embedded = false, page }: { embedded?: boolean; page?: PanelPage }) {
-  const s = useApp();
-  const top = page ?? s.panelStack.at(-1);
+const pickFileOverlay = (s: State) => ({ top: s.panelStack.at(-1), livePages: s.livePages });
+const pickLivePagesOnly = (s: State) => ({ top: undefined as PanelPage | undefined, livePages: s.livePages });
+
+export const FilePreviewOverlay = memo(function FilePreviewOverlay({
+  embedded = false,
+  page,
+  leaving = false,
+}: {
+  embedded?: boolean;
+  page?: PanelPage;
+  leaving?: boolean;
+}) {
+  const s = useAppSelect(page ? pickLivePagesOnly : pickFileOverlay, shallow);
+  const top = page ?? s.top;
   const preview = top?.kind === "file" ? top : null;
   const presence = useLeave(Boolean(preview), 180);
   const last = useRef(preview);
@@ -41,7 +54,10 @@ export function FilePreviewOverlay({ embedded = false, page }: { embedded?: bool
       </div>
     </div>
   );
-}
+}, (prev, next) => {
+  if (next.leaving) return true;
+  return prev.embedded === next.embedded && prev.page === next.page && prev.leaving === next.leaving;
+});
 
 function LivePreview({ page }: { page: PageLive }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -81,6 +97,7 @@ function LivePreview({ page }: { page: PageLive }) {
 /** 点开一个文件：先拉元数据，按 kind 选展示方式。 */
 function FilePreview({ path, title, find, page }: { path: string; title?: string; find?: string; page?: number }) {
   const [load, setLoad] = useState<Load>({ state: "loading" });
+  const [retryKey, setRetryKey] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -99,7 +116,7 @@ function FilePreview({ path, title, find, page }: { path: string; title?: string
     return () => {
       live = false;
     };
-  }, [path]);
+  }, [path, retryKey]);
 
   const meta = load.state === "ok" ? load.meta : null;
   const name = title ?? meta?.name ?? path.split("/").pop() ?? path;
@@ -108,21 +125,20 @@ function FilePreview({ path, title, find, page }: { path: string; title?: string
       <Head name={name} meta={meta} path={path} />
       <div className="fp-body">
         {load.state === "loading" ? (
-          <div className="fp-center dim"><DelayedText text={t("正在读取文件信息…")} /></div>
+          <DelayedSkeleton kind="detail" />
         ) : load.state === "error" ? (
           <div className="fp-center">
-            <div className="fp-nofile">
-              <Icon name="doc" size={22} />
-              <div>{load.outside ? t("这个文件不在 Hob 的数据目录或任务的工作目录里，无法预览") : load.message}</div>
-              <button
-                className="hob-btn"
-                onClick={() =>
-                  void copyText(path).then((ok) => setNotice(ok ? t("路径已复制") : t("复制失败：浏览器不允许写入剪贴板")))
-                }
-              >
-                {t("复制路径")}
-              </button>
-            </div>
+            <ErrorState
+              size="compact"
+              title={load.outside ? t("无法预览此文件") : t("文件读取失败")}
+              error={load.outside ? t("这个文件不在 Hob 的数据目录或任务的工作目录里") : load.message}
+              onRetry={load.outside ? undefined : () => setRetryKey((k) => k + 1)}
+              secondaryAction={{
+                label: t("复制路径"),
+                onClick: () =>
+                  void copyText(path).then((ok) => setNotice(ok ? t("路径已复制") : t("复制失败：浏览器不允许写入剪贴板"))),
+              }}
+            />
           </div>
         ) : (
           <Body meta={load.meta} find={find} page={page} />
@@ -134,7 +150,7 @@ function FilePreview({ path, title, find, page }: { path: string; title?: string
 
 /** 顶部：文件名、大小、修改时间、下载、在新窗口打开、全宽切换。 */
 function Head({ name, meta, path, liveStatus, disabled }: { name: string; meta: FileMeta | null; path: string; liveStatus?: string; disabled?: boolean }) {
-  const top = useApp().panelStack.at(-1);
+  const top = useAppSelect((s) => s.panelStack.at(-1));
   const full = top?.kind === "file" && top.full;
   return (
     <PanelHead className="fphead" close>
@@ -226,7 +242,7 @@ function Body({ meta, find, page }: { meta: FileMeta; find?: string; page?: numb
 /** 图片：适应宽度，点开放大（再点或 Esc 关）。 */
 /** 点开图片（openFilePreview 遇到图片）时铺在最上面。 */
 export function ImageViewerHost() {
-  const viewer = useApp().viewer;
+  const viewer = useAppSelect((s) => s.viewer);
   if (!viewer) return null;
   // svg 没有缩略图；要 inline 才不会被当附件拦下（<img> 里的 svg 不执行脚本）
   const svg = viewer.path.toLowerCase().endsWith(".svg");

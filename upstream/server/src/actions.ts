@@ -18,7 +18,9 @@ import { cardTitle, validateCard, type PluginCardSettlement } from "./cards.ts";
 import { candidateId, fillCandidate, fillLoginPage, hideSecrets, MAX_LOGIN_NOTES, rememberAutoLogin, savedUriFor, siteNameOf } from "./login.ts";
 import { generateSaveAndFill, newPasswordModeText, passwordCharactersText, NewPasswordError } from "./new-password.ts";
 import { CWD_IMMUTABLE, PRIMARY_CWD_FORBIDDEN, isWorkspaceCwdChanged, normalizeWorkspaceCwdInput, validateWorkspaceCwd } from "./workspace.ts";
+import { answerAppReleaseApproval } from "./app-publish.ts";
 import { setTopicRule } from "./topic-config.ts";
+import { saveSecretField } from "./settings-areas.ts";
 
 export interface ActionResult {
   status: number;
@@ -356,6 +358,7 @@ export async function answerCard(runtime: HobRuntime, cardId: string, input: Car
   if (!input || typeof input.action !== "object" || Array.isArray(input.action)) return { status: 400, body: { error: "卡片操作无效" } };
   if (record.owner.type === "plugin") return answerPluginCard(runtime, record, input);
   if (record.owner.type !== "assistant") return { status: 400, body: { error: "卡片主人无效" } };
+  if (record.secret) return answerSecretCard(runtime, record, input);
   const action = input.action;
   const tag = typeof action.tag === "string" ? action.tag : "";
   const name = typeof action.name === "string" ? action.name : undefined;
@@ -389,6 +392,77 @@ export async function answerCard(runtime: HobRuntime, cardId: string, input: Car
     await router.answerEvent(record.owner.assistantId, text, placeOf(record));
   } catch {
     return { status: 503, body: { error: "卡片操作已保存，但没有送回助手" } };
+  }
+  return { status: 200, body: { card: answered } };
+}
+
+/** 密钥填写卡（request_secret）：只写服务端凭据，值和原输入绝不进卡片记录或对话。 */
+async function answerSecretCard(runtime: HobRuntime, record: CardRecord, input: CardActionRequest): Promise<ActionResult> {
+  const { store, bus, router } = runtime;
+  const secretSpec = record.secret!;
+  const action = input.action;
+  const kind = typeof action.kind === "string" ? action.kind : "";
+  if (kind === "cancel") {
+    const buttonText = input.button_text || (typeof action.text === "string" ? action.text : undefined) || t("取消");
+    const answered: CardRecord = {
+      ...record,
+      status: "done",
+      result: { action, buttonText },
+      updatedAt: new Date().toISOString(),
+    };
+    store.saveCard(answered);
+    bus.emit({ type: "card", card: answered });
+    try {
+      await router.answerEvent(record.owner.assistantId, `用户取消了填写「${secretSpec.label}」。`, placeOf(record));
+    } catch {
+      return { status: 503, body: { error: "卡片操作已保存，但没有送回助手" } };
+    }
+    return { status: 200, body: { card: answered } };
+  }
+
+  const fields = input.form_value && typeof input.form_value === "object" ? input.form_value : {};
+  const rawValue = typeof fields.secret === "string" ? fields.secret : "";
+  if (!rawValue.trim()) {
+    const next: CardRecord = { ...record, feedback: { errors: { secret: t("这是必填项") } }, updatedAt: new Date().toISOString() };
+    store.saveCard(next);
+    bus.emit({ type: "card", card: next });
+    return { status: 200, body: { card: next } };
+  }
+
+  let outcome: { label: string; testResult?: string };
+  try {
+    outcome = await saveSecretField(
+      { runtime, home: runtime.home, releaseSessions: () => router.releaseSessions() },
+      secretSpec.area,
+      secretSpec.field,
+      rawValue,
+    );
+  } catch (error) {
+    const message = (error instanceof Error ? error.message : String(error)).split(rawValue.trim()).join("[已隐藏]");
+    const next: CardRecord = { ...record, feedback: { errors: { secret: message } }, updatedAt: new Date().toISOString() };
+    store.saveCard(next);
+    bus.emit({ type: "card", card: next });
+    return { status: 200, body: { card: next } };
+  }
+
+  const buttonText = input.button_text || (typeof action.text === "string" ? action.text : undefined) || t("保存");
+  const cleanRecord = { ...record };
+  delete cleanRecord.feedback;
+  const answered: CardRecord = {
+    ...cleanRecord,
+    status: "done",
+    result: { action, buttonText, fields: { secret: "••••••" }, values: { secret: "••••••" } },
+    updatedAt: new Date().toISOString(),
+  };
+  store.saveCard(answered);
+  bus.emit({ type: "card", card: answered });
+  const reply = outcome.testResult
+    ? `用户已填写并保存「${outcome.label}」。${outcome.testResult}`
+    : `用户已填写并保存「${outcome.label}」。`;
+  try {
+    await router.answerEvent(record.owner.assistantId, reply, placeOf(record));
+  } catch {
+    return { status: 503, body: { error: t("密钥已保存，但没有送回助手") } };
   }
   return { status: 200, body: { card: answered } };
 }
@@ -588,6 +662,7 @@ export async function answerApproval(runtime: HobRuntime, approvalId: string, in
   if (!approval) return { status: 404, body: { error: "审批不存在" } };
   if (approval.status !== "pending") return { status: 409, body: { error: "这个审批已答复" } };
   if (approval.app) return runtime.apps.answerAccess(approval, input.key);
+  if (approval.appRelease) return answerAppReleaseApproval(runtime, approval, input.key);
   if (input.self && approval.login) return switchLoginToSelf(runtime, approval);
   if (approval.login?.fillNewPassword) return answerFillNewPasswordApproval(runtime, approval, input);
   if (approval.login?.fillLogin) return answerFillLoginApproval(runtime, approval, input);

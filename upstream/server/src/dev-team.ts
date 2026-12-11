@@ -1,13 +1,14 @@
 // 自带的「敏捷团队」：第一次启动时建 5 个收起的助手和一个群。
 // 只建一次：标记写在 system/seeded.json；用户删了、归档了都不补回来。
 // 这 5 个是 hidden，平时从群成员里找；主助手的提示词只列没收起的助手，不会把它们当成转交对象。
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Locale } from "../../shared/i18n.ts";
 import { t } from "../../shared/i18n.ts";
 import type { Assistant, Group } from "../../shared/types.ts";
 import { archiveAssistantsDir, systemDir } from "./config.ts";
+import { listSubdirs } from "./fs-scan.ts";
 import type { CreateGroupInput } from "./groups.ts";
 import type { Store } from "./store.ts";
 import type { PluginStore } from "./plugin-store.ts";
@@ -77,7 +78,7 @@ export function migrateProductOwnerDuty(store: Store): void {
   }
 }
 
-/** 自带的 Hacker：和 Hob 一起置顶，安全和逆向的事找它。补充提示词随包带在 hacker-instructions.md，建的时候原样写进去。 */
+/** 自带的 Hacker：安全和逆向的事找它。补充提示词随包带在 hacker-instructions.md，建的时候原样写进去。 */
 export const HACKER = {
   id: "hacker",
   name: "Hacker",
@@ -101,7 +102,7 @@ export function seedHacker(store: Store, locale: Locale): void {
       sprite: HACKER.sprite,
       instructions: readFileSync(new URL("./hacker-instructions.md", import.meta.url), "utf8").trim(),
       primary: false,
-      pinned: true,
+      pinned: false,
       hidden: false,
       notify: true,
       createdAt: new Date().toISOString(),
@@ -234,8 +235,7 @@ function writeSeeded(home: string, value: SeededFile): void {
 function takenIds(store: Store): Set<string> {
   const taken = new Set(store.assistants().map((assistant) => assistant.id));
   const root = archiveAssistantsDir(store.home);
-  if (!existsSync(root)) return taken;
-  for (const folder of readdirSync(root)) {
+  for (const folder of listSubdirs(root)) {
     try {
       const profile = JSON.parse(readFileSync(join(root, folder, "profile.json"), "utf8")) as { id?: unknown };
       if (typeof profile.id === "string") taken.add(profile.id);

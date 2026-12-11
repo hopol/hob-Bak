@@ -1,4 +1,4 @@
-import { validateMcpEntry, mcpConfigPath } from "./mcp.ts";
+import { validateMcpServerConfig } from "@earendil-works/pi-mcp";
 import { newerPluginVersion } from "../../shared/plugin-version.ts";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -8,9 +8,12 @@ import { PluginSources, OFFICIAL_SOURCE } from "./plugin-sources.ts";
 import type { ProxyEnvironmentSettings } from "./network-proxy.ts";
 import { avatarSeriesDeclarations, binDeclaration, diffCapabilities, pluginCapabilities, pluginConfig, profileDeclaration, providerDeclarations, validatePluginValues, type PluginCapabilitySnapshot, type PluginConfig, type PluginConfigValue } from "./plugin-config.ts";
 import { readSecrets, writeSecret } from "./secrets.ts";
-import { systemDir } from "./config.ts";
+import { engineDir, systemDir } from "./config.ts";
+import { isDirectoryPath, isFilePath, listSubdirs } from "./fs-scan.ts";
+import { scrubSubprocessEnv } from "./subprocess-env.ts";
 import { markDefaultPluginUninstalled } from "./dev-team.ts";
 import { t } from "../../shared/i18n.ts";
+import type { PluginRunMode } from "../../shared/types.ts";
 
 export interface PluginProfile {
   id: string;
@@ -23,6 +26,7 @@ export interface InstalledPlugin {
   source: string;
   sourceName?: string;
   enabled: boolean;
+  runMode?: PluginRunMode;
   assistants?: string[];
   tools: Record<string, { enabled?: boolean }>;
   config?: Record<string, PluginConfigValue>;
@@ -46,6 +50,48 @@ const secretPrefix = (id: string) => `plugin:${id}:config:`;
 const profileSecretPrefix = (id: string, profileId: string) => `plugin:${id}:profile:${profileId}:config:`;
 const readJson = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
 const object = (value: unknown): value is Obj => value !== null && typeof value === "object" && !Array.isArray(value);
+const mcpConfigPath = (home: string): string => join(engineDir(home), "mcp.json");
+
+function validateMcpEntry(
+  name: string,
+  value: unknown,
+): { valid: true; entry: { enabled: boolean; toolExposure?: Record<string, string> } } | { valid: false; reason: string } {
+  if (name.length > 64) return { valid: false, reason: "名称只能用字母、数字、_ 和 -，最长 64 字符" };
+  const checked = validateMcpServerConfig(name, value);
+  if (checked.kind === "invalid") return { valid: false, reason: checked.error };
+  const entry = checked.config;
+  if (entry.command !== undefined && entry.url !== undefined) return { valid: false, reason: "command 和 url 不能同时出现" };
+  if (checked.kind === "stdio" && !checked.config.command.trim()) return { valid: false, reason: "command 必须是一个可执行文件（不是整条 shell 命令）" };
+  if (checked.kind === "stdio" && checked.config.cwd !== undefined && !checked.config.cwd.trim()) return { valid: false, reason: "cwd 必须是非空字符串" };
+  if (checked.kind === "http") {
+    try {
+      if (new URL(checked.config.url).pathname.replace(/\/+$/, "").endsWith("/sse")) {
+        return { valid: false, reason: "SSE 传输不受支持：请使用 streamable HTTP 地址（通常是 /mcp 结尾）" };
+      }
+    } catch { /* validateMcpServerConfig already checked url */ }
+  }
+  if (entry.timeout !== undefined && (!Number.isSafeInteger(entry.timeout) || entry.timeout > 86_400)) {
+    return { valid: false, reason: "timeout 必须是正整数（秒）" };
+  }
+  if (entry.startTimeout !== undefined && (typeof entry.startTimeout !== "number" || !Number.isFinite(entry.startTimeout) || entry.startTimeout <= 0 || entry.startTimeout > 86_400)) {
+    return { valid: false, reason: "startTimeout 必须是大于 0 的数字（秒）" };
+  }
+  if (entry.description !== undefined && entry.description.length > 300) return { valid: false, reason: "说明最多 300 字" };
+  if (entry.exposure !== undefined && entry.exposure !== "direct" && entry.exposure !== "deferred") {
+    return { valid: false, reason: "提供方式只支持 direct（直接提供）或 deferred（按需搜索）" };
+  }
+  if (entry.singleConnection !== undefined && typeof entry.singleConnection !== "boolean") {
+    return { valid: false, reason: "singleConnection 必须是布尔值" };
+  }
+  let toolExposure: Record<string, string> | undefined;
+  if (entry.toolExposure !== undefined) {
+    if (!object(entry.toolExposure) || Object.values(entry.toolExposure).some((item) => typeof item !== "string")) {
+      return { valid: false, reason: "toolExposure 必须是字符串到字符串的对象" };
+    }
+    toolExposure = entry.toolExposure as Record<string, string>;
+  }
+  return { valid: true, entry: { enabled: entry.enabled !== false, toolExposure } };
+}
 /** 只带数据的插件（声明了头像系列、或只带模型供应商）可以没有 mcp.json，当成没有服务。 */
 const mcpOrEmpty = (dir: string, manifest: unknown): Obj => {
   const mcpPath = join(dir, "mcp.json");
@@ -140,7 +186,8 @@ export class PluginStore {
     const dir = join(this.dir(id), "skills");
     if (!existsSync(dir)) return [];
     if (lstatSync(dir).isSymbolicLink()) throw new Error("插件技能目录不能是符号链接");
-    return readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory() && existsSync(join(dir, entry.name, "SKILL.md"))).map(entry => entry.name);
+    if (!isDirectoryPath(dir, { followSymlinks: false })) return [];
+    return listSubdirs(dir, { followSymlinks: false }).filter(name => isFilePath(join(dir, name, "SKILL.md")));
   }
   icon(id: string, sourceId?: string): { content: Buffer; type: string } | null {
     const installed = this.list().some(p => p.id === id) && !sourceId;
@@ -421,7 +468,8 @@ export class PluginStore {
     const manifest = { name: id, version: "1.0.0", userConfig: config };
     const mcp = { mcpServers: { [id]: entry } };
     const definitions = pluginConfig(manifest, mcp);
-    if (!legacyMcp) for (const [name, field] of Object.entries(definitions)) if (field.sensitive && values[name] === undefined && process.env[name] !== undefined) values[name] = process.env[name]!;
+    const scrubbedEnv = scrubSubprocessEnv(process.env);
+    if (!legacyMcp) for (const [name, field] of Object.entries(definitions)) if (field.sensitive && values[name] === undefined && scrubbedEnv[name] !== undefined) values[name] = scrubbedEnv[name]!;
     const plugin: InstalledPlugin = { id, version: "1.0.0", source: "custom", enabled: valid.entry.enabled, tools, config: {}, ...(legacyMcp ? { legacyMcp: true } : {}), ...(secretCommands.length ? { secretCommands } : {}) };
     const dir = this.dir(id);
     if (existsSync(dir)) throw new Error(`插件目录 ${id} 已存在`);
@@ -560,11 +608,12 @@ export class PluginStore {
     const { config, manifest } = this.files(id);
     const declarations = object(manifest.userConfig) ? manifest.userConfig : {};
     const secrets = readSecrets(this.home);
+    const scrubbedEnv = plugin.legacyMcp ? scrubSubprocessEnv(process.env) : undefined;
     const values: Record<string, PluginConfigValue> = Object.create(null);
     for (const [key, value] of Object.entries(plugin.config ?? {})) if (Object.hasOwn(config, key) && !config[key].sensitive) values[key] = value;
     for (const [key, field] of Object.entries(config)) {
       if (plugin.legacyMcp && !Object.hasOwn(declarations, key)) {
-        if (process.env[key] !== undefined) values[key] = process.env[key]!;
+        if (scrubbedEnv?.[key] !== undefined) values[key] = scrubbedEnv[key]!;
         continue;
       }
       if (!field.sensitive) continue;
@@ -689,7 +738,36 @@ export class PluginStore {
     this.write(doc);
     return p;
   }
-  patch(id: string, patch: { enabled?: boolean; assistants?: string[] | null; tools?: InstalledPlugin["tools"] }): void {
+  isKeepAlive(id: string): boolean {
+    try {
+      const { manifest } = this.files(id);
+      const extensions = manifest.extensions;
+      const hob = object(extensions) ? extensions["com.hob.plugins"] : undefined;
+      return object(hob) && hob.keepAlive === true;
+    } catch {
+      return false;
+    }
+  }
+  hasStdioService(id: string): boolean {
+    try {
+      const { mcp } = this.files(id);
+      if (!object(mcp.mcpServers)) return false;
+      return Object.values(mcp.mcpServers).some(
+        (entry) => object(entry) && typeof entry.command === "string" && entry.enabled !== false,
+      );
+    } catch {
+      return false;
+    }
+  }
+  canSleep(id: string): boolean {
+    return this.hasStdioService(id) && !this.isKeepAlive(id);
+  }
+  runMode(id: string): PluginRunMode {
+    if (this.isKeepAlive(id)) return "resident";
+    const raw = this.get(id).runMode;
+    return raw === "idle" ? "idle" : "resident";
+  }
+  patch(id: string, patch: { enabled?: boolean; runMode?: PluginRunMode; assistants?: string[] | null; tools?: InstalledPlugin["tools"] }): void {
     const doc = this.read();
     const p = doc.plugins.find(item => item.id === id);
     if (!p) throw new Error(`插件 ${id} 未安装`);
@@ -697,6 +775,12 @@ export class PluginStore {
       if (typeof patch.enabled !== "boolean") throw new Error("enabled 必须是布尔值");
       if (patch.enabled && p.needsApproval) throw new Error("插件更新后能力有变化，请先确认后再启用");
       p.enabled = patch.enabled;
+    }
+    if (patch.runMode !== undefined) {
+      if (patch.runMode !== "resident" && patch.runMode !== "idle") throw new Error("runMode 必须是 resident 或 idle");
+      if (this.isKeepAlive(id)) throw new Error("这个插件必须常驻运行，不能更改运行方式");
+      if (!this.hasStdioService(id)) throw new Error("远程插件或无本地服务的插件不支持更改运行方式");
+      p.runMode = patch.runMode;
     }
     if (patch.assistants !== undefined) { if (patch.assistants !== null && (!Array.isArray(patch.assistants) || patch.assistants.some(a => typeof a !== "string"))) throw new Error("assistants 必须是字符串数组"); if (patch.assistants === null) delete p.assistants; else p.assistants = patch.assistants; }
     if (patch.tools !== undefined) {
@@ -706,9 +790,11 @@ export class PluginStore {
     }
     this.write(doc);
   }
-  view(id: string): { plugin: InstalledPlugin; manifest: Obj; config: Record<string, Obj>; profiles?: { id: string; name: string; config: Record<string, Obj>; missing: string[] }[]; missing: string[] } {
+  view(id: string): { plugin: InstalledPlugin; manifest: Obj; config: Record<string, Obj>; profiles?: { id: string; name: string; config: Record<string, Obj>; missing: string[] }[]; missing: string[]; canSleep: boolean } {
     const plugin = this.get(id);
     const { manifest, config } = this.files(id);
+    const runMode = this.runMode(id);
+    const canSleep = this.canSleep(id);
     const fieldView = (values: Record<string, PluginConfigValue>) => Object.fromEntries(Object.entries(config).map(([key, field]) => {
       const { default: defaultValue, ...rest } = field;
       const effective = values[key] ?? defaultValue;
@@ -717,10 +803,10 @@ export class PluginStore {
     const safeManifest = { ...manifest }; delete safeManifest.userConfig;
     if (plugin.profiles) {
       const profiles = plugin.profiles.map(profile => ({ id: profile.id, name: profile.name, config: fieldView(this.profileValues(id, profile)), missing: validatePluginValues(config, this.profileValues(id, profile)) }));
-      return { plugin: { ...plugin, config: {}, profiles: plugin.profiles.map(profile => ({ ...profile, config: Object.fromEntries(Object.entries(profile.config).filter(([key]) => !config[key]?.sensitive)) })) }, manifest: safeManifest, config: {}, profiles, missing: [...new Set(profiles.flatMap(profile => profile.missing))] };
+      return { plugin: { ...plugin, runMode, config: {}, profiles: plugin.profiles.map(profile => ({ ...profile, config: Object.fromEntries(Object.entries(profile.config).filter(([key]) => !config[key]?.sensitive)) })) }, manifest: safeManifest, config: {}, profiles, missing: [...new Set(profiles.flatMap(profile => profile.missing))], canSleep };
     }
     const values = this.values(id);
     const safeConfig = Object.fromEntries(Object.entries(plugin.config ?? {}).filter(([key]) => !config[key]?.sensitive));
-    return { plugin: { ...plugin, config: safeConfig }, manifest: safeManifest, config: fieldView(values), missing: validatePluginValues(config, values) };
+    return { plugin: { ...plugin, runMode, config: safeConfig }, manifest: safeManifest, config: fieldView(values), missing: validatePluginValues(config, values), canSleep };
   }
 }

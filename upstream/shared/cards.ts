@@ -257,6 +257,8 @@ export interface CardRecord {
   owner: CardOwner;
   /** 插件卡的回调目标，只在服务端使用，不展示给模型。 */
   plugin?: { service: string; callbackTool?: string; pluginName: string; elicitation?: true };
+  /** 密钥填写卡（request_secret）：用户输入直接写进服务端凭据，不进入对话。 */
+  secret?: { area: string; field: string; label: string };
   groupId?: string;
   topicId?: string;
   card: Card;
@@ -273,6 +275,8 @@ export interface CardActionResult {
   action: Record<string, unknown>;
   buttonText?: string;
   fields?: Record<string, unknown>;
+  /** 控件原始值（如选项 value、自定义输入）；旧数据没有时回退用 fields 匹配。 */
+  values?: Record<string, unknown>;
 }
 
 export interface CardActionRequest {

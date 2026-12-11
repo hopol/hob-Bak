@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { AssistantSkill } from "../../shared/skills.ts";
 import type { Group } from "../../shared/types.ts";
+import { isDirectoryPath, isOsMetadataFile, listSubdirs } from "./fs-scan.ts";
 
 type Metadata = Omit<AssistantSkill, "name" | "description" | "path">;
 export interface SkillInput { name: string; title: string; description: string; content: string; files?: { path: string; content: string }[] }
@@ -88,26 +89,12 @@ function description(file: string): string {
   if (!value) throw new Error("技能说明缺失");
   return value;
 }
-export function readAssistantSkillBody(path: string): string {
-  return bodyOf(readFileSync(path, "utf8"));
-}
-
-/** SKILL.md 的正文（frontmatter 之后的部分）。 */
-function bodyOf(text: string): string {
-  const end = text.indexOf("\n---\n");
-  if (!text.startsWith("---\n") || end < 0) throw new Error("技能 frontmatter 无效");
-  return text.slice(end + 5).replace(/^\n/, "");
-}
 
 /** SKILL.md 的正文换掉，frontmatter 原样留着。 */
 function withBody(text: string, body: string): string {
   const end = text.indexOf("\n---\n");
   if (!text.startsWith("---\n") || end < 0) throw new Error("技能 frontmatter 无效");
   return `${text.slice(0, end + 5)}\n${body}`;
-}
-
-export function skillInstruction(titles: string[], instruction: string): string {
-  return `按技能${titles.map((title) => `「${title}」`).join("")}做（先读${titles.length === 1 ? "它" : "它们"}的 SKILL.md）。\n${instruction}`;
 }
 
 function readSkill(dir: string, name: string, data: Metadata): AssistantSkill {
@@ -175,8 +162,9 @@ export function saveSkill(dir: string, input: SkillInput, jobId?: string, replac
   }
   const existingFiles = new Set<string>();
   const collectFiles = (dirPath: string, prefix: string): void => {
-    if (!existsSync(dirPath)) return;
+    if (!isDirectoryPath(dirPath, { followSymlinks: false })) return;
     for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      if (isOsMetadataFile(entry.name)) continue;
       const path = `${prefix}/${entry.name}`;
       if (entry.isDirectory()) collectFiles(join(dirPath, entry.name), path);
       else if (entry.isFile()) existingFiles.add(path);
@@ -196,7 +184,7 @@ export function saveSkill(dir: string, input: SkillInput, jobId?: string, replac
     const snapshot = join(history, String(old.version));
     mkdirSync(snapshot);
     for (const entry of readdirSync(target)) if (entry !== ".history") cpSync(join(target, entry), join(snapshot, entry), { recursive: true });
-    const versions = readdirSync(history).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a);
+    const versions = listSubdirs(history, { followSymlinks: false }).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a);
     for (const version of versions.slice(5)) rmSync(join(history, String(version)), { recursive: true, force: true });
   } else if (!old) mkdirSync(target);
   if (replaceFiles) for (const folder of ["scripts", "references"]) rmSync(join(target, folder), { recursive: true, force: true });
@@ -210,9 +198,6 @@ export function saveSkill(dir: string, input: SkillInput, jobId?: string, replac
   all[input.name] = { title: input.title, version: old && options?.overwriteVersion ? old.version : (old?.version ?? 0) + 1, createdAt: old?.createdAt ?? now, updatedAt: now, ...(jobId ? { fromJobId: jobId } : old?.fromJobId ? { fromJobId: old.fromJobId } : {}), uses: old?.uses ?? 0, ...(old?.lastUsedAt ? { lastUsedAt: old.lastUsedAt } : {}), enabled: old?.enabled ?? true };
   saveMetadata(dir, all);
   return listSkills(dir).find((skill) => skill.name === input.name)!;
-}
-export function saveAssistantSkill(home: string, assistantId: string, input: SkillInput, jobId?: string, replaceFiles = false, options?: { overwriteVersion?: boolean }): AssistantSkill {
-  return saveSkill(assistantSkillsDir(home, assistantId), input, jobId, replaceFiles, options);
 }
 export function setSkillEnabled(dir: string, name: string, enabled: boolean): AssistantSkill {
   pathName(name);
@@ -238,26 +223,6 @@ export function archiveSkill(dir: string, name: string): void {
   delete all[name];
   saveMetadata(dir, all);
 }
-export function archiveAssistantSkill(home: string, assistantId: string, name: string): void {
-  archiveSkill(assistantSkillsDir(home, assistantId), name);
-}
-/** 换范围：连同版本历史一起搬过去，索引跟着搬；目标那档已经有同名的就报错。 */
-export function moveSkill(fromDir: string, toDir: string, name: string, conflict: string): void {
-  pathName(name);
-  if (resolve(fromDir) === resolve(toDir)) return;
-  const from = metadata(fromDir), to = metadata(toDir);
-  const data = from[name];
-  if (!data) throw new Error("技能不存在");
-  if (to[name]) throw new Error(conflict);
-  safeTree(join(fromDir, name));
-  safeTree(join(toDir, name));
-  mkdirSync(toDir, { recursive: true });
-  renameSync(join(fromDir, name), join(toDir, name));
-  to[name] = data;
-  delete from[name];
-  saveMetadata(toDir, to);
-  saveMetadata(fromDir, from);
-}
 export function recordSkillUse(dir: string, name: string): void {
   pathName(name);
   const all = metadata(dir);
@@ -266,16 +231,13 @@ export function recordSkillUse(dir: string, name: string): void {
   all[name].lastUsedAt = new Date().toISOString();
   saveMetadata(dir, all);
 }
-export function recordAssistantSkillUse(home: string, assistantId: string, name: string): void {
-  recordSkillUse(assistantSkillsDir(home, assistantId), name);
-}
 export function rollbackSkill(dir: string, name: string): AssistantSkill {
   pathName(name);
   const all = metadata(dir), target = join(dir, name);
   if (!all[name]) throw new Error("技能不存在");
   safeTree(target);
   const history = join(target, ".history");
-  const versions = existsSync(history) ? readdirSync(history).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a) : [];
+  const versions = listSubdirs(history, { followSymlinks: false }).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a);
   if (!versions.length) throw new Error("没有上一版");
   const previous = join(history, String(versions[0]));
   // 现在的这一版先进历史，再把上一版整份放回来：附件、目录结构和 frontmatter 都不动
@@ -284,7 +246,7 @@ export function rollbackSkill(dir: string, name: string): AssistantSkill {
     mkdirSync(snapshot, { recursive: true });
     for (const entry of readdirSync(target)) if (entry !== ".history") cpSync(join(target, entry), join(snapshot, entry), { recursive: true });
   }
-  const kept = readdirSync(history).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a);
+  const kept = listSubdirs(history, { followSymlinks: false }).filter((n) => /^\d+$/.test(n)).map(Number).sort((a, b) => b - a);
   for (const version of kept.slice(5)) rmSync(join(history, String(version)), { recursive: true, force: true });
   for (const entry of readdirSync(target)) if (entry !== ".history") rmSync(join(target, entry), { recursive: true, force: true });
   for (const entry of readdirSync(previous)) cpSync(join(previous, entry), join(target, entry), { recursive: true });

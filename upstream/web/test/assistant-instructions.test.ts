@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type ViteDevServer } from "vite";
-import { chromium, type Browser, type Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
+import { launchTestBrowser } from "./chrome.ts";
 
 let server: ViteDevServer;
 let browser: Browser;
@@ -13,7 +14,7 @@ beforeAll(async () => {
   const address = server.httpServer!.address();
   if (!address || typeof address === "string") throw new Error("测试服务器没有端口");
   base = `http://127.0.0.1:${address.port}`;
-  browser = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--no-sandbox"] });
+  browser = await launchTestBrowser();
   page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
 });
 
@@ -70,10 +71,12 @@ describe("助手说明界面", () => {
     await page.goto(`${base}/?mock=1&scene=readme-cards`);
     const preview = page.locator(".draft-instructions");
     const disclosure = page.locator(".draft-instructions-disclosure > .disclosure-row");
-    await preview.waitFor();
+    await disclosure.waitFor();
     expect(await disclosure.getAttribute("aria-expanded")).toBe("false");
+    expect(await preview.count()).toBe(0);
     await disclosure.click();
     expect(await disclosure.getAttribute("aria-expanded")).toBe("true");
+    await preview.waitFor();
     expect(await preview.innerText()).toContain("遇到不确定的归属时列出问题。");
     await disclosure.click();
     expect(await disclosure.getAttribute("aria-expanded")).toBe("false");

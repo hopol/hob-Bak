@@ -5,7 +5,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { Job } from "../../shared/types.ts";
 import { answerApproval } from "../src/actions.ts";
 import { JobManager, assistantJobResultEvent, jobResultEvent } from "../src/jobs.ts";
-import { saveAssistantSkill, saveSkill } from "../src/assistant-skills.ts";
+import { assistantSkillsDir, saveSkill } from "../src/assistant-skills.ts";
+
+const saveAssistantSkill = (home: string, assistantId: string, skillInput: Parameters<typeof saveSkill>[1], jobId?: string) =>
+  saveSkill(assistantSkillsDir(home, assistantId), skillInput, jobId);
 import { visibleSkills } from "../src/skills.ts";
 import { buildRouterTools } from "../src/router-tools.ts";
 import { call, makeHob, text, waitFor } from "./helpers.ts";
@@ -731,6 +734,30 @@ describe("任务做完就提醒沉淀，写明用了哪些技能", () => {
       await hob.runtime.routines.runNow(routine.id);
       expect(event).toHaveBeenCalledWith("hob", expect.stringContaining("整理简报"), expect.anything());
       expect(event.mock.calls.at(-1)?.[1]).not.toContain("按技能");
+    } finally { hob.close(); }
+  });
+
+  it("bootstrap() 不扫描 store.jobs() 和 store.approvals()，从内存返回进行中与近 24 小时任务及待审批", () => {
+    const hob = makeHob({}, { memory: "off" });
+    try {
+      const oldIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+      const recentIso = new Date(Date.now() - 10 * 60_000).toISOString();
+      hob.runtime.store.saveJob(makeJob({ id: "t-old", status: "done", createdAt: oldIso, endedAt: oldIso }));
+      hob.runtime.store.saveJob(makeJob({ id: "t-recent", status: "done", createdAt: recentIso, endedAt: recentIso }));
+      hob.runtime.store.saveJob(makeJob({ id: "t-run", status: "running", createdAt: oldIso }));
+      hob.runtime.store.saveApproval({ id: "q-router", assistantId: "hob", title: "确认吗", options: [], status: "pending", source: "router", createdAt: recentIso });
+      hob.runtime.store.saveApproval({ id: "q-job", assistantId: "hob", title: "任务问", options: [], status: "pending", source: "job", jobId: "t-run", createdAt: recentIso });
+
+      // 首次初始化 pendingApprovalMap 后再 spy，验证 bootstrap() 热请求零扫盘
+      hob.runtime.store.pendingApprovals();
+      const jobsSpy = vi.spyOn(hob.runtime.store, "jobs");
+      const approvalsSpy = vi.spyOn(hob.runtime.store, "approvals");
+
+      const boot = hob.runtime.router.bootstrap();
+      expect(jobsSpy).not.toHaveBeenCalled();
+      expect(approvalsSpy).not.toHaveBeenCalled();
+      expect(boot.jobs.map((j) => j.id)).toEqual(["t-run", "t-recent"]);
+      expect(boot.approvals.map((a) => a.id)).toEqual(["q-router"]);
     } finally { hob.close(); }
   });
 });

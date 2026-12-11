@@ -1,13 +1,15 @@
 // 首页动态：设置默认值和校验、存储（链接块、发满、重复网址、打不开）、用户反应和未读、调度（安静时段、每天上限、只排最近聊过的助手）。
 // 不碰真实模型和真实网络：链接用假的 fetch，调度把 runRound 换掉。
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_FEED, feedSettings, isFeedDailyLimit } from "../../shared/feed.ts";
 import { defaultSettings, SettingsStore } from "../src/settings.ts";
 import type { FeedSettings } from "../../shared/types.ts";
-import { makeHob, type TestHob } from "./helpers.ts";
+import { saveKiokuConnection } from "../src/memory/providers/kioku.ts";
+import { saveLoreConnection } from "../src/memory/providers/lore.ts";
+import { makeHob, text, type TestHob } from "./helpers.ts";
 
 const HTML = `<!doctype html><html><head>
 <meta property="og:site_name" content="示例站">
@@ -31,10 +33,10 @@ afterEach(() => {
 
 describe("动态设置", () => {
   it("新设置默认开、每天最多 5 条；旧设置没有这一节时补默认值", () => {
-    expect(defaultSettings("Asia/Shanghai").general.feed).toEqual({ enabled: true, dailyLimit: 5 });
+    expect(defaultSettings("Asia/Shanghai").general.feed).toEqual({ enabled: true, dailyLimit: 5, searchBudget: 30 });
     expect(feedSettings({})).toEqual(DEFAULT_FEED);
-    expect(feedSettings({ feed: { enabled: false } as unknown as FeedSettings })).toEqual({ enabled: false, dailyLimit: 5 });
-    expect(feedSettings({ feed: { enabled: true, dailyLimit: 4 } as unknown as FeedSettings })).toEqual({ enabled: true, dailyLimit: 5 });
+    expect(feedSettings({ feed: { enabled: false } as unknown as FeedSettings })).toEqual({ enabled: false, dailyLimit: 5, searchBudget: 30 });
+    expect(feedSettings({ feed: { enabled: true, dailyLimit: 4 } as unknown as FeedSettings })).toEqual({ enabled: true, dailyLimit: 5, searchBudget: 30 });
   });
 
   it("每天条数只认 3、5、10，写错直接报错；保存后读回来", () => {
@@ -42,10 +44,11 @@ describe("动态设置", () => {
     try {
       const store = new SettingsStore(home);
       const saved = store.patch(store.get().revision, { general: { feed: { enabled: false, dailyLimit: 10 } } })!;
-      expect(saved.settings.general.feed).toEqual({ enabled: false, dailyLimit: 10 });
-      expect(new SettingsStore(home).settings.general.feed).toEqual({ enabled: false, dailyLimit: 10 });
+      expect(saved.settings.general.feed).toEqual({ enabled: false, dailyLimit: 10, searchBudget: 30 });
+      expect(new SettingsStore(home).settings.general.feed).toEqual({ enabled: false, dailyLimit: 10, searchBudget: 30 });
       expect(() => store.patch(store.get().revision, { general: { feed: { enabled: true, dailyLimit: 4 } } })).toThrow(/3、5 或 10/);
       expect(() => store.patch(store.get().revision, { general: { feed: { enabled: "yes", dailyLimit: 5 } as unknown as FeedSettings } })).toThrow(/动态开关/);
+      expect(() => store.patch(store.get().revision, { general: { feed: { enabled: true, dailyLimit: 5, searchBudget: 25 } } })).toThrow(/10、30、60 或 120/);
       expect(isFeedDailyLimit(3)).toBe(true);
       expect(isFeedDailyLimit(4)).toBe(false);
     } finally {
@@ -72,28 +75,46 @@ describe("动态存储", () => {
     }
   });
 
+  it("一天的条数按醒着的时段摊开：早上发不完，傍晚还有份额", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => pageResponse()));
+    const hob = makeHob({}, { memory: "off" });
+    try {
+      withFeed(hob, { dailyLimit: 5 });
+      const morning = new Date("2026-11-27T00:30:00Z"); // 上海 08:30，醒着的第 3 格
+      expect(hob.runtime.feed.remainingToday(morning)).toBe(1);
+      expect((await hob.runtime.feed.addPost("hob", "早上一条", undefined, morning)).ok).toBe(true);
+      const later = await hob.runtime.feed.addPost("hob", "早上第二条", undefined, new Date(morning.getTime() + 31 * 60_000));
+      expect(later.ok).toBe(false);
+      if (!later.ok) expect(later.blocked).toBe("interval");
+      const evening = new Date("2026-11-27T13:45:00Z"); // 上海 21:45，最后一格
+      expect(hob.runtime.feed.remainingToday(evening)).toBe(4);
+    } finally {
+      hob.close();
+    }
+  });
+
   it("发满、重复网址、网址打不开都挡下并说原因", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => pageResponse()));
     const hob = makeHob({}, { memory: "off" });
     try {
-      const now = new Date("2026-11-27T01:30:00Z");
+      const now = new Date("2026-11-27T11:30:00Z");
       withFeed(hob, { dailyLimit: 3 });
       expect((await hob.runtime.feed.addPost("hob", "一", undefined, now)).ok).toBe(true);
-      expect((await hob.runtime.feed.addPost("hob", "二", undefined, now)).ok).toBe(true);
-      expect((await hob.runtime.feed.addPost("hob", "三", undefined, now)).ok).toBe(true);
-      const full = await hob.runtime.feed.addPost("hob", "四", undefined, now);
+      expect((await hob.runtime.feed.addPost("hob", "二", undefined, new Date(now.getTime() + 30 * 60_000))).ok).toBe(true);
+      expect((await hob.runtime.feed.addPost("hob", "三", undefined, new Date(now.getTime() + 60 * 60_000))).ok).toBe(true);
+      const full = await hob.runtime.feed.addPost("hob", "四", undefined, new Date(now.getTime() + 90 * 60_000));
       expect(full.ok).toBe(false);
       if (!full.ok) expect(full.reason).toContain("已经发满 3 条");
 
-      // 换一天，重复网址挡下
-      const tomorrow = new Date("2026-11-28T01:30:00Z");
+      // 换一天，重复网址挡下；中间隔过 30 分钟
+      const tomorrow = new Date("2026-11-28T11:30:00Z");
       expect((await hob.runtime.feed.addPost("hob", "有链接", "https://example.test/route", tomorrow)).ok).toBe(true);
-      const again = await hob.runtime.feed.addPost("hob", "同一个网址", "https://example.test/route#part", tomorrow);
+      const again = await hob.runtime.feed.addPost("hob", "同一个网址", "https://example.test/route#part", new Date(tomorrow.getTime() + 31 * 60_000));
       expect(again.ok).toBe(false);
       if (!again.ok) expect(again.reason).toContain("30 天内发过");
 
       vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("连不上"); }));
-      const broken = await hob.runtime.feed.addPost("hob", "打不开的", "https://example.test/broken", tomorrow);
+      const broken = await hob.runtime.feed.addPost("hob", "打不开的", "https://example.test/broken", new Date(tomorrow.getTime() + 62 * 60_000));
       expect(broken.ok).toBe(false);
       if (!broken.ok) expect(broken.reason).toContain("网址打不开");
     } finally {
@@ -178,7 +199,9 @@ describe("动态调度", () => {
 
       const now = new Date("2026-11-27T01:30:00Z");
       withFeed(hob, { dailyLimit: 3 });
-      for (const text of ["一", "二", "三"]) await hob.runtime.feed.addPost("hob", text, undefined, now);
+      await hob.runtime.feed.addPost("hob", "一", undefined, new Date(now.getTime() - 90 * 60_000));
+      await hob.runtime.feed.addPost("hob", "二", undefined, new Date(now.getTime() - 60 * 60_000));
+      await hob.runtime.feed.addPost("hob", "三", undefined, new Date(now.getTime() - 30 * 60_000));
       await hob.runtime.feed.look(now);
       expect(round).not.toHaveBeenCalled();
 
@@ -195,23 +218,164 @@ describe("post_feed 工具", () => {
   it("发出后告诉模型今天还能发几条；挡下时把原因交给模型", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => pageResponse()));
     const hob = makeHob({}, { memory: "off" });
+    vi.useFakeTimers();
     try {
-      const now = new Date("2026-11-27T01:30:00Z");
+      const now = new Date("2026-11-27T11:30:00Z");
+      vi.setSystemTime(now);
       withFeed(hob, { dailyLimit: 3 });
       const tool = hob.runtime.feed.postFeedTool("hob");
       const first = await tool.execute("c1", { text: "一条", url: "https://example.test/a" }, undefined as never, undefined as never, undefined as never) as { content: { text: string }[] };
       expect(first.content[0]!.text).toBe("已发出，今天还能发 2 条。");
+      vi.setSystemTime(new Date(now.getTime() + 31 * 60_000));
       const second = await tool.execute("c2", { text: "重复", url: "https://example.test/a" }, undefined as never, undefined as never, undefined as never) as { content: { text: string }[]; isError?: boolean };
       expect(second.isError).toBe(true);
       expect(second.content[0]!.text).toContain("30 天内发过");
-      // 工具用的是现在，不是测试里的 now：把当天发满再挡一次
       await hob.runtime.feed.addPost("hob", "二", undefined, new Date());
-      await hob.runtime.feed.addPost("hob", "三", undefined, new Date());
+      await hob.runtime.feed.addPost("hob", "三", undefined, new Date(now.getTime() + 62 * 60_000));
+      vi.setSystemTime(new Date(now.getTime() + 93 * 60_000));
       const full = await tool.execute("c3", { text: "四" }, undefined as never, undefined as never, undefined as never) as { content: { text: string }[] };
       expect(full.content[0]!.text).toContain("已经发满 3 条");
-      expect(now.getTime()).toBeGreaterThan(0);
     } finally {
       hob.close();
+    }
+  });
+});
+
+describe("动态会话记忆与工具边界", () => {
+  it("本地记忆下 runJudge 和 runRound 只在系统提示词放一份记忆，不挂 memory_* 或 scratchpad 工具", async () => {
+    const hob = makeHob({}, { memory: "local" });
+    try {
+      mkdirSync(join(hob.home, "system", "memory"), { recursive: true });
+      const marker = "用户周末喜欢去郊区骑行，偏好靠海路线";
+      writeFileSync(join(hob.home, "system", "memory", "MEMORY.md"), `<!-- 2026-11-24 08:00:00 [abc123] -->\n${marker}\n`);
+      hob.runtime.settings.setSearch(hob.runtime.settings.get().revision, [{ name: "tavily", enabled: true }]);
+      const assistant = hob.runtime.store.assistant("hob")!;
+
+      const captured: Array<{ system: string; tools: string[] }> = [];
+      const origOpen = hob.runtime.pi.open.bind(hob.runtime.pi);
+      vi.spyOn(hob.runtime.pi, "open").mockImplementation(async (opts) => {
+        const opened = await origOpen(opts);
+        // 触发一次 prompt 后收集真实进模型的 systemPrompt 和工具列表
+        const origPrompt = opened.session.prompt.bind(opened.session);
+        vi.spyOn(opened.session, "prompt").mockImplementation(async (input) => {
+          const res = await origPrompt(input);
+          captured.push({
+            system: opened.session.systemPrompt,
+            tools: opened.session.getActiveToolNames(),
+          });
+          return res;
+        });
+        return opened;
+      });
+
+      hob.faux.setResponses([text("暂不发布。"), text("今天没有新动态。")]);
+      const now = new Date("2026-11-27T01:30:00Z");
+      await hob.runtime.feed.runJudge(assistant, [{
+        id: "c-1", assistantId: "hob", itemId: "w-1", kind: "rss", target: "https://example.test/feed.xml", why: "用户说在等", title: "新路线", foundAt: now.toISOString(),
+      }], now);
+      await hob.runtime.feed.runRound(assistant, now);
+
+      expect(captured).toHaveLength(2);
+      for (const entry of captured) {
+        expect(entry.system.split(marker).length - 1).toBe(1);
+        expect(entry.system).not.toContain("The following memory files have been loaded");
+        expect(entry.tools.some((name) => name.startsWith("memory_") || name === "scratchpad")).toBe(false);
+      }
+    } finally {
+      hob.close();
+    }
+  });
+
+  it("外部记忆（Kioku 与 Lore）下 runJudge 和 runRound 仍能把记忆放进系统提示词且不挂记忆工具", async () => {
+    const kiokuFetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/v1/whoami")) {
+        return new Response(JSON.stringify({
+          accountName: "Tester",
+          key: { id: "k1", name: "Hob", prefix: "kk", runtimeFamily: "hob", envs: [], allowedRealms: null, focusRealms: null, canWrite: true, canResolveCredentials: false },
+          client: { slug: "hob", name: "Hob", runtimeFamily: "hob" },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.includes("/v1/boot")) {
+        return new Response(JSON.stringify({
+          entries: [{ shortId: "k-1", title: "饮食偏好", kind: "entry", content: "Kioku 记忆标记：不吃香菜，喜欢清汤锅。", updatedAt: "2026-11-20T00:00:00.000Z" }],
+          episodes: [],
+          omitted: [],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const hobKioku = makeHob({}, { memory: "kioku", fetchImpl: kiokuFetch });
+    try {
+      saveKiokuConnection(hobKioku.home, { baseUrl: "http://127.0.0.1:18999", apiKey: "kk_test" });
+      hobKioku.runtime.settings.setSearch(hobKioku.runtime.settings.get().revision, [{ name: "tavily", enabled: true }]);
+      const assistant = hobKioku.runtime.store.assistant("hob")!;
+      const captured: Array<{ system: string; tools: string[] }> = [];
+      const origOpen = hobKioku.runtime.pi.open.bind(hobKioku.runtime.pi);
+      vi.spyOn(hobKioku.runtime.pi, "open").mockImplementation(async (opts) => {
+        const opened = await origOpen(opts);
+        const origPrompt = opened.session.prompt.bind(opened.session);
+        vi.spyOn(opened.session, "prompt").mockImplementation(async (input) => {
+          const res = await origPrompt(input);
+          captured.push({ system: opened.session.systemPrompt, tools: opened.session.getActiveToolNames() });
+          return res;
+        });
+        return opened;
+      });
+      hobKioku.faux.setResponses([text("不发。"), text("跳过。")]);
+      const now = new Date("2026-11-27T01:30:00Z");
+      await hobKioku.runtime.feed.runJudge(assistant, [{
+        id: "c-1", assistantId: "hob", itemId: "w-1", kind: "rss", target: "https://example.test/feed.xml", why: "测试", title: "菜单", foundAt: now.toISOString(),
+      }], now);
+      await hobKioku.runtime.feed.runRound(assistant, now);
+      expect(captured).toHaveLength(2);
+      for (const entry of captured) {
+        expect(entry.system.split("Kioku 记忆标记：不吃香菜，喜欢清汤锅。").length - 1).toBe(1);
+        expect(entry.tools.some((name) => name.startsWith("kioku_"))).toBe(false);
+      }
+    } finally {
+      hobKioku.close();
+    }
+
+    const loreFetch = vi.fn(async (url: string) => {
+      if (url.includes("/api/lifecycle/event")) {
+        return new Response(JSON.stringify({
+          host_output: { mode: "return_value", value: { systemPromptAppend: "Lore 记忆标记：偏爱极简设计风格。" } },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+
+    const hobLore = makeHob({}, { memory: "lore", fetchImpl: loreFetch });
+    try {
+      saveLoreConnection(hobLore.home, { baseUrl: "http://127.0.0.1:18998", token: "lm_test" });
+      hobLore.runtime.settings.setSearch(hobLore.runtime.settings.get().revision, [{ name: "tavily", enabled: true }]);
+      const assistant = hobLore.runtime.store.assistant("hob")!;
+      const captured: Array<{ system: string; tools: string[] }> = [];
+      const origOpen = hobLore.runtime.pi.open.bind(hobLore.runtime.pi);
+      vi.spyOn(hobLore.runtime.pi, "open").mockImplementation(async (opts) => {
+        const opened = await origOpen(opts);
+        const origPrompt = opened.session.prompt.bind(opened.session);
+        vi.spyOn(opened.session, "prompt").mockImplementation(async (input) => {
+          const res = await origPrompt(input);
+          captured.push({ system: opened.session.systemPrompt, tools: opened.session.getActiveToolNames() });
+          return res;
+        });
+        return opened;
+      });
+      hobLore.faux.setResponses([text("不发。"), text("跳过。")]);
+      const now = new Date("2026-11-27T01:30:00Z");
+      await hobLore.runtime.feed.runJudge(assistant, [{
+        id: "c-1", assistantId: "hob", itemId: "w-1", kind: "rss", target: "https://example.test/feed.xml", why: "测试", title: "设计", foundAt: now.toISOString(),
+      }], now);
+      await hobLore.runtime.feed.runRound(assistant, now);
+      expect(captured).toHaveLength(2);
+      for (const entry of captured) {
+        expect(entry.system.split("Lore 记忆标记：偏爱极简设计风格。").length - 1).toBe(1);
+        expect(entry.tools.some((name) => name.startsWith("lore_"))).toBe(false);
+      }
+    } finally {
+      hobLore.close();
     }
   });
 });

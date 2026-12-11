@@ -1,11 +1,14 @@
 import { Children, useEffect, useRef, useState } from "react";
-import { t } from "../../../shared/i18n.ts";
-import type { PluginCatalogView, PluginServiceStatus, PluginToolLoginStatus, PluginToolView, PluginView } from "../../../shared/types.ts";
+import { t, tIn } from "../../../shared/i18n.ts";
+import type { PluginCatalogView, PluginRunMode, PluginServiceStatus, PluginToolLoginStatus, PluginToolView, PluginView } from "../../../shared/types.ts";
 import { Avatar } from "../sprites.tsx";
 import { Icon } from "../icons.tsx";
 import { MOCK, deletePlugin, deletePluginProfile, disconnectPluginOAuth, loadPluginCatalog, loadPluginLogins, loadPlugins, logoutPluginToolLogin, openAvatarSeries, openPlugins, patchPlugin, pollPluginToolLogin, removePluginLoginAuto, savePluginConfig, savePluginProfileConfig, startPluginOAuth, startPluginToolLogin, updatePlugin, updatePluginProfile, addPluginProfile, useApp } from "../store.ts";
 import { Disclosure } from "./Disclosure.tsx";
+import { ErrorState, humanizeError } from "./ErrorState.tsx";
 import { Select } from "./Select.tsx";
+import { Seg } from "./SettingsParts.tsx";
+import { DelayedSkeleton } from "./Skeleton.tsx";
 import { PluginLogins, type LoginData } from "./PluginLogins.tsx";
 import { PluginIcon, pluginDescription, pluginName, PluginStatus } from "./Plugins.tsx";
 import { DeviceCodeLoginCard } from "./DeviceCodeCard.tsx";
@@ -31,6 +34,35 @@ export function PluginUpdateRow({ version, busy, onUpdate }: { version: string; 
         {t("更新")}
       </button>
     </div>
+  );
+}
+
+export function PluginRunModeRow({
+  value,
+  busy = false,
+  onChange,
+}: {
+  value: PluginRunMode;
+  busy?: boolean;
+  onChange: (next: PluginRunMode) => void;
+}) {
+  return (
+    <section className="plugin-section">
+      <div className="plugin-list plugin-run-mode-list">
+        <div className="plugin-kv plugin-run-mode">
+          <span className="k">{t("运行方式")}</span>
+          <Seg
+            items={[
+              { key: "resident", label: t("常驻") },
+              { key: "idle", label: t("闲置休眠") },
+            ]}
+            value={value}
+            disabled={busy}
+            onChange={onChange}
+          />
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -121,7 +153,7 @@ export function FileField({ configured, onChange }: { configured: boolean; onCha
 
 export function MoreSettings({ initialOpen, children }: { initialOpen: boolean; children: React.ReactNode }) {
   const [open, setOpen] = useState(initialOpen);
-  return <Disclosure className="plugin-more" label={t("选填设置")} count={t("{n} 项", { n: Children.count(children) })} open={open} onToggle={() => setOpen(value => !value)}>{children}</Disclosure>;
+  return <Disclosure className="plugin-more" label={t("选填设置")} count={t("{n} 项", { n: Children.count(children) })} open={open} onToggle={() => setOpen(value => !value)} keepMounted>{children}</Disclosure>;
 }
 
 export function configGroups(config: PluginView["config"], values: Record<string, unknown>) {
@@ -258,7 +290,24 @@ export function PluginDetail({ id }: { id: string }) {
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
-  if (!item) return <div className="plugin-content"><div className="badline">{error}</div></div>;
+  if (!item) {
+    return (
+      <div className="plugin-content">
+        {error ? (
+          <ErrorState
+            title={t("插件详情加载失败")}
+            error={error}
+            onRetry={() => {
+              setError("");
+              void refresh().catch((e) => setError(e instanceof Error ? e.message : String(e)));
+            }}
+          />
+        ) : (
+          <DelayedSkeleton kind="detail" />
+        )}
+      </div>
+    );
+  }
 
   const hasList = item.credentialRoles?.includes("list") ?? false;
   const credentialConnected = hasList && loginData !== null;
@@ -412,7 +461,7 @@ export function PluginDetail({ id }: { id: string }) {
   const toolSummary = tools.total > 0 ? <span className="plugin-connection-tools">{t("{n} 个工具", { n: tools.total })}{tools.disabled ? `，${t("{n} 个已关", { n: tools.disabled })}` : ""}</span> : null;
   const configButton = configFields ? <button className="hob-icon-btn" title={t("修改配置")} aria-label={t("修改配置")} onClick={() => setConfigOpen(value => !value)}><Icon name="edit" size={16} /></button> : null;
   const statusBlock = serviceStatus === "connected" || serviceStatus === "idle" ? <div className="plugin-connection-top"><PluginStatus status={serviceStatus} />{toolSummary}<span className="sp" />{configButton}</div>
-    : <div className="plugin-connection-top"><PluginStatus status={serviceStatus} /><span className="sp" />{serviceStatus === "error" ? <button className="hob-icon-btn plugin-retry" title={t("重试")} aria-label={t("重试")} onClick={() => void refresh()}><Icon name="retry" size={16} /></button> : serviceOAuth.length ? <button className="hob-btn hob-btn-primary" disabled={busy || missing.length > 0} onClick={() => connect(serviceOAuth[0]!.name)}>{serviceStatus === "needs_relogin" ? t("重新连接") : serviceStatus === "needs_login" ? t("登录") : t("连接")}</button> : null}</div>;
+    : <div className="plugin-connection-top"><PluginStatus status={serviceStatus} /><span className="sp" />{serviceStatus === "error" ? <button className="hob-icon-btn plugin-retry" title={t("重试")} aria-label={t("重试")} onClick={() => void refresh()}><Icon name="retry" size={16} /></button> : serviceOAuth.length ? <button className="hob-btn hob-btn-primary" disabled={busy || missing.length > 0} onClick={() => connect(serviceOAuth[0]!.name)}>{serviceStatus === "needs_relogin" ? t("重新连接") : serviceStatus === "needs_login" ? t("登录") : tIn("动作", "连接")}</button> : null}</div>;
 
   const assistantSection = <section className="plugin-section"><h2>{t("给哪些助手用")} <span className="plugin-state">{chosenSummary(assistants.filter(a => selected.includes(a.id)).map(a => a.name), assistants.length)}</span></h2><div className="plugin-assistants">{assistants.map(a => <button type="button" role="switch" aria-label={a.name} aria-checked={selected.includes(a.id)} className={`plugin-assistant${selected.includes(a.id) ? " selected" : ""}`} key={a.id} title={a.name} onClick={() => { const next = selected.includes(a.id) ? selected.filter(value => value !== a.id) : [...selected, a.id]; void run(() => patchPlugin(id, { assistants: next })); }}><Avatar assistantId={a.id} sprite={a.sprite ?? "hob"} size={40} />{selected.includes(a.id) ? <span className="avatar-check"><Icon name="check" size={11} /></span> : null}</button>)}</div></section>;
 
@@ -453,7 +502,7 @@ export function PluginDetail({ id }: { id: string }) {
           {statusBlock}
           {serviceStatus === "pending_config" ? <div className="plugin-connection-detail">{missingText || t("请填写配置后保存，服务会自动连接。")} </div> : null}
           {serviceStatus === "needs_login" || serviceStatus === "needs_relogin" ? <div className="plugin-connection-detail">{service?.error ?? t("完成登录后，助手才能使用这个插件。")}</div> : null}
-          {serviceStatus === "error" ? <><div className="plugin-connection-detail">{t("服务返回的原话：")}</div><div className="plugin-connection-error">{service?.error ?? t("没有返回具体原因")}</div></> : null}
+          {serviceStatus === "error" ? <div className="plugin-connection-detail">{humanizeError(service?.error ?? t("没有返回具体原因"))}</div> : null}
           {toolLoginReady && toolLogin && toolLoginSignedIn ? (
             <ToolPluginLoginRow
               status={toolLogin.status}
@@ -502,6 +551,14 @@ export function PluginDetail({ id }: { id: string }) {
     ) : null}
 
     {loginData ? <PluginLogins id={id} data={loginData} canSave={item.credentialRoles?.includes("save") ?? false} canDelete={item.credentialRoles?.includes("delete") ?? false} browse={item.plugin.source === "builtin"} reload={async () => { const value = await loadPluginLogins(id, loginData.service); setLoginData(value); }} /> : null}
+
+    {item.canSleep ? (
+      <PluginRunModeRow
+        value={item.plugin.runMode ?? "resident"}
+        busy={busy}
+        onChange={(next) => void run(() => patchPlugin(id, { runMode: next }))}
+      />
+    ) : null}
 
     {item.autoLogins?.length ? <section className="plugin-section"><h2>{t("自动填写的网站")} <span className="plugin-state">{t("不用每次批准")}</span></h2><div className="plugin-list">{item.autoLogins.map((entry) => (
       <div className="plugin-tool" key={`${entry.host}:${entry.username}`}>

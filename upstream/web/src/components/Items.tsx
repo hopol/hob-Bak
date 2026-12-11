@@ -1,6 +1,6 @@
 // 对话条目的渲染：气泡、选择题、任务卡、草稿卡、文件卡、灰字提示。
-import { t } from "../../../shared/i18n.ts";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { t, tIn } from "../../../shared/i18n.ts";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { Approval, ApprovalOption, AssistantSummary, Delegation, Draft, GroupItem, GroupSummary, Item, Job, NoteIcon, SedimentStatus } from "../../../shared/types.ts";
 import { attachmentName, isImagePath } from "../../../shared/media.ts";
@@ -18,6 +18,7 @@ import { PhotoStack } from "./PhotoStack.tsx";
 import { ReplyInput } from "./ReplyInput.tsx";
 import { Avatar } from "../sprites.tsx";
 import { Icon, type IconName } from "../icons.tsx";
+import { VirtualList, type VirtualRow, type VirtualViewportProps } from "./VirtualList.tsx";
 import { fileIcon } from "../file-icons.ts";
 import { flashItem, isFresh, useLeave } from "../motion.ts";
 import { copyText } from "../clipboard.ts";
@@ -26,6 +27,7 @@ import {
   createDraft,
   fileUrl,
   discardPending,
+  getState,
   pendingKeyOf,
   pendingOf,
   photoUrl,
@@ -35,6 +37,7 @@ import {
   jumpToDelegation,
   jumpToHandback,
   openAssistantTopic,
+  openAddProvider,
   openFilePreview,
   openLoginDesktop,
   openLivePreview,
@@ -49,10 +52,11 @@ import {
   setNotice,
   setQuote,
   setText,
+  shallow,
   switchLoginSelf,
   toggleStar,
   stopJob,
-  useApp,
+  useAppSelect,
 } from "../store.ts";
 import { fmtDuration, fmtElapsed, fmtList, fmtWhen, isToday, needDivider } from "../util.ts";
 import { jobReason, jobRoundView } from "../steps.ts";
@@ -75,6 +79,7 @@ const NOTE_ICON: Record<NoteIcon, IconName> = {
   routine: "clock",
   split: "split",
   info: "info",
+  webhook: "key",
 };
 
 function NoteWithDetail({ icon, text, detail, fresh, itemId, onOpenTarget }: { icon: NoteIcon; text: string; detail: string; fresh: boolean; itemId?: string; onOpenTarget?: () => void }) {
@@ -119,7 +124,17 @@ export function starConversation(s: { gsel: string | null; sel: string | null; t
 }
 
 /** 气泡下方的一行工具：回复（引用摘要）/ 复制（原文）。 */
-function Tools({
+function isStarredInState(
+  s: { conversationStars?: Record<string, string[]>; stars: { conversation: { kind: string; id: string }; itemId: string }[] },
+  conv: { kind: string; id: string },
+  itemId: string,
+): boolean {
+  const ids = s.conversationStars?.[`${conv.kind}:${conv.id}`];
+  if (ids) return ids.includes(itemId);
+  return s.stars.some((star) => star.conversation.kind === conv.kind && star.conversation.id === conv.id && star.itemId === itemId);
+}
+
+const Tools = memo(function Tools({
   text,
   itemId,
   menu = false,
@@ -130,9 +145,15 @@ function Tools({
   menu?: boolean;
   close?: () => void;
 }) {
-  const s = useApp();
-  const conversation = starConversation(s);
-  const starred = s.stars.some((star) => star.conversation.kind === conversation.kind && star.conversation.id === conversation.id && star.itemId === itemId);
+  const { convKind, convId, starred } = useAppSelect((s) => {
+    const conv = starConversation(s);
+    return {
+      convKind: conv.kind,
+      convId: conv.id,
+      starred: isStarredInState(s, conv, itemId),
+    };
+  }, shallow);
+  const conversation = { kind: convKind, id: convId };
   const [copied, setCopied] = useState(false);
   const timer = useRef(0);
   useEffect(() => () => window.clearTimeout(timer.current), []);
@@ -163,7 +184,7 @@ function Tools({
       >
         <Icon name="reply" size={16} />{menu ? t("回复") : null}
       </button>
-      <button title={starred ? t("取消收藏") : t("收藏")} aria-label={starred ? t("取消收藏") : t("收藏")} onClick={() => void toggleStar(conversation, itemId)}><Icon name={starred ? "starFilled" : "star"} size={16} /></button>
+      <button title={starred ? t("取消收藏") : tIn("消息", "收藏")} aria-label={starred ? t("取消收藏") : tIn("消息", "收藏")} onClick={() => void toggleStar(conversation, itemId)}><Icon name={starred ? "starFilled" : "star"} size={16} /></button>
       <button
         className={copied ? "copied" : ""}
         title={copied ? t("已复制") : t("复制")}
@@ -175,14 +196,20 @@ function Tools({
     </div>
     </>
   );
-}
+});
 
 type Popup = { anchor: HTMLElement; item: Item; text: string; right: boolean };
 
 function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; close: () => void; selectText: () => void; closing: boolean }) {
-  const s = useApp();
-  const conversation = starConversation(s);
-  const starred = s.stars.some((star) => star.conversation.kind === conversation.kind && star.conversation.id === conversation.id && star.itemId === popup.item.id);
+  const { convKind, convId, starred } = useAppSelect((s) => {
+    const conv = starConversation(s);
+    return {
+      convKind: conv.kind,
+      convId: conv.id,
+      starred: isStarredInState(s, conv, popup.item.id),
+    };
+  }, shallow);
+  const conversation = { kind: convKind, id: convId };
   const menu = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ top: number; left: number; above: boolean } | null>(null);
   useLayoutEffect(() => {
@@ -237,7 +264,7 @@ function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; clo
     if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) close();
   }}>
     {actionsFor(popup.item.kind).map((action) => <button key={action} onClick={() => run(action)}>
-      <span>{action === "reply" ? t("回复") : action === "copy" ? t("复制") : action === "select" ? t("选择文字") : action === "star" ? (starred ? t("取消收藏") : t("收藏")) : t("查看任务详情")}</span>
+      <span>{action === "reply" ? t("回复") : action === "copy" ? t("复制") : action === "select" ? t("选择文字") : action === "star" ? (starred ? t("取消收藏") : tIn("消息", "收藏")) : t("查看任务详情")}</span>
       <Icon name={action === "reply" ? "reply" : action === "copy" ? "copy" : action === "select" ? "textSelect" : action === "star" ? (starred ? "starFilled" : "star") : "chev"} size={17} />
     </button>)}
   </div>, document.body);
@@ -262,8 +289,19 @@ function took(job: Job): string | undefined {
   return ms === undefined ? undefined : fmtDuration(ms);
 }
 
-function JobCard({ job: current, round, fresh, itemId }: { job: Job; round?: number; fresh: boolean; itemId: string }) {
-  const s = useApp(); // 活动流／状态在 store 里更新，这里跟着重渲染
+function sameArrayRef<T>(a: readonly T[], b: readonly T[]): boolean {
+  return a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+}
+
+type AssistantFace = { id: string; name: string; sprite: string; topics?: AssistantSummary["topics"] };
+function sameAssistantFace(a: AssistantFace | null, b: AssistantFace | null): boolean {
+  return a === b || (Boolean(a && b) && a!.id === b!.id && a!.name === b!.name && a!.sprite === b!.sprite && a!.topics === b!.topics);
+}
+function sameAssistantFaces(a: readonly (AssistantFace | null)[], b: readonly (AssistantFace | null)[]): boolean {
+  return a.length === b.length && a.every((x, i) => sameAssistantFace(x, b[i]!));
+}
+
+const JobCard = memo(function JobCard({ job: current, round, fresh, itemId }: { job: Job; round?: number; fresh: boolean; itemId: string }) {
   const job = jobRoundView(current, round);
   const past = job !== current; // 续做之前的那几轮：停在那一轮结束时，没有按钮
   const [replying, setReplying] = useState(false);
@@ -280,10 +318,20 @@ function JobCard({ job: current, round, fresh, itemId }: { job: Job; round?: num
   const [swapped, setSwapped] = useState(false); // 状态刚变过：图标播淡出／弹一下
   const reply = useLeave(replying, 200);
   const running = job.status === "running";
+  // 只有正在跑的任务卡跟着定时 tick 刷新用时，已结束的任务不重画
+  useAppSelect((s) => (running ? s.tick : 0));
   const canReply = !past && (running || job.status === "waiting");
   const bad = job.status === "stuck" || job.status === "failed";
   const reason = jobReason(job);
-  const owner = s.assistants.find((a) => a.id === job.assistantId);
+  const owner = useAppSelect((s) => {
+    const a = s.assistants.find((x) => x.id === job.assistantId);
+    return a ? { id: a.id, name: a.name, sprite: a.sprite } : null;
+  }, sameAssistantFace);
+  const waitTitle = useAppSelect((s) => (job.status === "queued" && job.after?.length === 1 ? s.jobs[job.after[0]!]?.title : undefined));
+  const waitJobs = useMemo(
+    () => (job.status === "queued" && job.after?.length === 1 && waitTitle ? ({ [job.after[0]!]: { title: waitTitle } } as Record<string, Job>) : ({} as Record<string, Job>)),
+    [job.status, job.after, waitTitle],
+  );
 
   // 沉淀状态：每一轮显示自己那一份；沉淀被接着说停下时这一行淡出
   const kept = useRef<SedimentStatus | undefined>(undefined);
@@ -316,7 +364,7 @@ function JobCard({ job: current, round, fresh, itemId }: { job: Job; round?: num
           {owner ? <span className="jav"><Avatar assistantId={owner.id} sprite={owner.sprite} size={40} /></span> : null}
           <span className="jt">{job.routineId ? <Icon name="clock" size={14} /> : null}{job.title}</span>
           <span className="stline">
-            <StatusTag meta={jobStatusMeta(job, s.jobs)} card animated swapped={swapped}>
+            <StatusTag meta={jobStatusMeta(job, waitJobs)} card animated swapped={swapped}>
               {running ? ` · ${fmtElapsed(job.startedAt ?? job.createdAt)}` : took(job) ? ` · ${t("用时 {duration}", { duration: took(job)! })}` : null}
             </StatusTag>
           </span>
@@ -369,19 +417,22 @@ function JobCard({ job: current, round, fresh, itemId }: { job: Job; round?: num
       </div>
     </div>
   );
-}
+});
 
-function DraftCard({ draft }: { draft: Draft }) {
-  const s = useApp();
+const DraftCard = memo(function DraftCard({ draft }: { draft: Draft }) {
   const [showInstructions, setShowInstructions] = useState(false);
   const [topics, setTopics] = useState(Boolean(draft.topics));
   useEffect(() => setTopics(Boolean(draft.topics)), [draft.topics]);
-  const created = draft.status === "created" && draft.createdAssistantId;
+  const created = Boolean(draft.status === "created" && draft.createdAssistantId);
   // 建好以后：头像跟着新助手走，细节收起来，留职责和「查看」
-  const made = created ? s.assistants.find((a) => a.id === draft.createdAssistantId) : undefined;
+  const made = useAppSelect((s) => {
+    if (!created) return null;
+    const a = s.assistants.find((x) => x.id === draft.createdAssistantId);
+    return a ? { id: a.id, name: a.name, sprite: a.sprite, topics: a.topics } : null;
+  }, sameAssistantFace);
   // 卡片上的头像按 draft.sprite 指向的头像在当前这一套里取图：和建成后的样子一致
   // 建出来的助手归档了：点过去也没这人了，就说明一下
-  const archived = Boolean(created) && !made;
+  const archived = created && !made;
   const modeValue = created ? Boolean(made?.topics ?? draft.topics) : topics;
   return (
     <div className="draft">
@@ -393,7 +444,7 @@ function DraftCard({ draft }: { draft: Draft }) {
           </div>
         </div>
         <div className="kv">
-          <span className="k">{t("职责")}</span>
+          <span className="k">{tIn("助手", "职责")}</span>
           <span>{draft.dutyLong}</span>
         </div>
         {draft.cwd ? (
@@ -449,16 +500,22 @@ function DraftCard({ draft }: { draft: Draft }) {
         </div>
     </div>
   );
-}
+});
 
-function DelegationCard({ delegation, fresh, itemId }: { delegation: Delegation; fresh: boolean; itemId?: string }) {
-  const s = useApp();
+const DelegationCard = memo(function DelegationCard({ delegation, fresh, itemId }: { delegation: Delegation; fresh: boolean; itemId?: string }) {
   const previousStatus = useRef(delegation.status);
   const changed = previousStatus.current !== delegation.status;
   useEffect(() => { previousStatus.current = delegation.status; }, [delegation.status]);
-  const target = s.assistants.find((a) => a.id === delegation.to);
+  const target = useAppSelect((s) => {
+    const a = s.assistants.find((x) => x.id === delegation.to);
+    return a ? { id: a.id, name: a.name, sprite: a.sprite } : null;
+  }, sameAssistantFace);
   const name = target?.name ?? delegation.to;
-  const approvals = Object.values(s.approvals).filter((approval) => approval.status === "pending" && (delegation.approvalIds ?? []).includes(approval.id) && approval.source !== "job");
+  const jobs = useAppSelect((s) => delegation.jobIds.map((id) => s.jobs[id]), sameArrayRef);
+  const approvals = useAppSelect(
+    (s) => Object.values(s.approvals).filter((approval) => approval.status === "pending" && (delegation.approvalIds ?? []).includes(approval.id) && approval.source !== "job"),
+    sameArrayRef,
+  );
   return (
     <div className={`hov${fresh ? " enter" : ""}`} id={`delegation-${delegation.id}`} data-item-id={itemId}>
       {/* 整张卡点进接手的助手（和任务卡一样整张可点、悬停整张变底色）；里面的任务行、提问、按钮各管各的 */}
@@ -475,8 +532,8 @@ function DelegationCard({ delegation, fresh, itemId }: { delegation: Delegation;
           <span className="jt">{t("交给「{name}」", { name })}</span>
           <span key={delegation.status} className={changed ? "status-fade" : undefined}><StatusTag meta={DELEGATION_STATUS[delegation.status]} card /></span>
         </div>
-        {delegation.jobIds.map((id) => {
-          const job = s.jobs[id];
+        {jobs.map((job, idx) => {
+          const id = delegation.jobIds[idx]!;
           // 卡头已经写了总状态，这里每个任务只给图标（悬停看文字），不再重复「待确认」这类字
           return job ? (
             <button className={`delegation-job ${job.status}`} key={id} onClick={() => openJob(id)} title={JOB_STATUS[job.status].text}>
@@ -495,9 +552,9 @@ function DelegationCard({ delegation, fresh, itemId }: { delegation: Delegation;
       </div>
     </div>
   );
-}
+});
 
-function ApprovalCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
+const ApprovalCard = memo(function ApprovalCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
   const record = useMemo(() => approvalToCardRecord(approval), [approval]);
   return (
     <CardView
@@ -511,14 +568,14 @@ function ApprovalCard({ approval, fresh }: { approval: Approval; fresh: boolean 
       }}
     />
   );
-}
+});
 
-function QuestionCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
+const QuestionCard = memo(function QuestionCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
   if (approval.login?.fillNewPassword) return <FillNewPasswordCard approval={approval} fresh={fresh} />;
   if (approval.login?.fillLogin) return <FillLoginCard approval={approval} fresh={fresh} />;
   if (approval.login?.entry) return <LoginEntryCard approval={approval} fresh={fresh} />;
   return approval.login ? <LoginCard approval={approval} fresh={fresh} /> : <ApprovalCard approval={approval} fresh={fresh} />;
-}
+});
 
 /** 批准卡、录入卡上点了「我自己登录」：同一张卡换成自己登录卡的样子（标题换成「需要登录：网站」，reason 照旧），还挂着等用户登完 */
 function SelfLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
@@ -526,8 +583,8 @@ function SelfLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean
 }
 
 /** 「我自己登录」的文字按钮：放按钮行最左边，右边仍是原来的按钮 */
-function SelfLoginButton({ approvalId }: { approvalId: string }) {
-  return <button className="hob-btn hob-btn-ghost qfill-self" onClick={() => void switchLoginSelf(approvalId)}>{t("我自己登录")}</button>;
+function SelfLoginButton({ approvalId, disabled = false, chosen = false }: { approvalId: string; disabled?: boolean; chosen?: boolean }) {
+  return <button className={`hob-btn hob-btn-ghost qfill-self${chosen ? " hc-btn-chosen" : ""}`} disabled={disabled} aria-pressed={chosen ? true : undefined} onClick={() => void switchLoginSelf(approvalId)}>{chosen ? <Icon name="check" size={14} /> : null}{t("我自己登录")}</button>;
 }
 
 function passwordCharacterText(characters: string[]): string {
@@ -541,22 +598,32 @@ function FillNewPasswordCard({ approval, fresh }: { approval: Approval; fresh: b
   const fill = approval.login!.fillNewPassword!;
   const [folder, setFolder] = useState(fill.folder ?? "");
   const pending = approval.status === "pending" && fill.state === "pending";
+  const expired = approval.status === "expired";
+  const disabled = !pending;
   const done = fill.state === "filled";
   const websiteMatch = fill.mode === "register" ? t("和注册页一致") : t("和保存的网址一致");
   const submit = (key: ApprovalOption["key"]) => void answer(approval.id, { key, ...(fill.mode === "register" ? { folder } : {}) });
+  const chosenA = !expired && approval.status === "answered" && approval.chosen === "A";
+  const chosenB = !expired && approval.status === "answered" && approval.chosen === "B";
   return (
-    <div className={`b q qfill${fresh ? " enter" : ""}`}>
+    <div className={`b q qfill${disabled ? " hc-disabled" : ""}${fresh ? " enter" : ""}`}>
       <div className="qfill-source"><Icon name="key" size={16} />{fill.mode === "register" ? t("Hob · 注册新账号") : t("Hob · 修改密码")}</div>
-      <div className="qt">{approval.title}</div>
-      {pending ? <div className="qs">{approval.detail}</div> : null}
+      <div className="hc-head">
+        <div className="qt">{approval.title}</div>
+        {expired ? <span className="hob-tag hc-ended-tag">{t("已结束")}</span> : null}
+      </div>
+      {approval.detail ? <div className="qs">{approval.detail}</div> : null}
       <div className="qfill-group">
-        <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{fill.host}</span>{pending ? <span className="qfill-ok"><Icon name="check" size={13} />{websiteMatch}</span> : null}</div>
+        <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{fill.host}</span><span className="qfill-ok"><Icon name="check" size={13} />{websiteMatch}</span></div>
         <div className="qfill-row"><span className="qfill-label">{t("用户名")}</span><span className="qfill-value">{fill.username}</span></div>
         <div className="qfill-row"><span className="qfill-label">{t("密码")}</span><span className="qfill-value">{t("{provider} 生成", { provider: fill.providerName })}</span><span className="qfill-provider">{t("{length} 位 · {characters}", { length: fill.length, characters: passwordCharacterText(fill.characters) })}</span></div>
-        {fill.mode === "register" && pending ? <div className="qfill-row"><span className="qfill-label">{t("存到")}</span><span className="qfill-selectwrap"><select className="qfill-select" value={folder} onChange={(event) => setFolder(event.target.value)}><option value="">{t("不放进文件夹")}</option>{fill.folders.map((item) => <option key={item} value={item}>{item}</option>)}</select><Icon name="down" size={13} /></span></div> : null}
+        {fill.mode === "register" ? <div className="qfill-row"><span className="qfill-label">{t("存到")}</span><span className="qfill-selectwrap"><select className="qfill-select" disabled={disabled} value={disabled ? (fill.folder ?? "") : folder} onChange={(event) => setFolder(event.target.value)}><option value="">{t("不放进文件夹")}</option>{fill.folders.map((item) => <option key={item} value={item}>{item}</option>)}</select><Icon name="down" size={13} /></span></div> : null}
       </div>
       {fill.state === "failed" ? <div className="qfill-result bad">{fill.result}</div> : done ? <div className="qfill-result"><Icon name="check" size={15} />{fill.result}</div> : fill.state === "rejected" ? <div className="qfill-result">{t("已拒绝")}</div> : null}
-      {pending ? <div className="qfoot qacts"><button className="hob-btn" onClick={() => submit("A")}>{t("不允许")}</button><button className="hob-btn hob-btn-primary" onClick={() => submit("B")}>{t("生成并填写")}</button></div> : null}
+      <div className="qfoot qacts">
+        <button className={`hob-btn${chosenA ? " hc-btn-chosen" : ""}`} disabled={disabled} aria-pressed={chosenA ? true : undefined} onClick={() => submit("A")}>{chosenA ? <Icon name="check" size={14} /> : null}{t("不允许")}</button>
+        <button className={`hob-btn hob-btn-primary${chosenB ? " hc-btn-chosen" : ""}`} disabled={disabled} aria-pressed={chosenB ? true : undefined} onClick={() => submit("B")}>{chosenB ? <Icon name="check" size={14} /> : null}{t("生成并填写")}</button>
+      </div>
     </div>
   );
 }
@@ -565,20 +632,28 @@ function FillLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean
   const fill = approval.login!.fillLogin!;
   // 先调完所有 hook 再按状态换成自己登录卡：同一张卡点了「我自己登录」会就地换样子，hook 数不能变
   const [selected, setSelected] = useState(fill.chosenId ?? (fill.candidates.length === 1 ? `${fill.candidates[0]!.provider}:${fill.candidates[0]!.id}` : ""));
-  if (approval.status === "pending" && fill.state === "self") return <SelfLoginCard approval={approval} fresh={fresh} />;
+  if (approval.status !== "answered" && fill.state === "self") return <SelfLoginCard approval={approval} fresh={fresh} />;
   const chosen = fill.candidates.find((candidate) => `${candidate.provider}:${candidate.id}` === (fill.chosenId ?? selected)) ?? fill.candidates[0];
   const pending = approval.status === "pending" && fill.state !== "mismatch";
+  const expired = approval.status === "expired";
+  const disabled = approval.status !== "pending";
   const status = fill.state === "failed" ? fill.result : fill.state === "rejected" ? t("已拒绝") : fill.state === "self" ? t("已选择自己登录") : fill.state === "filled" ? fill.result : undefined;
   const providerNames = [...new Set(fill.candidates.map((candidate) => candidate.providerName))].join(t("、"));
   const savedHosts = [...new Set(fill.candidates.flatMap((candidate) => candidate.uris.map((entry) => {
     const uri = typeof entry === "string" ? entry : entry.uri;
     try { return new URL(uri).host || uri; } catch { return uri; }
   })))];
+  const activeCandidateId = expired ? "" : disabled ? (fill.chosenId ?? (fill.candidates.length === 1 ? `${fill.candidates[0]!.provider}:${fill.candidates[0]!.id}` : "")) : selected;
+  const chosenSelf = !expired && approval.status === "answered" && fill.state === "self";
+  const chosenKey = !expired && approval.status === "answered" && fill.state !== "self" ? approval.chosen : undefined;
   return (
-    <div className={`b q qfill${fresh ? " enter" : ""}`}>
+    <div className={`b q qfill${disabled ? " hc-disabled" : ""}${fresh ? " enter" : ""}`}>
       <div className="qfill-source"><Icon name="key" size={16} />{t("Hob · 填写登录")}</div>
-      <div className="qt">{approval.title}</div>
-      {pending ? <div className="qs">{approval.detail}</div> : null}
+      <div className="hc-head">
+        <div className="qt">{approval.title}</div>
+        {expired ? <span className="hob-tag hc-ended-tag">{t("已结束")}</span> : null}
+      </div>
+      {approval.detail ? <div className="qs">{approval.detail}</div> : null}
       {fill.state === "mismatch" ? (
         <>
           <div className="qfill-group">
@@ -590,12 +665,17 @@ function FillLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean
       ) : (
         <>
           <div className="qfill-group">
-            <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{fill.host}</span>{pending ? <span className="qfill-ok"><Icon name="check" size={13} />{t("和保存的网址一致")}</span> : null}</div>
-            {chosen && !(pending && fill.candidates.length > 1) ? <div className="qfill-row"><span className="qfill-label">{t("账号")}</span><span className="qfill-value">{chosen.username}</span><span className="qfill-provider">{chosen.providerName}{chosen.folder ? ` · ${chosen.folder}` : ""}</span></div> : null}
+            <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{fill.host}</span><span className="qfill-ok"><Icon name="check" size={13} />{t("和保存的网址一致")}</span></div>
+            {chosen && (fill.candidates.length === 1 || (!pending && Boolean(fill.chosenId))) ? <div className="qfill-row"><span className="qfill-label">{t("账号")}</span><span className="qfill-value">{chosen.username}</span><span className="qfill-provider">{chosen.providerName}{chosen.folder ? ` · ${chosen.folder}` : ""}</span></div> : null}
           </div>
-          {pending && fill.candidates.length > 1 ? <div className="opts qfill-options">{fill.candidates.map((candidate) => { const id = `${candidate.provider}:${candidate.id}`; return <button className={`opt${selected === id ? " chosen" : ""}`} key={id} onClick={() => setSelected(id)}><span className="key">{candidate.username.slice(0, 1).toUpperCase()}</span><span className="olabel">{candidate.username}{candidate.folder ? ` · ${candidate.folder}` : ""}</span>{selected === id ? <span className="ck"><Icon name="check" size={16} /></span> : null}</button>; })}</div> : null}
+          {fill.candidates.length > 1 ? <div className="opts qfill-options">{fill.candidates.map((candidate) => { const id = `${candidate.provider}:${candidate.id}`; const active = activeCandidateId === id; return <button className={`opt${active ? " chosen" : ""}`} disabled={!pending} aria-pressed={active} key={id} onClick={() => setSelected(id)}><span className="key">{candidate.username.slice(0, 1).toUpperCase()}</span><span className="olabel">{candidate.username}{candidate.folder ? ` · ${candidate.folder}` : ""}</span>{active ? <span className="ck"><Icon name="check" size={16} /></span> : null}</button>; })}</div> : null}
           {status ? <div className={`qfill-result${fill.state === "failed" ? " bad" : ""}`}>{fill.state === "failed" ? null : <Icon name="check" size={15} />}{status}</div> : null}
-          {pending ? <div className="qfoot qacts"><SelfLoginButton approvalId={approval.id} /><button className="hob-btn" onClick={() => void answer(approval.id, { key: "A", ...(selected ? { candidateId: selected } : {}) })}>{t("不允许")}</button><button className="hob-btn" disabled={!selected} onClick={() => void answer(approval.id, { key: "B", candidateId: selected })}>{t("这次允许")}</button><button className="hob-btn hob-btn-primary" disabled={!selected} onClick={() => void answer(approval.id, { key: "C", candidateId: selected })}>{t("这个网站以后都允许")}</button></div> : null}
+          <div className="qfoot qacts">
+            <SelfLoginButton approvalId={approval.id} disabled={!pending} chosen={chosenSelf} />
+            <button className={`hob-btn${chosenKey === "A" ? " hc-btn-chosen" : ""}`} disabled={!pending} aria-pressed={chosenKey === "A" ? true : undefined} onClick={() => void answer(approval.id, { key: "A", ...(selected ? { candidateId: selected } : {}) })}>{chosenKey === "A" ? <Icon name="check" size={14} /> : null}{t("不允许")}</button>
+            <button className={`hob-btn${chosenKey === "B" ? " hc-btn-chosen" : ""}`} disabled={!pending || !selected} aria-pressed={chosenKey === "B" ? true : undefined} onClick={() => void answer(approval.id, { key: "B", candidateId: selected })}>{chosenKey === "B" ? <Icon name="check" size={14} /> : null}{t("这次允许")}</button>
+            <button className={`hob-btn hob-btn-primary${chosenKey === "C" ? " hc-btn-chosen" : ""}`} disabled={!pending || !selected} aria-pressed={chosenKey === "C" ? true : undefined} onClick={() => void answer(approval.id, { key: "C", candidateId: selected })}>{chosenKey === "C" ? <Icon name="check" size={14} /> : null}{t("这个网站以后都允许")}</button>
+          </div>
         </>
       )}
     </div>
@@ -604,20 +684,24 @@ function FillLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean
 
 function LoginCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
   const login = approval.login!;
+  const pending = approval.status === "pending";
   const done = approval.status === "answered";
+  const expired = approval.status === "expired";
   return (
-    <div className={`b q qlogin${fresh ? " enter" : ""}`}>
-      <div className="qt">{approval.title}</div>
+    <div className={`b q qlogin${!pending ? " hc-disabled" : ""}${fresh ? " enter" : ""}`}>
+      <div className="hc-head">
+        <div className="qt">{approval.title}</div>
+        {expired ? <span className="hob-tag hc-ended-tag">{t("已结束")}</span> : null}
+      </div>
       <div className="qs">{t("网站：{site}", { site: login.site })}</div>
       <div className="qs">{login.reason}</div>
-      {login.capture && approval.status === "pending" && login.capture.state !== "dismissed" ? <LoginCaptureBlock approval={approval} /> : null}
-      {approval.status === "expired" ? <div className="opts"><div className="opt">{t("已结束")}</div></div> : done ? <div className="opts"><div className="opt chosen"><Icon name="check" size={15} />{t("已完成")}</div></div> : (
-        <div className="qfoot qacts">
-          <button className="hob-btn hob-btn-primary" onClick={() => openLoginDesktop(approval.id, approval.assistantId)}>
-            <Icon name="pointer" size={14} />{t("去登录")}
-          </button>
-        </div>
-      )}
+      {login.capture && login.capture.state !== "dismissed" && (pending || login.capture.state === "saved") ? <LoginCaptureBlock approval={approval} /> : null}
+      {done ? <div className="qfill-result"><Icon name="check" size={15} />{t("已完成")}</div> : null}
+      <div className="qfoot qacts">
+        <button className={`hob-btn hob-btn-primary${done ? " hc-btn-chosen" : ""}`} disabled={!pending} aria-pressed={done ? true : undefined} onClick={() => openLoginDesktop(approval.id, approval.assistantId)}>
+          <Icon name={done ? "check" : "pointer"} size={14} />{t("去登录")}
+        </button>
+      </div>
     </div>
   );
 }
@@ -672,8 +756,10 @@ function LoginEntryCard({ approval, fresh }: { approval: Approval; fresh: boolea
   const [notes, setNotes] = useState("");
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
-  if (approval.status === "pending" && entry.state === "self") return <SelfLoginCard approval={approval} fresh={fresh} />;
+  if (approval.status !== "answered" && entry.state === "self") return <SelfLoginCard approval={approval} fresh={fresh} />;
   const pending = approval.status === "pending";
+  const expired = approval.status === "expired";
+  const disabled = !pending;
   const providerName = entry.providers.find((item) => item.provider === provider)?.providerName ?? entry.providers[0]?.providerName ?? "";
   const savedName = entry.providers.find((item) => item.provider === entry.provider)?.providerName ?? providerName;
   const account = entry.username ?? entry.account;
@@ -688,27 +774,33 @@ function LoginEntryCard({ approval, fresh }: { approval: Approval; fresh: boolea
     if (!ok) return;
     setPassword("");
   };
+  const chosenSelf = !expired && approval.status === "answered" && entry.state === "self";
+  const chosenKey = !expired && approval.status === "answered" && entry.state !== "self" ? approval.chosen : undefined;
+  const storedPasswordValue = entry.state === "filled" || entry.state === "failed" ? "••••••" : "";
   return (
-    <div className={`b q qfill${fresh ? " enter" : ""}`}>
+    <div className={`b q qfill${disabled ? " hc-disabled" : ""}${fresh ? " enter" : ""}`}>
       <div className="qfill-source"><Icon name="key" size={16} />{t("Hob · 填写登录")}</div>
-      <div className="qt">{approval.title}</div>
-      {pending ? <div className="qs">{t("密码管理器里还没有这个网站的账号。在这里填一次，Hob 存进{provider}再填进登录页，助手看不到。", { provider: providerName })}</div> : null}
+      <div className="hc-head">
+        <div className="qt">{approval.title}</div>
+        {expired ? <span className="hob-tag hc-ended-tag">{t("已结束")}</span> : null}
+      </div>
+      <div className="qs">{t("密码管理器里还没有这个网站的账号。在这里填一次，Hob 存进{provider}再填进登录页，助手看不到。", { provider: disabled && entry.provider ? savedName : providerName })}</div>
       <div className="qfill-group">
         <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{entry.host}</span></div>
-        {pending ? (
-          <>
-            <form className="qfill-form" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-              <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-user-${approval.id}`}>{t("用户名")}</label><span className="qfill-inputwrap"><input id={`entry-user-${approval.id}`} className="qfill-input" placeholder={t("用户名或邮箱")} value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} /></span></div>
-              <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-pass-${approval.id}`}>{t("密码")}</label><span className="qfill-inputwrap"><input id={`entry-pass-${approval.id}`} className="qfill-input" placeholder={t("这个网站的密码")} type={show ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" /><button type="button" className="qfill-toggle" aria-label={show ? t("隐藏密码") : t("显示密码")} title={show ? t("隐藏密码") : t("显示密码")} onClick={() => setShow(!show)}><Icon name={show ? "eyeoff" : "eye"} size={15} /></button></span></div>
-              <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-notes-${approval.id}`}>{t("备注")}</label><span className="qfill-inputwrap"><textarea id={`entry-notes-${approval.id}`} className="qfill-input qfill-notes" rows={2} placeholder={t("选填")} value={notes} onChange={(event) => setNotes(event.target.value)} /></span></div>
-              {entry.providers.length > 1 ? <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-provider-${approval.id}`}>{t("存到")}</label><span className="qfill-selectwrap"><select id={`entry-provider-${approval.id}`} className="qfill-select" value={provider} onChange={(event) => setProvider(event.target.value)}>{entry.providers.map((item) => <option key={item.provider} value={item.provider}>{item.providerName}</option>)}</select><Icon name="down" size={13} /></span></div> : null}
-            </form>
-          </>
-        ) : account ? <div className="qfill-row"><span className="qfill-label">{t("账号")}</span><span className="qfill-value">{account}</span><span className="qfill-provider">{savedName}</span></div> : null}
+        <form className="qfill-form" onSubmit={(event) => { event.preventDefault(); if (!disabled) void submit(); }}>
+          <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-user-${approval.id}`}>{t("用户名")}</label><span className="qfill-inputwrap"><input id={`entry-user-${approval.id}`} className="qfill-input" disabled={disabled} placeholder={t("用户名或邮箱")} value={disabled ? (account ?? username) : username} onChange={(event) => setUsername(event.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} /></span></div>
+          <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-pass-${approval.id}`}>{t("密码")}</label><span className="qfill-inputwrap"><input id={`entry-pass-${approval.id}`} className="qfill-input" disabled={disabled} placeholder={t("这个网站的密码")} type={!disabled && show ? "text" : "password"} value={disabled ? storedPasswordValue : password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" /><button type="button" className="qfill-toggle" disabled={disabled} aria-label={show ? t("隐藏密码") : t("显示密码")} title={show ? t("隐藏密码") : t("显示密码")} onClick={() => setShow(!show)}><Icon name={show ? "eyeoff" : "eye"} size={15} /></button></span></div>
+          <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-notes-${approval.id}`}>{t("备注")}</label><span className="qfill-inputwrap"><textarea id={`entry-notes-${approval.id}`} className="qfill-input qfill-notes" disabled={disabled} rows={2} placeholder={t("选填")} value={notes} onChange={(event) => setNotes(event.target.value)} /></span></div>
+          {entry.providers.length > 1 ? <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-provider-${approval.id}`}>{t("存到")}</label><span className="qfill-selectwrap"><select id={`entry-provider-${approval.id}`} className="qfill-select" disabled={disabled} value={disabled ? (entry.provider ?? provider) : provider} onChange={(event) => setProvider(event.target.value)}>{entry.providers.map((item) => <option key={item.provider} value={item.provider}>{item.providerName}</option>)}</select><Icon name="down" size={13} /></span></div> : null}
+        </form>
       </div>
       {entry.error ? <div className="qfill-entry-error">{entry.error}</div> : null}
       {status ? <div className={`qfill-result${entry.state === "failed" ? " bad" : ""}`}>{["filled", "self"].includes(entry.state ?? "") ? <Icon name="check" size={15} /> : null}{status}</div> : null}
-      {pending ? <div className="qfoot qacts"><SelfLoginButton approvalId={approval.id} /><button className="hob-btn" onClick={() => void answer(approval.id, { key: "A" })}>{t("不登录")}</button><button className="hob-btn hob-btn-primary" disabled={!ready || busy} onClick={() => void submit()}>{t("保存并登录")}</button></div> : null}
+      <div className="qfoot qacts">
+        <SelfLoginButton approvalId={approval.id} disabled={disabled} chosen={chosenSelf} />
+        <button className={`hob-btn${chosenKey === "A" ? " hc-btn-chosen" : ""}`} disabled={disabled} aria-pressed={chosenKey === "A" ? true : undefined} onClick={() => void answer(approval.id, { key: "A" })}>{chosenKey === "A" ? <Icon name="check" size={14} /> : null}{t("不登录")}</button>
+        <button className={`hob-btn hob-btn-primary${chosenKey === "B" ? " hc-btn-chosen" : ""}`} disabled={disabled || !ready || busy} aria-pressed={chosenKey === "B" ? true : undefined} onClick={() => void submit()}>{chosenKey === "B" ? <Icon name="check" size={14} /> : null}{t("保存并登录")}</button>
+      </div>
     </div>
   );
 }
@@ -785,10 +877,19 @@ function useFit<T extends HTMLElement>(key: string | undefined) {
   return ref;
 }
 
+function sameAssistantsMeta(a: readonly AssistantSummary[], b: readonly AssistantSummary[]): boolean {
+  return a.length === b.length && a.every((x, i) => x.id === b[i]!.id && x.name === b[i]!.name && x.sprite === b[i]!.sprite);
+}
+
 /** 综合时间线里的话题卡：内容从群列表里这条话题的摘要实时取，话题有变化卡片原地更新。 */
-export function TopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: boolean; itemId: string }) {
-  const s = useApp();
-  const g = s.groups.find((item) => item.id === topicId);
+export const TopicCard = memo(function TopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: boolean; itemId: string }) {
+  const g = useAppSelect((s) => s.groups.find((item) => item.id === topicId));
+  const face = useAppSelect((s) => {
+    if (!g) return null;
+    const a = s.assistants.find((x) => x.id === topicFace(g));
+    return a ? { id: a.id, name: a.name, sprite: a.sprite } : null;
+  }, sameAssistantFace);
+  const preview = useAppSelect((s) => (g && !g.closedAt ? spokenPreview(g, s.assistants) : ""));
   if (!g) {
     return (
       <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
@@ -796,7 +897,6 @@ export function TopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: 
       </div>
     );
   }
-  const face = s.assistants.find((a) => a.id === topicFace(g));
   const open = () => void selectGroup(g.id);
   return (
     <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
@@ -809,16 +909,20 @@ export function TopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: 
         {/* 关了的：右上角已经标了「已关闭」，这里只写关闭时留的话 */}
         {g.closedAt
           ? g.closeNote ? <div className="topic-line"><span>{g.closeNote}</span></div> : null
-          : <div className="topic-line"><span>{spokenPreview(g, s.assistants)}</span></div>}
+          : <div className="topic-line"><span>{preview}</span></div>}
       </div>
     </div>
   );
-}
+});
 
 /** 主对话里的话题卡：内容从 assistantTopics 实时取，话题有变化卡片原地更新。 */
-export function AssistantTopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: boolean; itemId: string }) {
-  const s = useApp();
-  const topic = (s.assistantTopics ?? []).find((item) => item.id === topicId);
+export const AssistantTopicCard = memo(function AssistantTopicCard({ topicId, fresh, itemId }: { topicId: string; fresh: boolean; itemId: string }) {
+  const topic = useAppSelect((s) => (s.assistantTopics ?? []).find((item) => item.id === topicId));
+  const face = useAppSelect((s) => {
+    if (!topic) return null;
+    const a = s.assistants.find((x) => x.id === topic.assistantId);
+    return a ? { id: a.id, name: a.name, sprite: a.sprite } : null;
+  }, sameAssistantFace);
   if (!topic) {
     return (
       <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
@@ -826,7 +930,6 @@ export function AssistantTopicCard({ topicId, fresh, itemId }: { topicId: string
       </div>
     );
   }
-  const face = s.assistants.find((a) => a.id === topic.assistantId);
   const open = () => void openAssistantTopic(topic.assistantId, topic.id);
   return (
     <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
@@ -842,29 +945,89 @@ export function AssistantTopicCard({ topicId, fresh, itemId }: { topicId: string
       </div>
     </div>
   );
-}
+});
 
-function ItemView({
+const ForwardedLine = memo(function ForwardedLine({ forwarded }: { forwarded: NonNullable<GroupItem["forwardedFrom"]> }) {
+  const info = useAppSelect((s) => {
+    if (!("assistantId" in forwarded)) return { isGroup: true as const, sameMain: false, name: "" };
+    const sender = s.assistants.find((a) => a.id === forwarded.assistantId);
+    return {
+      isGroup: false as const,
+      sameMain: !s.gsel && s.sel === forwarded.assistantId,
+      name: sender?.name ?? forwarded.assistantId,
+    };
+  }, shallow);
+  return (
+    <div className="forwarded-line">
+      {info.isGroup ? t("从综合转来") : info.sameMain ? t("从主对话转来") : t("从和「{name}」的对话转来", { name: info.name })}
+    </div>
+  );
+});
+
+const ForwardSenderAvatar = memo(function ForwardSenderAvatar({ assistantId }: { assistantId: string }) {
+  const sender = useAppSelect((s) => {
+    const a = s.assistants.find((x) => x.id === assistantId);
+    return a ? { id: a.id, name: a.name, sprite: a.sprite } : null;
+  }, sameAssistantFace);
+  return sender ? <Avatar assistantId={sender.id} sprite={sender.sprite} size={16} /> : null;
+});
+
+const QuestionItem = memo(function QuestionItem({ approvalId, itemId, fresh }: { approvalId: string; itemId: string; fresh: boolean }) {
+  const ap = useAppSelect((s) => s.approvals[approvalId]);
+  return ap ? <div id={`approval-${ap.id}`} data-item-id={itemId}><QuestionCard approval={ap} fresh={fresh} /></div> : null;
+});
+
+const JobItem = memo(function JobItem({ jobId, round, fresh, itemId }: { jobId: string; round?: number; fresh: boolean; itemId: string }) {
+  const job = useAppSelect((s) => s.jobs[jobId]);
+  return job ? <JobCard job={job} round={round} fresh={fresh} itemId={itemId} /> : null;
+});
+
+const DraftItem = memo(function DraftItem({ draftId, enter, itemId }: { draftId: string; enter: string; itemId: string }) {
+  const draft = useAppSelect((s) => s.drafts[draftId]);
+  return draft ? <div className={`b wide${enter}`} data-item-id={itemId}><DraftCard draft={draft} /></div> : null;
+});
+
+const InlineDraft = memo(function InlineDraft({ draftId }: { draftId: string }) {
+  const draft = useAppSelect((s) => s.drafts[draftId]);
+  return draft ? <DraftCard draft={draft} /> : null;
+});
+
+const DelegationItem = memo(function DelegationItem({ delegationId, fresh, itemId }: { delegationId: string; fresh: boolean; itemId: string }) {
+  const delegation = useAppSelect((s) => s.delegations[delegationId]);
+  return delegation ? <DelegationCard delegation={delegation} fresh={fresh} itemId={itemId} /> : null;
+});
+
+const CardItem = memo(function CardItem({ cardId, fresh, itemId }: { cardId: string; fresh: boolean; itemId: string }) {
+  const card = useAppSelect((s) => s.cards[cardId]);
+  return card ? <CardView record={card} fresh={fresh} itemId={itemId} /> : null;
+});
+
+const ItemView = memo(function ItemView({
   item,
-  inlineDraft,
+  inlineDraftId,
   fresh,
-  tools,
+  touch,
+  swipeDistance,
+  swipeReady,
+  onTouchStartItem,
   mentions,
-  quoteWho,
+  quoteSenderName,
   forwarded,
 }: {
   item: Item;
-  inlineDraft?: Draft;
+  inlineDraftId?: string;
   fresh: boolean;
-  tools: ToolsState;
+  touch: boolean;
+  swipeDistance: number;
+  swipeReady: boolean;
+  onTouchStartItem?: (item: Item | GroupItem, event: React.PointerEvent) => void;
   /** 群里的成员名字：消息里的 @名字 标成强调色 */
   mentions?: string[];
   /** 群里的引用：被引用的那句是谁说的 */
-  quoteWho?: (itemId: string) => string | undefined;
+  quoteSenderName?: string;
   /** 从综合转进话题的用户消息：气泡上方加一行小字 */
   forwarded?: GroupItem["forwardedFrom"];
 }) {
-  const s = useApp();
   const enter = fresh ? " enter" : "";
   // 只收用户气泡：助手这边折行的气泡要和任务卡、提问卡一样宽，右边缘才齐
   // 几张图片的消息：叠成一摞，点「展开」才一张张排开（微信的做法）
@@ -872,10 +1035,13 @@ function ItemView({
   // 带附件的不收：照片是定宽的，按文字收会把照片裁掉
   const bubble = useFit<HTMLDivElement>(item.kind === "user" && !item.files?.length ? item.text : undefined);
   // 手机上长按不弹系统菜单；浮起来或在选字的那条放行，系统才能选文字
-  const preventMenu = tools.touch ? (event: React.MouseEvent) => { if (!(event.target as Element).closest(".message-lifted, .message-selecting")) event.preventDefault(); } : undefined;
-  const swipeStyle = tools.distance ? { transform: `translateX(-${Math.min(64, tools.distance * 0.8)}px)`, transition: "none" } : undefined;
-  const progress = Math.min(1, tools.distance / 48);
-  const swipeIcon = tools.distance > 0 ? <span className={`swipe-reply${tools.ready ? " ready" : ""}`} style={{ opacity: progress, transform: `scale(${progress})` }}><span className="swipe-reply-inner"><Icon name="reply" size={18} /></span></span> : null;
+  const preventMenu = touch ? (event: React.MouseEvent) => { if (!(event.target as Element).closest(".message-lifted, .message-selecting")) event.preventDefault(); } : undefined;
+  const startTouch = onTouchStartItem ? (event: React.PointerEvent) => onTouchStartItem(item, event) : undefined;
+  const swipeStyle = swipeDistance ? { transform: `translateX(-${Math.min(64, swipeDistance * 0.8)}px)`, transition: "none" } : undefined;
+  const progress = Math.min(1, swipeDistance / 48);
+  const swipeIcon = swipeDistance > 0 ? <span className={`swipe-reply${swipeReady ? " ready" : ""}`} style={{ opacity: progress, transform: `scale(${progress})` }}><span className="swipe-reply-inner"><Icon name="reply" size={18} /></span></span> : null;
+  const pend = useAppSelect((s) => (item.kind === "user" ? pendingOf(s, pendingKeyOf(s), item.id) : undefined));
+  const noteSel = useAppSelect((s) => (item.kind === "note" && item.targetTopicId ? s.sel : null));
 
   if (item.kind === "user") {
     const photos = item.files?.filter(isImagePath) ?? [];
@@ -884,8 +1050,6 @@ function ItemView({
     const album = photos.length > 1;
     // 照片单独成块（一张就是一张圆角图，几张是一摞），文字另起一个气泡放在下面，不挤在一起
     const hasBubble = Boolean(item.from || item.quote || item.text || others.length);
-    // 还在发件箱里的（刚点了发送）：附件可能还没传完，传完前点不开
-    const pend = pendingOf(s, pendingKeyOf(s), item.id);
     const open = (f: string) => {
       if (!f.startsWith("pending/")) openFilePreview(f, attachmentName(f));
     };
@@ -896,7 +1060,7 @@ function ItemView({
     );
     const fileRow = (f: string) => <button className="ufile" onClick={() => open(f)}><span className="fi"><Icon name={fileIcon(f)} size={16} /></span><span className="fn">{attachmentName(f)}</span></button>;
     return (
-      <div className="message-row right" id={item.from ? `forward-${item.from.delegationId}` : undefined} data-item-id={item.id} onPointerDown={tools.start} onContextMenu={preventMenu}>
+      <div className="message-row right" id={item.from ? `forward-${item.from.delegationId}` : undefined} data-item-id={item.id} onPointerDown={startTouch} onContextMenu={preventMenu}>
         {swipeIcon}
         {/* iMessage：没发出去时气泡左边一个红色感叹号，点了重试；有附件在传时那里转圈 */}
         {pend?.status === "failed" ? (
@@ -905,18 +1069,7 @@ function ItemView({
           <span className="send-progress" aria-label={t("正在发送")}><Icon name="spin" size={16} w={2.2} className="spin" /></span>
         ) : null}
         <div className={`hov right msg${fresh ? " enter-right" : ""}${pend ? " pending" : ""}`}>
-        {forwarded ? (
-          <div className="forwarded-line">
-            {"assistantId" in forwarded
-              ? (!s.gsel && s.sel === forwarded.assistantId
-                  ? t("从主对话转来")
-                  : (() => {
-                      const sender = s.assistants.find((a) => a.id === forwarded.assistantId);
-                      return t("从和「{name}」的对话转来", { name: sender?.name ?? forwarded.assistantId });
-                    })())
-              : t("从综合转来")}
-          </div>
-        ) : null}
+        {forwarded ? <ForwardedLine forwarded={forwarded} /> : null}
         {album ? (
           <div className={`u-album${albumOpen ? " open" : ""}`} ref={hasBubble ? undefined : bubble} style={hasBubble ? undefined : swipeStyle}>
             {!albumOpen ? <PhotoStack photos={photos} onOpen={open} /> : null}
@@ -932,8 +1085,8 @@ function ItemView({
         ) : null}
         {hasBubble ? (
         <div className="u" ref={bubble} style={swipeStyle}>
-          {item.from ? <button className="forward-label" onClick={() => void (item.from!.delegationId.startsWith("dg-") ? jumpToDelegation(item.from!.assistantId, item.from!.delegationId, false) : jumpToHandback(item.from!.assistantId, item.from!.delegationId, false))}>{(() => { const sender = s.assistants.find((a) => a.id === item.from!.assistantId); return sender ? <Avatar assistantId={sender.id} sprite={sender.sprite} size={16} /> : null; })()}{t("转自 {name}", { name: item.from.name })}</button> : null}
-          {item.quote ? <button className={`quote${quoteWho?.(item.quote.itemId) ? " named" : ""}`} onClick={(event) => jumpToQuote(event, item.quote!.itemId)}>{quoteWho?.(item.quote.itemId) ? t("{name}：", { name: quoteWho(item.quote.itemId)! }) : ""}{item.quote.text}</button> : null}
+          {item.from ? <button className="forward-label" onClick={() => void (item.from!.delegationId.startsWith("dg-") ? jumpToDelegation(item.from!.assistantId, item.from!.delegationId, false) : jumpToHandback(item.from!.assistantId, item.from!.delegationId, false))}><ForwardSenderAvatar assistantId={item.from.assistantId} />{t("转自 {name}", { name: item.from.name })}</button> : null}
+          {item.quote ? <button className={`quote${quoteSenderName ? " named" : ""}`} onClick={(event) => jumpToQuote(event, item.quote!.itemId)}>{quoteSenderName ? t("{name}：", { name: quoteSenderName }) : ""}{item.quote.text}</button> : null}
           {/* 其他附件是气泡里的一行文件卡 */}
           {item.text ? <span className={`u-text${item.from ? " u-brief" : ""}`}>{item.from ? <Brief text={item.text} /> : item.text}</span> : null}
           {others.map((f) => (f.startsWith("pending/") ? <Fragment key={f}>{fileRow(f)}</Fragment> : <MediaCard key={f} path={f} name={attachmentName(f)} fallback={fileRow(f)} />))}
@@ -946,7 +1099,7 @@ function ItemView({
             <button onClick={() => discardPending(pend)}>{t("删除")}</button>
           </div>
         ) : null}
-        {pend ? null : <Reactions itemId={item.id} reactions={item.reactions ?? []} group={Boolean(mentions)} />}
+        {pend || !item.reactions?.length ? null : <Reactions itemId={item.id} reactions={item.reactions} group={Boolean(mentions)} />}
         {pend ? null : <Tools text={item.text} itemId={item.id} />}
         </div>
       </div>
@@ -963,7 +1116,7 @@ function ItemView({
             ) : <><Icon name="clock" size={13} />{item.routine.name}</>}
           </div>
         ) : null}
-        <div className="message-row" data-item-id={item.id} onPointerDown={tools.start} onContextMenu={preventMenu}>
+        <div className="message-row" data-item-id={item.id} onPointerDown={startTouch} onContextMenu={preventMenu}>
           {swipeIcon}
           <div className={`hov msg${enter}`}>
           {/* 表格单独成卡片（框内左右滑），前后的文字照旧是气泡；第一块接住滑动回复和菜单定位 */}
@@ -973,10 +1126,10 @@ function ItemView({
                 <Markdown text={part.md} />
               </div>
             ) : (
-              <div key={i} className={`b${inlineDraft && i === parts.length - 1 ? " wide" : ""}`} ref={i === 0 ? bubble : undefined} style={i === 0 ? swipeStyle : undefined}>
-                {i === 0 && item.quote ? <button className={`quote${quoteWho?.(item.quote.itemId) ? " named" : ""}`} onClick={(event) => jumpToQuote(event, item.quote!.itemId)}>{quoteWho?.(item.quote.itemId) ? t("{name}：", { name: quoteWho(item.quote.itemId)! }) : ""}{item.quote.text}</button> : null}
+              <div key={i} className={`b${inlineDraftId && i === parts.length - 1 ? " wide" : ""}`} ref={i === 0 ? bubble : undefined} style={i === 0 ? swipeStyle : undefined}>
+                {i === 0 && item.quote ? <button className={`quote${quoteSenderName ? " named" : ""}`} onClick={(event) => jumpToQuote(event, item.quote!.itemId)}>{quoteSenderName ? t("{name}：", { name: quoteSenderName }) : ""}{item.quote.text}</button> : null}
                 <Markdown text={part.md} streaming={item.streaming && i === parts.length - 1} mentions={mentions} />
-                {inlineDraft && i === parts.length - 1 ? <DraftCard draft={inlineDraft} /> : null}
+                {inlineDraftId && i === parts.length - 1 ? <InlineDraft draftId={inlineDraftId} /> : null}
               </div>
             ),
           )}
@@ -992,18 +1145,19 @@ function ItemView({
     if (item.icon === "routine" && isRoutineDueNote(item.text, item.routineId)) {
       return <div className={`sys routine-note${fresh ? " enter-fade" : ""}`} data-item-id={item.id}><Icon name="clock" size={14} /><span>{item.text.replace(/，检查到：[\s\S]*$/u, "")}</span></div>;
     }
+    const openSetup = !item.handbackId && !item.targetGroupId && !item.targetTopicId && item.icon === "info" && item.text.includes("尚未配置模型");
     const openTarget = !item.handbackId && !(item.icon === "skill" && item.path)
       ? item.targetGroupId
         ? () => void openNoteGroup(item.targetGroupId!)
-        : item.targetTopicId && s.sel
-          ? () => void openAssistantTopic(s.sel!, item.targetTopicId!)
+        : item.targetTopicId && noteSel
+          ? () => void openAssistantTopic(noteSel, item.targetTopicId!)
           : undefined
       : undefined;
     // 长原因或长汇报用统一展开行；一两行能看完的原文直接显示
     if (item.detail) return <NoteWithDetail icon={item.icon} text={item.text} detail={item.detail} fresh={fresh} itemId={item.id} onOpenTarget={openTarget} />;
     return (
       <div className={`sys${fresh ? " enter-fade" : ""}`} id={item.handbackId ? `handback-${item.handbackId}` : undefined} data-item-id={item.id}>
-        {openTarget ? <button className="sys-group" onClick={openTarget}>{item.icon !== "split" ? <Icon name={NOTE_ICON[item.icon]} size={14} /> : null}{item.text}</button> : <>
+        {openTarget ? <button className="sys-group" onClick={openTarget}>{item.icon !== "split" ? <Icon name={NOTE_ICON[item.icon]} size={14} /> : null}{item.text}</button> : openSetup ? <button type="button" className="sys-group sys-setup" onClick={() => openAddProvider()}><Icon name={NOTE_ICON[item.icon]} size={14} /><span>{item.text}</span></button> : <>
           {item.icon !== "split" ? <Icon name={NOTE_ICON[item.icon]} size={14} /> : null}
           {item.handbackId ? <button onClick={() => void jumpToHandback("hob", item.handbackId!, true)}>{item.text}</button> : item.icon === "skill" && item.path ? <button onClick={() => openFilePreview(item.path!)}>{item.text}</button> : item.icon === "memory" ? <span className="sys-memory" title={item.text}>{item.text.replace(/[:：,，;；、]+\s*$/u, "")}</span> : item.text}
         </>}
@@ -1014,34 +1168,15 @@ function ItemView({
   // 老数据里收起的那几条待办：对话里只放用户需要看的，这些不再显示
   if (item.kind === "todos") return null;
 
-  if (item.kind === "question") {
-    const ap = s.approvals[item.approvalId];
-    return ap ? <div id={`approval-${ap.id}`} data-item-id={item.id}><QuestionCard approval={ap} fresh={fresh} /></div> : null;
-  }
+  if (item.kind === "question") return <QuestionItem approvalId={item.approvalId} fresh={fresh} itemId={item.id} />;
 
-  if (item.kind === "job") {
-    const job = s.jobs[item.jobId];
-    return job ? <JobCard job={job} round={item.round} fresh={fresh} itemId={item.id} /> : null;
-  }
+  if (item.kind === "job") return <JobItem jobId={item.jobId} round={item.round} fresh={fresh} itemId={item.id} />;
 
-  if (item.kind === "draft") {
-    const draft = s.drafts[item.draftId];
-    return draft ? (
-      <div className={`b wide${enter}`} data-item-id={item.id}>
-        <DraftCard draft={draft} />
-      </div>
-    ) : null;
-  }
+  if (item.kind === "draft") return <DraftItem draftId={item.draftId} enter={enter} itemId={item.id} />;
 
-  if (item.kind === "delegation") {
-    const delegation = s.delegations[item.delegationId];
-    return delegation ? <DelegationCard delegation={delegation} fresh={fresh} itemId={item.id} /> : null;
-  }
+  if (item.kind === "delegation") return <DelegationItem delegationId={item.delegationId} fresh={fresh} itemId={item.id} />;
 
-  if (item.kind === "card") {
-    const card = s.cards[item.cardId];
-    return card ? <CardView record={card} fresh={fresh} itemId={item.id} /> : null;
-  }
+  if (item.kind === "card") return <CardItem cardId={item.cardId} fresh={fresh} itemId={item.id} />;
 
   if (item.kind === "topic") return item.topicId.startsWith("tp-") ? <AssistantTopicCard topicId={item.topicId} fresh={fresh} itemId={item.id} /> : <TopicCard topicId={item.topicId} fresh={fresh} itemId={item.id} />;
 
@@ -1072,12 +1207,12 @@ function ItemView({
   ) : (
     <MediaCard path={item.path} name={item.name} itemId={item.id} fallback={<FileCard path={item.path} name={item.name} meta={item.meta} fresh={fresh} itemId={item.id} />} />
   );
-}
+});
 
-function GestureCard({ item, tools, children }: { item: Item; tools: ToolsState; children: ReactNode }) {
-  if (!tools.touch || !["job", "question", "image", "file"].includes(item.kind)) return children;
-  return <div className="message-row message-card-gesture" data-item-id={item.id} onPointerDown={tools.start} onContextMenu={(event) => event.preventDefault()}>{children}</div>;
-}
+const GestureCard = memo(function GestureCard({ item, touch, onTouchStartItem, children }: { item: Item; touch: boolean; onTouchStartItem?: (item: Item | GroupItem, event: React.PointerEvent) => void; children: ReactNode }) {
+  if (!touch || !["job", "question", "image", "file"].includes(item.kind)) return children;
+  return <div className="message-row message-card-gesture" data-item-id={item.id} onPointerDown={onTouchStartItem ? (event) => onTouchStartItem(item, event) : undefined} onContextMenu={(event) => event.preventDefault()}>{children}</div>;
+});
 
 /** 同一次回复里的几条贴着（只有气泡自己的 4px），换一方说话或开新的一组（lead）才拉开。 */
 function opensGroup(prev: Item | undefined, cur: Item): boolean {
@@ -1091,7 +1226,6 @@ function opensGroup(prev: Item | undefined, cur: Item): boolean {
  */
 function useItemGestures() {
   const touch = useNoHover();
-  const s = useApp();
   const [popup, setPopup] = useState<Popup | null>(null);
   const popupRef = useRef(popup);
   popupRef.current = popup;
@@ -1162,38 +1296,32 @@ function useItemGestures() {
       document.removeEventListener("click", click, true);
     };
   }, [close, selected]);
-  const toolsFor = (item: Item | GroupItem): ToolsState => {
-    const text = item.kind === "job" ? s.jobs[item.jobId]?.title ?? "" : item.kind === "question" ? s.approvals[item.approvalId]?.title ?? "" : item.kind === "image" ? t("图片") : item.kind === "file" ? item.name : "text" in item ? item.text : "";
-    return {
-      touch,
-      distance: swipe?.id === item.id ? swipe.distance : 0,
-      ready: swipe?.id === item.id && swipe.ready,
-      start: touch ? (event) => {
-        if (event.pointerType !== "touch" || !actionsFor(item.kind).length) return;
-        const target = event.target as Element;
-        const interactive = target.closest("a,button,input,textarea,select,[contenteditable],.draft,.album-stack");
-        const cardRoot = interactive && (interactive.matches(".filecard,.imgcard,.igen-img") && (item.kind === "file" || item.kind === "image"));
-        if (interactive && !cardRoot) return;
-        const row = event.currentTarget as HTMLElement;
-        const anchor = target.closest<HTMLElement>(".u,.b,.tablecard,.igen,.filecard,.imgcard,.media-audio,.media-video") ?? row.querySelector<HTMLElement>(".u,.b,.tablecard,.igen,.filecard,.imgcard,.media-audio,.media-video");
-        // 已经浮起来的那条再长按：交给系统选文字，不再弹我们的菜单
-        if (!anchor || selected === anchor || popupRef.current?.anchor === anchor) return;
-        if (press.current) { window.clearTimeout(press.current.timer); press.current.anchor.classList.remove("message-press"); }
-        anchor.classList.add("message-press");
-        const { clientX: x, clientY: y, pointerId } = event;
-        const timer = window.setTimeout(() => {
-          press.current = null;
-          suppressClick.current = true;
-          window.setTimeout(() => { suppressClick.current = false; }, 1000);
-          navigator.vibrate?.(10);
-          window.clearTimeout(closeTimer.current);
-          setClosing(false);
-          setPopup({ anchor, item, text, right: item.kind === "user" });
-        }, 400);
-        press.current = { timer, pointerId, item, text, anchor, swipe: { x, y, direction: "pending", distance: 0 }, ready: false };
-      } : undefined,
-    };
-  };
+  const startTouch = useCallback((item: Item | GroupItem, event: React.PointerEvent) => {
+    if (event.pointerType !== "touch" || !actionsFor(item.kind).length) return;
+    const target = event.target as Element;
+    const interactive = target.closest("a,button,input,textarea,select,[contenteditable],.draft,.album-stack");
+    const cardRoot = interactive && (interactive.matches(".filecard,.imgcard,.igen-img") && (item.kind === "file" || item.kind === "image"));
+    if (interactive && !cardRoot) return;
+    const row = event.currentTarget as HTMLElement;
+    const anchor = target.closest<HTMLElement>(".u,.b,.tablecard,.igen,.filecard,.imgcard,.media-audio,.media-video") ?? row.querySelector<HTMLElement>(".u,.b,.tablecard,.igen,.filecard,.imgcard,.media-audio,.media-video");
+    // 已经浮起来的那条再长按：交给系统选文字，不再弹我们的菜单
+    if (!anchor || selected === anchor || popupRef.current?.anchor === anchor) return;
+    if (press.current) { window.clearTimeout(press.current.timer); press.current.anchor.classList.remove("message-press"); }
+    anchor.classList.add("message-press");
+    const st = typeof getState === "function" ? getState() : undefined;
+    const text = item.kind === "job" ? st?.jobs[item.jobId]?.title ?? "" : item.kind === "question" ? st?.approvals[item.approvalId]?.title ?? "" : item.kind === "image" ? t("图片") : item.kind === "file" ? item.name : "text" in item ? item.text : "";
+    const { clientX: x, clientY: y, pointerId } = event;
+    const timer = window.setTimeout(() => {
+      press.current = null;
+      suppressClick.current = true;
+      window.setTimeout(() => { suppressClick.current = false; }, 1000);
+      navigator.vibrate?.(10);
+      window.clearTimeout(closeTimer.current);
+      setClosing(false);
+      setPopup({ anchor, item, text, right: item.kind === "user" });
+    }, 400);
+    press.current = { timer, pointerId, item, text, anchor, swipe: { x, y, direction: "pending", distance: 0 }, ready: false };
+  }, [selected]);
   const selectText = () => {
     if (!popup) return;
     const el = popup.anchor;
@@ -1207,7 +1335,7 @@ function useItemGestures() {
       setSelected(el);
     }, 200);
   };
-  return { toolsFor, popup: popup ? <MessagePopup popup={popup} close={close} selectText={selectText} closing={closing} /> : null };
+  return { touch, swipe, onTouchStartItem: touch ? startTouch : undefined, popup: popup ? <MessagePopup popup={popup} close={close} selectText={selectText} closing={closing} /> : null };
 }
 
 /**
@@ -1231,118 +1359,263 @@ const shownReactions = new Set<string>();
  * 你消息下面贴着气泡的小胶囊：助手的表情回应（模型点的，或者它回了 NO_REPLY 时系统替它挂的 👀）。
  * 群里每个助手一个，带它的头像；单聊只有一个助手，只放表情。
  */
-function Reactions({ itemId, reactions, group }: { itemId: string; reactions: { by: string; emoji: string }[]; group: boolean }) {
-  const s = useApp();
+const Reactions = memo(function Reactions({ itemId, reactions, group }: { itemId: string; reactions: { by: string; emoji: string }[]; group: boolean }) {
+  const list = useAppSelect((s) => reactions.map((r) => {
+    const a = s.assistants.find((x) => x.id === r.by);
+    return a ? { id: a.id, name: a.name, sprite: a.sprite } : null;
+  }), sameAssistantFaces);
   const mounted = useRef(false);
   const keys = reactions.map((r) => `${itemId}:${r.by}:${r.emoji}`);
   const pop = new Set(mounted.current ? keys.filter((key) => !shownReactions.has(key)) : []);
   useEffect(() => { mounted.current = true; for (const key of keys) shownReactions.add(key); });
   if (!reactions.length) return null;
   return <div className="reactions">{reactions.map((r, i) => {
-    const a = s.assistants.find((x) => x.id === r.by);
+    const a = list[i];
     return <span className="reaction" key={r.by} title={a?.name}>
       <span className={`reaction-emoji${pop.has(keys[i]) ? " pop" : ""}`} key={r.emoji}>{r.emoji}</span>
       {group && a ? <Avatar assistantId={a.id} sprite={a.sprite} size={16} /> : null}
     </span>;
   })}</div>;
+});
+
+function estimateItemHeight(item: Item): number {
+  if (item.kind === "note") return item.detail ? 64 : 36;
+  if (item.kind === "job" || item.kind === "delegation") return 132;
+  if (item.kind === "question") return 160;
+  if (item.kind === "draft") return 180;
+  if (item.kind === "card") return 160;
+  if (item.kind === "image") return 280;
+  if (item.kind === "file") return 76;
+  if (item.kind === "topic") return 92;
+  if (item.kind === "user" || item.kind === "assistant") {
+    const lines = Math.min(20, Math.max(1, Math.ceil(item.text.length / 36)));
+    return 44 + lines * 22;
+  }
+  return 88;
 }
 
-export function ItemList({ items: all }: { items: Item[] }) {
-  const s = useApp();
-  const items = visibleItems(all);
-  const { toolsFor, popup } = useItemGestures();
-  const rows: ReactNode[] = [];
-  if (items.length && !isToday(items[0].at) && items[0].kind !== "note") {
-    rows.push(
-      <div className="div" key="first-div">
-        {fmtWhen(items[0].at)}
-      </div>,
-    );
-  }
+function domIdsOf(item: Item): string[] | undefined {
+  if (item.kind === "question") return [`approval-${item.approvalId}`];
+  if (item.kind === "note" && item.handbackId) return [`handback-${item.handbackId}`];
+  return undefined;
+}
+
+export const ItemList = memo(function ItemList({
+  items: all,
+  scrollRef,
+  expectRef,
+  pinnedRef,
+  resetKey,
+  targetKey,
+  scrollTarget,
+  hasMoreAfter,
+}: { items: Item[] } & VirtualViewportProps) {
+  const items = useMemo(() => visibleItems(all), [all]);
+  const inlineDraftKeys = useAppSelect((s) => {
+    const ids: string[] = [];
+    for (let i = 0; i < items.length - 1; i++) {
+      const next = items[i + 1]!;
+      if (items[i]!.kind === "assistant" && next.kind === "draft" && s.drafts[next.draftId]) ids.push(next.draftId);
+    }
+    return ids.join("\0");
+  });
+  const inlineDraftSet = useMemo(() => new Set(inlineDraftKeys ? inlineDraftKeys.split("\0") : []), [inlineDraftKeys]);
+  const livePages = useAppSelect((s) => visibleLiveCards(Object.values(s.livePages), s.sel, s.tsel), sameArrayRef);
+  const { touch, swipe, onTouchStartItem, popup } = useItemGestures();
+  const rows: VirtualRow[] = [];
+  const hasFirstDiv = Boolean(items.length && !isToday(items[0].at) && items[0].kind !== "note");
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const prev = items[i - 1];
     const next = items[i + 1];
     const fresh = isFresh(item.id);
-    const inline = item.kind === "assistant" && next?.kind === "draft" ? s.drafts[next.draftId] : undefined;
-    if (inline) i++;
-    rows.push(
-      <Fragment key={item.id}>
-        {needDivider(prev?.at, item.at) ? (
-          <div className={`div${fresh ? " enter-fade" : ""}`}>{fmtWhen(item.at)}</div>
-        ) : opensGroup(prev, item) ? (
-          <div className="g" />
-        ) : null}
-        <GestureCard item={item} tools={toolsFor(item)}><ItemView item={item} inlineDraft={inline} fresh={fresh} tools={toolsFor(item)} forwarded={item.kind === "user" ? item.forwardedFrom : undefined} /></GestureCard>
-      </Fragment>,
-    );
+    const inlineDraftId = item.kind === "assistant" && next?.kind === "draft" && inlineDraftSet.has(next.draftId) ? next.draftId : undefined;
+    if (inlineDraftId) i++;
+    const swiping = swipe?.id === item.id;
+    const itemIds = inlineDraftId ? [item.id, next!.id] : [item.id];
+    const domIds = domIdsOf(item);
+    rows.push({
+      key: item.id,
+      itemIds,
+      domIds,
+      estHeight: estimateItemHeight(item) + (inlineDraftId ? 140 : 0) + (needDivider(prev?.at, item.at) || (i === 0 && hasFirstDiv) ? 42 : 0),
+      node: (
+        <>
+          {i === 0 && hasFirstDiv ? <div className="div">{fmtWhen(items[0].at)}</div> : null}
+          {needDivider(prev?.at, item.at) ? (
+            <div className={`div${fresh ? " enter-fade" : ""}`}>{fmtWhen(item.at)}</div>
+          ) : opensGroup(prev, item) ? (
+            <div className="g" />
+          ) : null}
+          <GestureCard item={item} touch={touch} onTouchStartItem={onTouchStartItem}>
+            <ItemView
+              item={item}
+              inlineDraftId={inlineDraftId}
+              fresh={fresh}
+              touch={touch}
+              swipeDistance={swiping ? swipe.distance : 0}
+              swipeReady={swiping ? swipe.ready : false}
+              onTouchStartItem={onTouchStartItem}
+              forwarded={item.kind === "user" ? item.forwardedFrom : undefined}
+            />
+          </GestureCard>
+        </>
+      ),
+    });
   }
-  for (const page of visibleLiveCards(Object.values(s.livePages), s.sel, s.tsel)) {
-    rows.push(<button key={page.callId} className={`att filecard${page.state === "failed" ? " bad" : ""}`} onClick={() => openLivePreview(page.callId)}>
-      <span className="ico"><Icon name={page.state === "writing" ? "spin" : "close"} className={page.state === "writing" ? "spin" : ""} size={18} /></span>
-      <span><span className="n" style={{ display: "block" }}>{page.title || t("正在生成页面…")}</span><span className="m">{page.state === "failed" ? t("生成失败：{error}", { error: page.error ?? "" }) : t("生成中")}</span></span>
-    </button>);
-  }
-  return <>{rows}{popup}</>;
-}
+  return (
+    <>
+      <VirtualList
+        rows={rows}
+        scrollRef={scrollRef}
+        expectRef={expectRef}
+        pinnedRef={pinnedRef}
+        resetKey={resetKey}
+        targetKey={targetKey}
+        scrollTarget={scrollTarget}
+        hasMoreAfter={hasMoreAfter}
+      />
+      {livePages.map((page) => (
+        <button key={page.callId} className={`att filecard${page.state === "failed" ? " bad" : ""}`} onClick={() => openLivePreview(page.callId)}>
+          <span className="ico"><Icon name={page.state === "writing" ? "spin" : "close"} className={page.state === "writing" ? "spin" : ""} size={18} /></span>
+          <span><span className="n" style={{ display: "block" }}>{page.title || t("正在生成页面…")}</span><span className="m">{page.state === "failed" ? t("生成失败：{error}", { error: page.error ?? "" }) : t("生成中")}</span></span>
+        </button>
+      ))}
+      {popup}
+    </>
+  );
+});
 
 /**
  * 群里的时间线：同一个成员连着说的合成一段（左边头像，上面一行名字、群主标签和时间，内容缩进）。
  * 你的消息照旧在右边，系统条目居中。
  */
-export function GroupItemList({ g, items: all }: { g: GroupSummary; items: GroupItem[] }) {
-  const s = useApp();
-  const items = visibleItems(all);
-  const { toolsFor, popup } = useItemGestures();
-  const members = membersOf(g, s.assistants);
-  const names = members.map((m) => m.name);
-  const nameOf = (speaker: string | "user") =>
-    speaker === "user" ? t("你") : (s.assistants.find((a) => a.id === speaker)?.name ?? speaker);
-  /** 引用的是谁说的：气泡上写成「名字：内容」 */
-  const quoteWho = (itemId: string) => {
-    const quoted = items.find((entry) => entry.id === itemId);
-    return quoted ? nameOf(quoted.speaker) : undefined;
-  };
-  const rows: ReactNode[] = [];
-  if (items.length && !isToday(items[0].at)) rows.push(<div className="div" key="first-div">{fmtWhen(items[0].at)}</div>);
+export const GroupItemList = memo(function GroupItemList({
+  g,
+  items: all,
+  scrollRef,
+  expectRef,
+  pinnedRef,
+  resetKey,
+  targetKey,
+  scrollTarget,
+  hasMoreAfter,
+}: { g: GroupSummary; items: GroupItem[] } & VirtualViewportProps) {
+  const assistants = useAppSelect((s) => s.assistants, sameAssistantsMeta);
+  const items = useMemo(() => visibleItems(all), [all]);
+  const { touch, swipe, onTouchStartItem, popup } = useItemGestures();
+  const members = useMemo(() => membersOf(g, assistants), [g, assistants]);
+  const names = useMemo(() => members.map((m) => m.name), [members]);
+  const quoteNames = useMemo(() => {
+    const byId = new Map<string, string | "user">();
+    for (const entry of items) byId.set(entry.id, entry.speaker);
+    const out = new Map<string, string>();
+    for (const entry of items) {
+      if ((entry.kind === "user" || entry.kind === "assistant") && entry.quote) {
+        const speaker = byId.get(entry.quote.itemId);
+        if (speaker !== undefined) out.set(entry.id, speaker === "user" ? t("你") : (assistants.find((a) => a.id === speaker)?.name ?? speaker));
+      }
+    }
+    return out;
+  }, [items, assistants]);
+  const rows: VirtualRow[] = [];
+  const hasFirstDiv = Boolean(items.length && !isToday(items[0].at));
   let previous: GroupItem | undefined;
   for (let i = 0; i < items.length; i++) {
+    const startIdx = i;
     const item = items[i];
     const fresh = isFresh(item.id);
     const divider = needDivider(previous?.at, item.at) ? <div className={`div${fresh ? " enter-fade" : ""}`}>{fmtWhen(item.at)}</div> : null;
+    const firstDiv = startIdx === 0 && hasFirstDiv ? <div className="div">{fmtWhen(items[0].at)}</div> : null;
     // 你的消息、系统条目各自一行，不参与分段
     if (item.kind === "user" || item.kind === "note" || item.speaker === "user") {
       previous = item;
-      rows.push(
-        <Fragment key={item.id}>
-          {divider}
-          <GestureCard item={item} tools={toolsFor(item)}><ItemView item={item} fresh={fresh} tools={toolsFor(item)} mentions={names} quoteWho={quoteWho} forwarded={item.forwardedFrom} /></GestureCard>
-        </Fragment>,
-      );
+      const swiping = swipe?.id === item.id;
+      rows.push({
+        key: item.id,
+        itemIds: [item.id],
+        domIds: domIdsOf(item),
+        estHeight: estimateItemHeight(item) + (divider || firstDiv ? 42 : 0),
+        node: (
+          <>
+            {firstDiv}
+            {divider}
+            <GestureCard item={item} touch={touch} onTouchStartItem={onTouchStartItem}>
+              <ItemView
+                item={item}
+                fresh={fresh}
+                touch={touch}
+                swipeDistance={swiping ? swipe.distance : 0}
+                swipeReady={swiping ? swipe.ready : false}
+                onTouchStartItem={onTouchStartItem}
+                mentions={names}
+                quoteSenderName={quoteNames.get(item.id)}
+                forwarded={item.forwardedFrom}
+              />
+            </GestureCard>
+          </>
+        ),
+      });
       continue;
     }
     const run: GroupItem[] = [item];
     while (items[i + 1] && items[i + 1].speaker === item.speaker && items[i + 1].kind !== "note" && items[i + 1].kind !== "user") run.push(items[++i]);
     previous = run[run.length - 1];
     const speaker = members.find((m) => m.id === item.speaker);
-    rows.push(
-      <Fragment key={item.id}>
-        {divider}
-        <div className="gblock">
-          <div className="gblock-av">{speaker ? <Avatar assistantId={speaker.id} sprite={speaker.sprite} size={30} /> : null}</div>
-          <div className="gblock-main">
-            <div className="gblock-name">
-              {speaker?.name ?? item.speaker}
-              {item.speaker === g.ownerId ? <span className="owner">{t("群主")}</span> : null}
-              <small>{fmtList(item.at)}</small>
+    const domIds = run.flatMap((entry) => domIdsOf(entry) ?? []);
+    rows.push({
+      key: item.id,
+      itemIds: run.map((entry) => entry.id),
+      domIds: domIds.length ? domIds : undefined,
+      estHeight: 28 + run.reduce((sum, entry) => sum + estimateItemHeight(entry), 0) + (divider || firstDiv ? 42 : 0),
+      node: (
+        <>
+          {firstDiv}
+          {divider}
+          <div className="gblock">
+            <div className="gblock-av">{speaker ? <Avatar assistantId={speaker.id} sprite={speaker.sprite} size={30} /> : null}</div>
+            <div className="gblock-main">
+              <div className="gblock-name">
+                {speaker?.name ?? item.speaker}
+                {item.speaker === g.ownerId ? <span className="owner">{t("群主")}</span> : null}
+                <small>{fmtList(item.at)}</small>
+              </div>
+              {run.map((entry) => {
+                const swiping = swipe?.id === entry.id;
+                return (
+                  <GestureCard key={entry.id} item={entry} touch={touch} onTouchStartItem={onTouchStartItem}>
+                    <ItemView
+                      item={entry}
+                      fresh={isFresh(entry.id)}
+                      touch={touch}
+                      swipeDistance={swiping ? swipe.distance : 0}
+                      swipeReady={swiping ? swipe.ready : false}
+                      onTouchStartItem={onTouchStartItem}
+                      mentions={names}
+                      quoteSenderName={quoteNames.get(entry.id)}
+                    />
+                  </GestureCard>
+                );
+              })}
             </div>
-            {run.map((entry) => (
-              <GestureCard key={entry.id} item={entry} tools={toolsFor(entry)}><ItemView item={entry} fresh={isFresh(entry.id)} tools={toolsFor(entry)} mentions={names} quoteWho={quoteWho} /></GestureCard>
-            ))}
           </div>
-        </div>
-      </Fragment>,
-    );
+        </>
+      ),
+    });
   }
-  return <>{rows}{popup}</>;
-}
+  return (
+    <>
+      <VirtualList
+        rows={rows}
+        scrollRef={scrollRef}
+        expectRef={expectRef}
+        pinnedRef={pinnedRef}
+        resetKey={resetKey}
+        targetKey={targetKey}
+        scrollTarget={scrollTarget}
+        hasMoreAfter={hasMoreAfter}
+      />
+      {popup}
+    </>
+  );
+});

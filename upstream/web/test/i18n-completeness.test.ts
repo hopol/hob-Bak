@@ -48,9 +48,17 @@ function tKeyCalls(file: string): string[] {
   const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const keys: string[] = [];
   visit(source, (node) => {
-    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression) || node.expression.text !== "t") return;
-    const first = node.arguments[0];
-    if (first && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first))) keys.push(first.text);
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return;
+    const literal = (arg: ts.Expression | undefined) => arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) ? arg.text : undefined;
+    if (node.expression.text === "t") {
+      const key = literal(node.arguments[0]);
+      if (key) keys.push(key);
+    } else if (node.expression.text === "tIn") {
+      // tIn(语境, 原文)：英文登记在「语境|原文」
+      const context = literal(node.arguments[0]);
+      const source = literal(node.arguments[1]);
+      if (context && source) keys.push(`${context}|${source}`);
+    }
   });
   return keys;
 }
@@ -68,7 +76,7 @@ function parse(file: string): ts.SourceFile {
 }
 
 function isTCall(node: ts.Node | undefined): node is ts.CallExpression {
-  return !!node && ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "t";
+  return !!node && ts.isCallExpression(node) && ts.isIdentifier(node.expression) && (node.expression.text === "t" || node.expression.text === "tIn");
 }
 
 /**
@@ -77,7 +85,7 @@ function isTCall(node: ts.Node | undefined): node is ts.CallExpression {
  * shared/sprites.ts 是道具表：颜色的名字（代表色）显示时再翻；道具的 label、物件名是给模型和画头像用的数据，不翻。
  * shared/app-icons.ts 是预设图标表：label 是界面上的用途名（换图标时鼠标停上去看到），显示时再翻。
  */
-const DYNAMIC_FILES = ["server/src/store.ts", "server/src/dev-team.ts", "shared/thinking.ts", "shared/model-note.ts", "shared/sprites.ts", "shared/app-icons.ts", "web/src/components/status-meta.tsx", "web/src/components/Todos.tsx", "web/src/sprites.tsx", "server/src/cron-text.ts", "web/src/util.ts", "server/src/user-facing.ts"];
+const DYNAMIC_FILES = ["server/src/store.ts", "server/src/dev-team.ts", "shared/thinking.ts", "shared/model-note.ts", "shared/sprites.ts", "shared/app-icons.ts", "web/src/components/status-meta.tsx", "web/src/components/Todos.tsx", "web/src/sprites.tsx", "server/src/cron-text.ts", "web/src/util.ts", "server/src/user-facing.ts", "server/src/app-publish.ts", "server/src/settings-areas.ts"];
 
 /** 不该翻的中文：逐条写原因。 */
 const KEEP_CHINESE: Record<string, string> = {
@@ -90,6 +98,7 @@ const KEEP_CHINESE: Record<string, string> = {
   空闲: "助手状态的数据值，用来比较，显示时再翻",
   已完成: "子任务状态的数据值，用来比较，显示时再翻",
   "只允许读 Hob 自己的文件": "判断文件是否在允许范围内的错误匹配文本，不能翻译",
+  尚未配置模型: "识别服务端未配模型错误提示的匹配前缀，不能翻译",
   等你确认: "助手状态的数据值，用来比较，显示时再翻",
   等你处理: "助手状态的数据值，用来比较，显示时再翻",
   等待读取: "任务步骤的数据值，用来比较，显示时再翻",
@@ -115,6 +124,8 @@ function untranslated(file: string): string[] {
     // 厂商识别表里的中文是用户输入的匹配关键词，并非界面文字。
     if (file.endsWith("/brand-recognition.ts") && ["通义", "智谱", "豆包", "字节跳动", "硅基流动"].includes(text)) return;
     if (isTCall(node.parent) && node.parent.arguments[0] === node) return;
+    // tIn(语境, 原文)：语境和原文都是词条的一部分
+    if (node.parent && ts.isCallExpression(node.parent) && ts.isIdentifier(node.parent.expression) && node.parent.expression.text === "tIn" && node.parent.arguments.slice(0, 2).includes(node as ts.Expression)) return;
     // import 路径、对象键这类不显示的，AST 上也是字符串，按位置跳过
     if (ts.isImportDeclaration(node.parent) || ts.isPropertyAssignment(node.parent) && node.parent.name === node) return;
     found.push(text);
@@ -157,5 +168,28 @@ describe("translation completeness", () => {
   it("records later ticket files in one pending list", () => {
     expect(new Set(pendingFiles).size).toBe(pendingFiles.length);
     expect(pendingFiles.every((path) => existsSync(join(root, path)))).toBe(true);
+  });
+});
+
+describe("英文词条不打架", () => {
+  // 各区域一个文件，最后并成一张表，后并的盖掉先并的：同一句中文在两个文件里译法不同，
+  // 就有一处显示的是别处的意思（竖栏的「收藏」曾经显示成动态卡片上的「Save」）。
+  // 意思真的不同的，用 tIn(语境, 原文) 分开登记。
+  it("同一句中文在各文件里的英文一致", async () => {
+    const dir = join(root, "web/src/i18n/en");
+    const seen = new Map<string, { file: string; value: string }>();
+    const conflicts: string[] = [];
+    for (const name of readdirSync(dir).filter((file) => file.endsWith(".ts") && file !== "index.ts")) {
+      const mod = await import(join(dir, name)) as Record<string, unknown>;
+      for (const dict of Object.values(mod).filter((value): value is Record<string, unknown> => Boolean(value) && typeof value === "object")) {
+        for (const [key, entry] of Object.entries(dict)) {
+          const value = JSON.stringify(entry);
+          const prev = seen.get(key);
+          if (prev && prev.value !== value) conflicts.push(`${key}：${prev.file} ${prev.value} / ${name} ${value}`);
+          else seen.set(key, { file: name, value });
+        }
+      }
+    }
+    expect(conflicts).toEqual([]);
   });
 });

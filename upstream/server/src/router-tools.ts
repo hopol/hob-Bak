@@ -21,6 +21,8 @@ import { customFaceList, faceById, presetFaceList } from "../../shared/faces.ts"
 import { lastFaceOf, spriteForFace, assistantsUsingFace } from "./faces.ts";
 import { DEFAULT_AVATAR_SERIES, avatarName, canGenerateAvatars, getAvatarSeries, type AvatarSeries } from "../../shared/avatar-series.ts";
 import { buildAdminTools } from "./admin-tools.ts";
+import { buildSettingsTools } from "./settings-tools.ts";
+import { buildWebhookTools } from "./webhook-tools.ts";
 import type { Approval, ApprovalQuestion, ApprovalQuestionInput, AssistantTopic, CardRecord, CustomProp, Job, Place, Routine, RoutineCheck } from "../../shared/types.ts";
 import { loginCard, prepareLogin } from "./login.ts";
 import { prepareFillNewPassword } from "./new-password.ts";
@@ -40,7 +42,7 @@ import { searchTools } from "./search.ts";
 import { searchPluginsTool } from "./search-plugins.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { assistantSkillsDir, groupSkillsDir, listSkills } from "./assistant-skills.ts";
-import { bundledPlaywrightSkillDir, generalSkillsDir, notEditable, skillDirOf, visibleSkills } from "./skills.ts";
+import { bundledPlaywrightSkillDir, generalSkillsDir, hobBuiltinSkillFile, notEditable, skillDirOf, visibleSkills } from "./skills.ts";
 import { jobView, reviewedSkillsText } from "./job-view.ts";
 import { handoverEvent } from "./groups.ts";
 import { sessionOrigin } from "./origin.ts";
@@ -62,14 +64,14 @@ const SCHEDULES_DESCRIPTION = "一个或多个；可以是 cron 表达式，也�
 /** once 的参数说明。 */
 const ONCE_DESCRIPTION = "可选。为 true 时设置为仅运行一次：没有检查脚本的，运行一次后停止；有检查脚本的，第一次有输出后停止。已停止的定时任务还在，可以重新启用。";
 
+const ROUTINE_CHECK_SKILL = "hob-routine-check";
+const routineCheckSkillHint = () => `写法见技能 ${ROUTINE_CHECK_SKILL}：${hobBuiltinSkillFile(ROUTINE_CHECK_SKILL)}`;
 /** 检查脚本参数：create_routine 和 update_routine 共用。 */
-const CHECK_DESCRIPTION = "可选。到执行时间先运行的 bash 脚本，填脚本全文：没有输出就这次什么都不做；有输出时，then 为 notify 就把输出作为提醒发到对话，为 job 就把输出和任务内容一起交给你处理。每次有输出都会这样处理一次，不看上一次的处理完没有：同一件事连着输出几次，就会处理几次；只该处理一次的，在状态文件里记下已经输出过的，下次跳过。脚本里要调用你的工具（包括插件），用 node 运行 JS，全局对象 tools 就是你能用的工具。脚本在这个定时任务自己的目录里运行，状态文件存在当前目录，记住上次看到哪里；第一次运行还没有状态时只记下现状，不输出。非零退出算检查失败。脚本用到的其他文件也放在这个目录，跟着定时任务走。";
-
-const checkDescription = (group: boolean) => group ? CHECK_DESCRIPTION.replace("then 为 notify 就把输出作为提醒发到对话，为 job 就把输出和任务内容一起交给你处理", "then 为 notify 就把输出作为提醒发到群里，为 job 就把输出和任务内容一起交给群主处理") : CHECK_DESCRIPTION;
-const checkParam = (group: boolean) => Type.Object({
+const checkDescription = () => `可选。到执行时间先运行的 bash 脚本，填脚本全文：没有输出就这次什么都不做，有输出才按 then 处理。脚本怎么写（状态记在哪、怎么调你的工具、存之前怎么验）在技能 ${ROUTINE_CHECK_SKILL} 里，写之前读一遍：${hobBuiltinSkillFile(ROUTINE_CHECK_SKILL)}`;
+const checkParam = (group: boolean, withDescription = true) => Type.Object({
   script: Type.String({ description: "bash 脚本全文" }),
   then: Type.Union([Type.Literal("notify"), Type.Literal("job")], { description: group ? "有输出时怎么办。notify：把输出原样发到群里提醒用户，不叫醒群主，任务内容不会执行；job：把输出和任务内容一起交给群主，由群主处理。要看了输出再判断、再动手的，填 job。" : "有输出时怎么办。notify：把输出原样发到对话提醒用户，不叫醒你，任务内容不会执行；job：把输出和任务内容一起交给你，由你处理。要看了输出再判断、再动手的，填 job。" }),
-}, { description: checkDescription(group) });
+}, ...(withDescription ? [{ description: checkDescription() }] : []));
 
 const QUESTION_INPUTS: readonly ApprovalQuestionInput[] = ["text", "multiline", "number", "date", "time"];
 
@@ -303,9 +305,13 @@ export function buildRouterTools(
   const trialFact = async (routine: Routine): Promise<string> => {
     if (!routine.check) return "";
     const result = await routines.trial(routine);
-    if (result.outcome === "failed") return `\n检查脚本试跑失败：${result.reason}。到执行时间也会这样失败。脚本按 bash 执行，用别的语言写的，要在脚本里调用解释器，比如 python3 - <<'EOF' … EOF；要用的文件还没写好的，写好后再用 update_routine 改一次脚本，会再试跑。`;
-    if (result.outcome === "hit") return `\n检查脚本试跑有输出（第一次跑应该只记下现状、不输出）：${result.output}`;
+    if (result.outcome === "failed") return `\n检查脚本试跑失败：${result.reason}。到执行时间也会这样失败。脚本按 bash 执行，用别的语言写的，要在脚本里调用解释器，比如 python3 - <<'EOF' … EOF；要用的文件还没写好的，写好后再用 update_routine 改一次脚本，会再试跑。${routineCheckSkillHint()}`;
+    if (result.outcome === "hit") return `\n检查脚本试跑有输出（第一次跑应该只记下现状、不输出）：${result.output}\n${routineCheckSkillHint()}`;
     return "\n检查脚本试跑通过，已记下现状。";
+  };
+  const routineFail = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    return fail(message === "检查脚本是空的。" || message === "check.then 只能填 notify 或 job。" ? `${message}${routineCheckSkillHint()}` : message);
   };
   /** 技能名对应的那份（看得到的里面找）；只读的、没有的都返回一句说清的话。 */
   const findSkill = (id: string, name: string) => {
@@ -364,7 +370,7 @@ export function buildRouterTools(
     return `${ref}${!groupId && ref === defaultModel ? "（默认）" : ""}${note ? ` · ${note}` : ""} · 思考档 ${levels}`;
   });
   const modelText = modelList.length ? modelList.join("\n") : "（现在没有可用的模型）";
-  // 群里不填模型时用的是接活那位成员在这里的任务模型，各人不同：逐个写清
+  // 群里不填模型时用的是接活那位成员在这里的模型，各人不同：逐个写清
   const memberModelText = groupId
     ? (store.group(groupId)?.members ?? []).flatMap((id) => {
       const member = store.assistant(id);
@@ -481,7 +487,7 @@ export function buildRouterTools(
           if (router.checkJobUnchanged(assistantId, place, params.jobId, job, transcript)) {
             return ok("和你上次查看时一样，没有新的步骤。任务结束或提问时会通知你。");
           }
-          return ok(jobView({ ...job, cwd: job.cwd ?? store.workDir(job.id) }, transcript, store.approvals(), visibleSkills(runtime, job.assistantId, job.groupId ? store.group(job.groupId) : undefined), runtime.settings.settings.general.timezone, undefined, jobOrigin(job)));
+          return ok(jobView({ ...job, cwd: job.cwd ?? store.workDirPath(job.id, job.assistantId) }, transcript, store.approvals(), visibleSkills(runtime, job.assistantId, job.groupId ? store.group(job.groupId) : undefined), runtime.settings.settings.general.timezone, undefined, jobOrigin(job)));
         } catch (error) { return fail(error instanceof Error ? error.message : String(error)); }
       },
     },
@@ -574,7 +580,7 @@ export function buildRouterTools(
         expect_minutes: Type.Optional(Type.Number({ description: "可选，预计多少分钟能交结果。超过了会通知你；不填按 10 分钟。" })),
         model: Type.Optional(Type.String({
           description: groupId
-            ? `可选。不填就用接活成员在这里的任务模型：\n${memberModelText}\n能填的模型，智能、成本、速度 0–100，越高越智能、越贵、越快：\n${modelText}`
+            ? `可选。不填就用接活成员在这里的模型：\n${memberModelText}\n能填的模型，智能、成本、速度 0–100，越高越智能、越贵、越快：\n${modelText}`
             : `可选，不填用默认。智能、成本、速度 0–100，越高越智能、越贵、越快：\n${modelText}`,
         })),
         ...(modelSettings.thinkingChoice === "fixed" ? {} : {
@@ -592,6 +598,7 @@ export function buildRouterTools(
           if ("error" in assignee) return fail(assignee.error);
           const rawCwd = normalizeWorkspaceCwdInput(params.cwd);
           const explicitCwd = rawCwd ? resolve(cwd, rawCwd) : undefined;
+          const origin = router.turnOrigin(assistantId, place);
           const job = await jobs.start(assignee.id, {
             title: String(params.title),
             ...(groupId ? { groupId } : {}),
@@ -606,9 +613,10 @@ export function buildRouterTools(
             ...(params.thinking ? { thinking: String(params.thinking) } : {}),
             ...(router.currentDelegation(assistantId, place) ? { delegationId: router.currentDelegation(assistantId, place) } : {}),
             ...(router.currentRoutineId(assistantId, place) ? { routineId: router.currentRoutineId(assistantId, place) } : {}),
+            ...(origin.externalDriven ? { externalDriven: true } : {}),
           }, signal);
           if (job.status === "failed") return fail(`任务启动失败：${job.statusReason ?? "原因不明"}`);
-          const usedModel = job.model ? `用的模型：${job.model}${job.thinking ? ` · 思考档 ${job.thinking}` : ""}（${params.model ? "你指定的" : `${nameOf(assignee.id)}在这里的任务模型`}）。` : "";
+          const usedModel = job.model ? `用的模型：${job.model}${job.thinking ? ` · 思考档 ${job.thinking}` : ""}（${params.model ? "你指定的" : `${nameOf(assignee.id)}在这里的模型`}）。` : "";
           if (assignee.id !== assistantId) return ok(`已派给「${nameOf(assignee.id)}」：${job.title}（${job.id}）。${usedModel}结果会回到这里。`);
           if (job.after?.length) {
             const titles = job.after.map((id) => `「${store.job(id)?.title ?? id}」`).join("、");
@@ -635,7 +643,13 @@ export function buildRouterTools(
           const jobId = String(params.jobId);
           if (!canManageJob(jobId)) return fail(`没有这个任务：${jobId}`);
           const job = store.job(jobId)!;
-          const interrupted = await jobs.reply(jobId, String(params.text), "router");
+          const turnOrigin = router.turnOrigin(assistantId, place);
+          const interrupted = await jobs.reply(
+            jobId,
+            String(params.text),
+            "router",
+            turnOrigin.externalDriven ? { externalDriven: true } : undefined,
+          );
           const origin = jobOrigin(job);
           const text = origin
             ? `已交给任务「${job.title}」（${jobId}），它会接着做。这个任务是${origin}创建的，结果回到那边。`
@@ -668,21 +682,9 @@ export function buildRouterTools(
     {
       name: "send_card",
       label: "发送卡片",
-      description: `**说明**：在对话里发一张卡片，用于放让用户填写、选择或点按钮的交互组件，或放气泡里排不好的简单展示内容（一张表、几个并排的数字、一个短清单）。卡片里有能操作的东西时，这一轮在这里结束，用户操作完，结果会作为系统消息回到对话；只有展示内容的卡片不结束这一轮。你发的卡片不能有密码框：密码、密钥这类值要用插件的卡片收，不经过你。
+      description: `在对话里发一张卡片，用于放让用户填写、选择或点按钮的交互组件，或放气泡里排不好的简单展示内容（一张表、几个并排的数字、一个短清单）。卡片里有能操作的东西时，这一轮在这里结束，用户操作完，结果会作为系统消息回到对话；只有展示内容的卡片不结束这一轮。你发的卡片不能有密码框：密码、密钥这类值要用插件的卡片收，不经过你。
 
-**参数**
-- \`markdown\`：卡片内容。普通的 Markdown 照常写（小标题、列表、表格、代码块、链接），另外有这些写法：
-  - 卡片标题：第一行写 \`# 标题\`；紧跟着的一行普通文字是副标题，可以不写。
-  - 单独一行 \`---\` 是分割线；单独一行 \`![说明](https://…)\` 是图片。
-  - 分栏：单独一行 \`::: columns\` 开始，单独一行 \`:::\` 结束，栏和栏之间单独一行 \`+++\`。手机上会竖着排。各栏宽度不一样时写 \`::: columns{weights="2 1"}\`。
-  - 折叠：\`<details><summary>标题</summary>\` 开始，\`</details>\` 结束，中间是默认收起的内容；写成 \`<details open>\` 默认展开。
-  - 能操作的组件一行一个，写成 \`::组件[文字]{属性}\`，属性之间用空格隔开，带空格的值加引号：
-    - \`::input[标签]{name=… placeholder="…" default="…" required}\`：输入框，一行字。加 \`type=multiline\` 是一段话，\`type=number\` 是数字，可以加 \`min=\`、\`max=\`。
-    - \`::select[标签]{name=… options="选项1|选项2|选项3" default="选项1" required}\`：单选。\`::multiselect\` 是多选，\`default\` 里几个默认选中的也用 \`|\` 隔开。
-    - \`::date[标签]{name=… required}\`、\`::time[标签]{…}\`、\`::datetime[标签]{…}\`：日期、时间、日期和时间。
-    - \`::checkbox[文字]{name=… checked}\`：开关，写 \`checked\` 默认打开。
-    - \`::button[文字]{primary}\`：按钮，\`primary\` 是主按钮，\`danger\` 是危险操作。写 \`url=https://…\` 是打开网址；在表单里写 \`submit\` 是提交表单；其余的点了就算一次操作。
-  - 表单：单独一行 \`:::form{name=…}\` 开始，单独一行 \`:::\` 结束，里面的输入在点 \`submit\` 按钮时一起交回。表单里的每个输入都要有不重复的 \`name\`。`,
+markdown 里普通的 Markdown（小标题、列表、表格、代码块、链接）照常写。卡片标题、分栏、折叠、输入框、选择、日期、开关、按钮和表单各有写法，在技能 hob-cards 里，用到这些之前读一遍：${hobBuiltinSkillFile("hob-cards")}`,
       parameters: Type.Object({
         markdown: Type.String({ description: "卡片内容，Markdown" }),
       }),
@@ -690,13 +692,14 @@ export function buildRouterTools(
         if (typeof params.markdown !== "string" || !params.markdown.trim()) {
           return fail("卡片内容不能为空。");
         }
+        const cardsSkillHint = `用法见技能 hob-cards：${hobBuiltinSkillFile("hob-cards")}`;
         const { card, warnings, errors } = markdownToCard(params.markdown);
-        if (errors.length) return fail(`卡片格式不对：${errors.join("；")}`);
+        if (errors.length) return fail(`卡片格式不对：${errors.join("；")}。${cardsSkillHint}`);
         const result = validateCard(card);
         if (!result.ok) {
           const error = result.error.error.startsWith("卡片不能有")
             ? `你发的${result.error.error}`
-            : `卡片格式不对：${result.error.error}`;
+            : `卡片格式不对：${result.error.error}。${cardsSkillHint}`;
           return fail(error);
         }
         const record: CardRecord = {
@@ -960,7 +963,7 @@ export function buildRouterTools(
           profileChanged(target.id);
           return ok(`定时任务「${routine.name}」已创建${isGroupTopic || isAssistantTopic ? "，到执行时间会在这个话题里执行" : ""}${routineFact(routine.schedules, routine.check, routine.once, !!groupId)}。它的目录是 ${routines.dir(routine)}，检查脚本在这里运行；脚本要用的其他文件，可以分派任务写到这个目录。${await trialFact(routine)}`);
         } catch (error) {
-          return fail(error instanceof Error ? error.message : String(error));
+          return routineFail(error);
         }
       },
     },
@@ -974,7 +977,7 @@ export function buildRouterTools(
         instruction: Type.Optional(Type.String()),
         schedules: Type.Optional(Type.Array(Type.String({ description: "cron 表达式或具体时间" }), { description: SCHEDULES_DESCRIPTION })),
         active: Type.Optional(Type.Boolean()),
-        check: Type.Optional(Type.Union([checkParam(!!groupId), Type.Null()], { description: `${checkDescription(!!groupId)}传 null 去掉检查。` })),
+        check: Type.Optional(Type.Union([checkParam(!!groupId, false), Type.Null()], { description: `${checkDescription()}。传 null 去掉检查。` })),
         once: Type.Optional(Type.Boolean({ description: ONCE_DESCRIPTION })),
         ...(assistant().primary && !groupId ? { assistantId: Type.Optional(Type.String({ description: "可选，改哪个助手的；不填是你自己的" })) } : {}),
       }),
@@ -1000,7 +1003,7 @@ export function buildRouterTools(
           const where = routinePlace(routine);
           return ok(`已修改${where ? `「${routine.name}」（${where}）` : ""}${routineFact(routine.schedules, routine.check, routine.once, !!groupId)}。目录是 ${routines.dir(routine)}。${params.check ? await trialFact(routine) : ""}`);
         } catch (error) {
-          return fail(error instanceof Error ? error.message : String(error));
+          return routineFail(error);
         }
       },
     },
@@ -1029,6 +1032,7 @@ export function buildRouterTools(
         }
       },
     },
+    ...buildWebhookTools(runtime, assistantId, place),
     {
       name: "send_file",
       label: "发送文件",
@@ -1248,6 +1252,7 @@ export function buildRouterTools(
     tools.push(
       overviewTool(runtime),
       ...buildAdminTools(runtime, assistantId, place, { primary: assistant().primary }),
+      ...buildSettingsTools(runtime, assistantId, place, { primary: assistant().primary }),
       {
         name: "message_assistant",
         label: "转交其他助手",
@@ -1280,7 +1285,14 @@ export function buildRouterTools(
             const carried = unfinished.length
               ? `${note}\n\n「${assistant().name}」转交前列过的待办，没做完的：\n${unfinished.map((item) => `· ${item.text}`).join("\n")}`
               : note;
-            await runtime.delegations.start(assistantId, targetId, carried, files, signal, ...(place?.topicId ? [place.topicId] : []));
+            const origin = router.turnOrigin(assistantId, place);
+            if (origin.externalDriven) {
+              await runtime.delegations.start(assistantId, targetId, carried, files, signal, place?.topicId, { externalDriven: true });
+            } else if (place?.topicId) {
+              await runtime.delegations.start(assistantId, targetId, carried, files, signal, place.topicId);
+            } else {
+              await runtime.delegations.start(assistantId, targetId, carried, files, signal);
+            }
             signal?.throwIfAborted();
             if (!unfinished.length) return endTurn(`已转交给「${target.name}」。`);
             await handOffTodos(runtime, assistantId, place);
@@ -1323,6 +1335,7 @@ export function buildRouterTools(
           const { files } = resolvedFiles;
           try {
             signal?.throwIfAborted();
+            const origin = router.turnOrigin(assistantId, place);
             if (targetTopicId) {
               const target = store.group(targetTopicId);
               if (!target || target.parentId !== group.id || target.handover?.by !== assistantId) {
@@ -1339,11 +1352,17 @@ export function buildRouterTools(
                 text: note,
                 files,
                 ...(place?.topicId ? { fromTopicId: place.topicId } : {}),
+                ...(origin.externalDriven ? { externalDriven: true } : {}),
               });
               const delegationId = router.currentDelegation(assistantId, place);
               if (delegationId) runtime.delegations.addTopic(delegationId, topic.id);
               void runtime.groups
-                .deliverEvent(topic.id, topic.ownerId, handoverEvent(nameOf(assistantId)), item.id, { workDone: true, userInitiated: false, bypassBusy: false })
+                .deliverEvent(topic.id, topic.ownerId, handoverEvent(nameOf(assistantId)), item.id, {
+                  workDone: true,
+                  userInitiated: false,
+                  ...(origin.externalDriven ? { externalDriven: true } : {}),
+                  bypassBusy: false,
+                })
                 .catch((error) => console.error("交给群的事件没送到：", error));
               return endTurn(`已转到群「${group.name}」的话题「${topic.name}」（${topic.id}），群主「${nameOf(topic.ownerId)}」接着办。有了结论会回到这里。`);
             }
@@ -1352,6 +1371,7 @@ export function buildRouterTools(
               files,
               ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
               ...(place?.topicId ? { fromTopicId: place.topicId } : {}),
+              ...(origin.externalDriven ? { externalDriven: true } : {}),
             });
             const cancel = () => {
               const current = store.group(topic.id);
@@ -1370,7 +1390,12 @@ export function buildRouterTools(
             const delegationId = router.currentDelegation(assistantId, place);
             if (delegationId) runtime.delegations.addTopic(delegationId, topic.id);
             void runtime.groups
-              .deliverEvent(topic.id, topic.ownerId, handoverEvent(nameOf(assistantId)), item.id, { workDone: true, userInitiated: false, bypassBusy: false })
+              .deliverEvent(topic.id, topic.ownerId, handoverEvent(nameOf(assistantId)), item.id, {
+                workDone: true,
+                userInitiated: false,
+                ...(origin.externalDriven ? { externalDriven: true } : {}),
+                bypassBusy: false,
+              })
               .catch((error) => console.error("交给群的事件没送到：", error));
             return endTurn(`已交给群「${group.name}」：创建了话题「${topic.name}」（${topic.id}），群主「${nameOf(topic.ownerId)}」接手。有了结论会回到这里。`);
           } catch (error) {
@@ -1391,11 +1416,12 @@ export function buildRouterTools(
         const reason = String(params.reason ?? "").trim();
         if (!text || !reason) return fail("请写清用户要求和交回原因。");
         try {
+          const origin = router.turnOrigin(assistantId, place);
           const delegationId = router.currentDelegation(assistantId, place);
           if (delegationId) {
             const delegation = store.delegation(delegationId);
             const destinationName = delegation ? nameOf(delegation.from) : "发起委派的助手";
-            runtime.delegations.returnTo(delegationId, text, reason);
+            runtime.delegations.returnTo(delegationId, text, reason, origin.externalDriven ? { externalDriven: true } : undefined);
             return endTurn(`已交回「${destinationName}」。`);
           }
           const destination = store.assistant("hob");
@@ -1407,7 +1433,10 @@ export function buildRouterTools(
           signal?.throwIfAborted();
           await router.addForwarded(destination.id, text, handbackId, assistantId);
           signal?.throwIfAborted();
-          await router.event(destination.id, `转自「${assistant().name}」：${text}\n交回原因：${reason}`, { userInitiated: true });
+          await router.event(destination.id, `转自「${assistant().name}」：${text}\n交回原因：${reason}`, {
+            userInitiated: origin.userInitiated && !origin.externalDriven,
+            ...(origin.externalDriven ? { externalDriven: true } : {}),
+          });
           return endTurn(`已交回「${destination.name}」。`);
         } catch (error) {
           return fail(error instanceof Error ? error.message : String(error));
@@ -1781,6 +1810,8 @@ export function buildRouterTools(
         const resolvedFiles = resolveHandoffFiles(params.files);
         if ("error" in resolvedFiles) return fail(resolvedFiles.error);
         const { files } = resolvedFiles;
+        const origin = router.turnOrigin(assistantId, place);
+        const externalFlag = origin.externalDriven ? { externalDriven: true as const } : {};
 
         if (groupId) {
           const live = store.group(groupId);
@@ -1815,7 +1846,7 @@ export function buildRouterTools(
             );
             const eventText = `群「${groupName}」的话题「${live.name}」（${live.id}）交回：${reportText}\n话题里看不到你这边说的话：要群里接着做什么，用 message_group 填 topic: ${live.id} 转过去。`;
             void router
-              .event(targetId, eventText, { workDone: true, ...(files.length ? { files } : {}) }, targetPlace)
+              .event(targetId, eventText, { workDone: true, ...externalFlag, ...(files.length ? { files } : {}) }, targetPlace)
               .catch((error) => console.error("话题交回事件没送到：", error));
             return ok(`已交回「${target.name}」。`);
           }
@@ -1827,7 +1858,7 @@ export function buildRouterTools(
           runtime.groups.note(host.id, assistantId, formatted.text, "info", formatted.detail, live.id, files);
           const eventText = `话题「${live.name}」（${live.id}）交回：${reportText}\n话题里看不到综合说的话：要它接着做什么，或者要别的话题配合，用 open_topic 填 topic 转过去。`;
           void runtime.groups
-            .deliverEvent(host.id, host.ownerId, eventText, "", { workDone: true, ...(files.length ? { files } : {}) })
+            .deliverEvent(host.id, host.ownerId, eventText, "", { workDone: true, ...externalFlag, ...(files.length ? { files } : {}) })
             .catch((error) => console.error("话题交回综合的事件没送到：", error));
           return ok("已交回综合。");
         }
@@ -1846,7 +1877,7 @@ export function buildRouterTools(
           });
           const eventText = `话题「${liveTopic.name}」（${liveTopic.id}）交回：${reportText}\n话题里看不到主对话说的话：要它接着做什么，或者要别的话题配合，用 open_topic 填 topic 转过去。`;
           void router
-            .event(assistantId, eventText, { workDone: true, ...(files.length ? { files } : {}) })
+            .event(assistantId, eventText, { workDone: true, ...externalFlag, ...(files.length ? { files } : {}) })
             .catch((error) => console.error("助手话题交回主对话的事件没送到：", error));
           return ok("已交回主对话。");
         }
@@ -1884,7 +1915,7 @@ export function buildRouterTools(
         );
         const eventText = `「${selfName}」交回（你之前转给它的「${shortDelegation(latest.text)}」）：${reportText}\n要它接着做什么，用 message_assistant 再转给它。`;
         void router
-          .event(target.id, eventText, { workDone: true, ...(files.length ? { files } : {}) }, targetPlace)
+          .event(target.id, eventText, { workDone: true, ...externalFlag, ...(files.length ? { files } : {}) }, targetPlace)
           .catch((error) => console.error("单聊交回转交方的事件没送到：", error));
         return ok(`已交回「${target.name}」。`);
       },

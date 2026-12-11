@@ -1,6 +1,7 @@
 import { AppHost } from "./apps.ts";
 import { appScriptTools } from "./apps-tools.ts";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { settlePluginCard } from "./actions.ts";
 import { watchLoginCaptures } from "./login-capture.ts";
 import { PluginHost } from "./plugin-host.ts";
@@ -17,12 +18,13 @@ import { DesktopEvents } from "./desktop-events.ts";
 import { DelegationManager } from "./delegations.ts";
 import type { GroupManager } from "./groups.ts";
 import type { AssistantTopicManager } from "./assistant-topics.ts";
-import type { HobConfig } from "./config.ts";
+import { systemDir, type HobConfig } from "./config.ts";
 import { ModelCatalog } from "./models.ts";
 import type { PiHost } from "./pi.ts";
 import type { ProviderService } from "./providers.ts";
 import type { RouterManager } from "./router.ts";
 import type { JobManager } from "./jobs.ts";
+import type { WebhookManager } from "./webhooks.ts";
 import type { RoutineScheduler } from "./routines.ts";
 import type { ProactiveService } from "./proactive.ts";
 import type { FeedService } from "./feed.ts";
@@ -41,6 +43,8 @@ import { PushService as PushServiceImpl } from "./push.ts";
 import { ProviderService as ProviderServiceImpl } from "./providers.ts";
 import { RouterManager as RouterManagerImpl } from "./router.ts";
 import { RoutineScheduler as RoutineSchedulerImpl } from "./routines.ts";
+import { WebhookManager as WebhookManagerImpl } from "./webhooks.ts";
+import { deliverWebhook } from "./webhook-delivery.ts";
 import { ProactiveService as ProactiveServiceImpl } from "./proactive.ts";
 import { FeedService as FeedServiceImpl } from "./feed.ts";
 import { HomeSuggestionsService as HomeSuggestionsServiceImpl } from "./home-suggestions.ts";
@@ -49,7 +53,11 @@ import { Store as StoreImpl } from "./store.ts";
 import { UsagePrices as UsagePricesImpl } from "./usage-prices.ts";
 import { UsageService as UsageServiceImpl } from "./usage.ts";
 import { UpdateChecker } from "./update-check.ts";
+import { BackupService } from "./backup.ts";
 import { PluginUpdateChecker } from "./plugin-updates.ts";
+import { CleanupService } from "./cleanup.ts";
+import { hasActiveDesktopSessions } from "./desktop-tools.ts";
+import { AppUpdateChecker } from "./app-market.ts";
 import { applyNetworkProxy } from "./network-proxy.ts";
 import { AvatarStore } from "./avatars.ts";
 import { FaceStore, migrateFaces } from "./faces.ts";
@@ -71,6 +79,8 @@ export interface HobRuntime {
   scriptTools: ScriptToolCredentials;
   home: string;
   config: HobConfig;
+  /** 正在排空准备重启：不再启动新的后台活，等手上的对话和任务结束 */
+  draining: boolean;
   store: Store;
   bus: Bus;
   knowledge: KnowledgeStore;
@@ -111,6 +121,8 @@ export interface HobRuntime {
   jobs: JobManager;
   delegations: DelegationManager;
   routines: RoutineScheduler;
+  /** 入站 Webhook：别的程序往一个固定地址发一条就起任务或投消息 */
+  webhooks: WebhookManager;
   /** 主动看一眼（按间隔、忙时和每天上限）、安静时段的推迟 */
   proactive: ProactiveService;
   /** 首页动态：每个助手的动态这一轮、存储和用户反应 */
@@ -127,6 +139,12 @@ export interface HobRuntime {
   apps: AppHost;
   /** 插件更新检查：定时拉插件源并比对已安装插件版本，定时由 main.ts 启动 */
   pluginUpdates: PluginUpdateChecker;
+  /** 定期备份与恢复（调度由 main.ts 启动） */
+  backup: BackupService;
+  /** 定期清理任务工作目录、缓存、迁移备份与存储空间统计 */
+  cleanup: CleanupService;
+  /** 市场应用更新检查：随来源刷新比对已安装市场应用版本 */
+  appUpdates: AppUpdateChecker;
 }
 
 export interface CreateRuntimeOptions {
@@ -201,10 +219,15 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   });
   // 引擎建好、拿到之前把服务商套进去（内置的设 Key、兼容接口注册成 provider）
   options.pi.configure = (runtime) => providers.applyTo(runtime);
-  const plugins = new PluginHost(options.home, () => {
-    const { proxy, noProxy } = settings.settings.general;
-    return { proxy, noProxy };
-  });
+  const envIdleMs = Number(process.env.HOB_PLUGIN_IDLE_MS);
+  const plugins = new PluginHost(
+    options.home,
+    () => {
+      const { proxy, noProxy } = settings.settings.general;
+      return { proxy, noProxy };
+    },
+    Number.isFinite(envIdleMs) && envIdleMs > 0 ? envIdleMs : undefined,
+  );
   plugins.memory = memory;
   try { plugins.migrationErrors = plugins.store.migrateLegacy(); plugins.store.migrateEmailService(); plugins.migrationErrors.push(...plugins.store.migrateProfiles()); }
   catch (error) { plugins.migrationErrors = [error instanceof Error ? error.message : String(error)]; }
@@ -229,6 +252,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     scriptTools: new ScriptToolCredentials(),
     home: options.home,
     config: options.config,
+    draining: false,
     store,
     bus,
     avatars,
@@ -248,7 +272,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   runtime.desktopEvents = new DesktopEvents(runtime);
   runtime.router = new RouterManagerImpl(runtime);
   runtime.apps = new AppHost(runtime, (app) => appScriptTools(runtime, app));
-  plugins.onToolsChanged = () => runtime.router.releaseSessions();
+  plugins.onToolsChanged = (assistantIds) => runtime.router.releaseSessions(assistantIds);
   plugins.settleCard = (cardId, settlement) => settlePluginCard(runtime, cardId, settlement);
   runtime.groups = new GroupManagerImpl(runtime);
   runtime.assistantTopics = new AssistantTopicManagerImpl(runtime);
@@ -278,6 +302,18 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   runtime.avatarDesign.recover();
   runtime.delegations = new DelegationManager(runtime);
   runtime.routines = new RoutineSchedulerImpl(runtime);
+  runtime.webhooks = new WebhookManagerImpl({
+    home: options.home,
+    file: join(systemDir(options.home), "webhooks.json"),
+    // 起任务走 Hob 现有的 job 机制；投消息就用 Hob 现有的会话时间线，不另造执行器
+    deliver: async (trigger, event, text, opts) => deliverWebhook(runtime, trigger, event, text, opts),
+    assistantExists: (assistantId) => Boolean(runtime.store.assistant(assistantId)),
+    topicExists: (assistantId, topicId) => Boolean(runtime.store.assistantTopic(assistantId, topicId)),
+    groupMember: (assistantId, groupId) => Boolean(runtime.store.group(groupId)?.members.includes(assistantId)),
+    pendingRuns: (webhookId) => runtime.store.jobs().filter((job) => job.webhookId === webhookId && (job.status === "queued" || job.status === "running" || job.status === "waiting")).length,
+    pendingRunsForAssistant: (assistantId) => runtime.store.jobs().filter((job) => job.assistantId === assistantId && Boolean(job.webhookId) && (job.status === "queued" || job.status === "running" || job.status === "waiting")).length,
+    onChange: () => runtime.bus.emit({ type: "webhooks" }),
+  });
   runtime.proactive = new ProactiveServiceImpl(runtime);
   runtime.feed = new FeedServiceImpl(runtime);
   runtime.homeSuggestions = new HomeSuggestionsServiceImpl(runtime);
@@ -302,9 +338,32 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     store: plugins.store,
     onChange: (updates) => bus.emit({ type: "plugin-updates", updates }),
   });
+  runtime.appUpdates = new AppUpdateChecker({
+    apps: runtime.apps,
+    sources: plugins.store.sources,
+    onChange: (updates) => bus.emit({ type: "app-updates", updates }),
+  });
   plugins.store.onChanged = () => runtime.pluginUpdates.refresh();
-  plugins.store.sources.onChanged = () => runtime.pluginUpdates.refresh();
+  plugins.store.sources.onChanged = () => {
+    runtime.pluginUpdates.refresh();
+    runtime.appUpdates.refresh();
+  };
+  runtime.cleanup = new CleanupService({
+    home: options.home,
+    store,
+    settings,
+    bus,
+    isDraining: () => runtime.draining,
+    isJobActive: (jobId) => runtime.jobs.isActive(jobId),
+    isCacheBusy: (name) => {
+      if (name === "plugin-sources") return plugins.store.sources.list().some((s) => plugins.store.sources.isRefreshing(s.id));
+      if (name === "playwright") return hasActiveDesktopSessions(runtime);
+      return false;
+    },
+    appDirs: () => runtime.apps.list().map((rec) => rec.dir),
+  });
   // 自己登录卡挂着的时候盯着浏览器，抓用户手动登录的密码（只放内存）
   watchLoginCaptures(runtime);
+  runtime.backup = new BackupService(runtime, options.env ?? process.env);
   return runtime;
 }

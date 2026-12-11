@@ -3,8 +3,9 @@
 // 画风、契约、出图提示词都在代码里定死（shared/avatar-styles.ts、server/src/avatar-prompt.ts），不让模型每次现写。
 // 世界的来源可以是「按这句话新想」（调一次模型选角），也可以是「沿用当前这套」（照源系列每个头像现在的图，不调选角，只换画风）。
 // 状态存在系列的 series.json 里（design 段），设计到一半退出下次接着做；每一步的变化通过登记表刷新推给页面。
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { extname, join } from "node:path";
+import { isDirectoryPath } from "./fs-scan.ts";
 import { avatarStyleById, type AvatarStyle } from "../../shared/avatar-styles.ts";
 import {
   ANIMALS_PIXEL_SERIES,
@@ -30,6 +31,7 @@ import { lookupFile } from "./files.ts";
 import { newId } from "./ids.ts";
 import { imageConfigured } from "./image.ts";
 import { conversationPick } from "./models.ts";
+import { completeWithUsage } from "./background-usage.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { textOfContent } from "./transcript.ts";
 
@@ -339,7 +341,7 @@ export class AvatarSeriesDesigner {
       ...(styleLabel ? { style: styleLabel } : {}),
       rows,
     });
-    const reply = await this.askCast(prompt, fresh.length + (needStyle ? 1 : 0));
+    const reply = await this.askCast(prompt, fresh.length + (needStyle ? 1 : 0), (options.face ? entries[0]?.assistants[0]?.id : undefined) ?? this.primaryAssistantId());
     if (!reply.ok) return reply;
     const answer = parseCastAnswer(reply.text, {
       faces: fresh.map(({ face }, index) => ({ id: face, name: rows[index]?.name ?? this.faceName(face), hasEmblem: Boolean(rows[index]?.emblem) })),
@@ -351,16 +353,22 @@ export class AvatarSeriesDesigner {
     return { ok: true, roles, ...(answer.styleEn ? { styleEn: answer.styleEn } : {}) };
   }
 
+  private primaryAssistantId(): string {
+    return this.runtime.store.assistants().find((assistant) => assistant.primary)?.id ?? "hob";
+  }
+
   /** 调一次选角模型：reasoning off，90 秒超时。没配模型、模型报错、超时都算失败，原因照实给。 */
-  private async askCast(prompt: string, lines: number): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  private async askCast(prompt: string, lines: number, assistantId: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
     try {
       const ref = conversationPick(this.runtime.settings.settings.models, BLANK_ASSISTANT).ref;
       const model = await this.runtime.pi.model(ref);
       const piRuntime = await this.runtime.pi.runtime();
-      const response = await piRuntime.completeSimple(
+      const response = await completeWithUsage(
+        piRuntime,
         model,
         { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
         { reasoning: "off", maxTokens: Math.min(4000, 200 + lines * 120), signal: AbortSignal.timeout(CAST_TIMEOUT_MS), disableContinuation: true } as unknown as Parameters<typeof piRuntime.completeSimple>[2],
+        { home: this.runtime.home, source: "avatar-cast", assistantId },
       );
       if (response.stopReason === "error" || response.stopReason === "aborted") {
         return { ok: false, error: t("构思失败：{reason}", { reason: response.errorMessage || (response.stopReason === "aborted" ? t("90 秒内没有回答") : t("模型没有给出回答")) }) };
@@ -603,12 +611,11 @@ export class AvatarSeriesDesigner {
   /** 丢掉画好的图和基准：图（json 和图）、生成过程；series.json 和参考图留着。 */
   private dropSamples(series: AvatarSeries): void {
     const dir = this.avatars.seriesDir(series.id);
-    if (existsSync(dir)) {
+    if (isDirectoryPath(dir)) {
       for (const file of readdirSync(dir)) {
         const path = join(dir, file);
         if (file === "series.json" || /^ref-\d+\./.test(file)) continue;
-        if (statSync(path).isDirectory()) rmSync(path, { recursive: true, force: true });
-        else rmSync(path);
+        rmSync(path, { recursive: true, force: true });
       }
     }
     for (const entry of [...this.avatars.list()]) {

@@ -7,6 +7,7 @@ import type { ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-cod
 import type {
   CustomProviderSettings,
   DiscoveredModels,
+  ModelInfo,
   ModelThinkingView,
   ProviderApi,
   ProviderImportView,
@@ -14,11 +15,13 @@ import type {
   ProviderSettings,
   ProviderView,
   ProvidersView,
+  RosterEntry,
   ThinkingLevelMapSetting,
 } from "../../shared/types.ts";
 import { listProviderImports, localPiDir, type ProviderImportCandidate } from "./imports.ts";
+import { guessModelScores } from "../../shared/model-note.ts";
 import { thinkingPlan } from "../../shared/thinking.ts";
-import type { ModelCatalog } from "./models.ts";
+import { fitThinking, type ModelCatalog } from "./models.ts";
 import type { PiHost } from "./pi.ts";
 import type { ProviderPluginManager } from "./provider-plugins.ts";
 import { readSecrets, writeSecret } from "./secrets.ts";
@@ -416,7 +419,50 @@ export class ProviderService {
     this.settings.setProvider(next);
     if (key) writeSecret(this.options.home, providerKeyName(next.id), key);
     await this.apply();
+    await this.seedInitialRoster(next);
     return this.view();
+  }
+
+  /** 还没有任何可用模型时，把刚保存的服务商模型自动加进可用模型，并补上未设置的默认对话/任务模型。 */
+  private async seedInitialRoster(provider: ProviderSettings): Promise<void> {
+    const current = this.settings.get();
+    const prev = current.settings.models;
+    const catalogModels = await this.options.catalog.get();
+    const availableRefs = new Set(catalogModels.map((model) => model.ref));
+    if (prev.roster.some((entry) => availableRefs.has(entry.ref))) return;
+    const byId = new Map(catalogModels.filter((model) => model.provider === provider.id).map((model) => [model.id, model]));
+    let picked: ModelInfo[] = [];
+    if (provider.kind === "custom") {
+      picked = provider.models.map((model) => byId.get(model.id)).filter((model): model is ModelInfo => Boolean(model));
+    } else {
+      const runtime = await this.options.pi.runtime();
+      const first = this.modelsOf(provider, runtime)
+        .map((model) => byId.get(model.id))
+        .find((model): model is ModelInfo => Boolean(model));
+      if (first) picked = [first];
+    }
+    if (!picked.length) return;
+    const existingRefs = new Set(prev.roster.map((entry) => entry.ref));
+    const added: RosterEntry[] = picked
+      .filter((info) => !existingRefs.has(info.ref))
+      .map((info) => ({
+        ref: info.ref,
+        note: "",
+        scores: guessModelScores(info),
+        scoresConfirmed: false,
+        ...(info.reasoning ? { thinking: fitThinking(info.thinkingLevels, "medium") } : {}),
+      }));
+    if (!added.length) return;
+    const roster = [...prev.roster, ...added];
+    const firstRef = added[0]!.ref;
+    const hasAvailable = (ref: string) => Boolean(ref) && availableRefs.has(ref);
+    this.settings.patch(current.revision, {
+      models: {
+        roster,
+        conversation: hasAvailable(prev.conversation.ref) ? prev.conversation : { ref: firstRef, thinking: prev.conversation.thinking },
+        work: hasAvailable(prev.work.ref) ? prev.work : { ref: firstRef, thinking: prev.work.thinking },
+      },
+    });
   }
 
   /** 本机已有配置里能导入的服务商（只读来源文件，不带 Key 明文）。 */
@@ -489,7 +535,7 @@ export class ProviderService {
         await this.discover(input);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(key ? reason.split(key).join("[已隐藏]") : reason);
+        throw new Error(hideKey(reason, key));
       }
       return;
     }
@@ -505,7 +551,7 @@ export class ProviderService {
       if (result.stopReason === "error" || result.stopReason === "aborted") throw new Error(result.errorMessage || "请求未完成。");
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`连接测试失败：${reason.split(key).join("[已隐藏]")}`);
+      throw new Error(`连接测试失败：${hideKey(reason, key)}`);
     }
   }
 
@@ -537,16 +583,17 @@ export class ProviderService {
       if (/timeout|timed out|abort/i.test(reason)) throw new Error(`无法连接 ${baseUrl}：15 秒内未响应。`);
       throw new Error(`无法连接 ${baseUrl}：${reason}`);
     }
-    const text = (await response.text().catch(() => "")).split(key).join("[已隐藏]");
+    // 先解析原文再遮 Key：本地服务常用「1」这类短 Key，先替换会把 JSON 里的数字也换掉
+    const text = await response.text().catch(() => "");
     if (response.status === 401 || response.status === 403) {
-      throw new Error(`${baseUrl} 拒绝该 API Key（${response.status}）${detailOf(text)}`);
+      throw new Error(`${baseUrl} 拒绝该 API Key（${response.status}）${detailOf(hideKey(text, key))}`);
     }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       throw new Error(
         `${baseUrl} 未提供模型列表接口（${response.status}）：请手动填写模型 ID。`,
       );
     }
-    if (!response.ok) throw new Error(`${baseUrl} 返回状态码 ${response.status}${detailOf(text)}`);
+    if (!response.ok) throw new Error(`${baseUrl} 返回状态码 ${response.status}${detailOf(hideKey(text, key))}`);
     let body: unknown;
     try {
       body = JSON.parse(text);
@@ -557,4 +604,9 @@ export class ProviderService {
     if (!models.length) throw new Error(`${baseUrl} 未返回可用模型：请手动填写模型 ID。`);
     return { models };
   }
+}
+
+/** 报错里遮掉 Key。太短的 Key（本地服务随手填的「1」）遮了只会把地址和数字弄乱，跟供应商插件一样按 6 位起算。 */
+function hideKey(text: string, key: string): string {
+  return key.length >= 6 ? text.split(key).join("[已隐藏]") : text;
 }

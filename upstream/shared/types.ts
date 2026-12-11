@@ -126,7 +126,7 @@ export interface PluginAuthPromptOption {
 }
 
 export interface PluginAuthPromptView {
-  type: "text" | "select";
+  type: "text" | "password" | "select";
   key: string;
   message: string;
   messages?: Record<string, string>;
@@ -143,6 +143,8 @@ export interface PluginAuthMethodView {
   keyless?: boolean;
   placeholder?: string;
   hasPrompts?: boolean;
+  /** 该方式是否声明了 authorize 函数：api + prompts 有 authorize 时凭据由 prompts 收集，不再另要通用 API Key 输入框。 */
+  hasAuthorize?: boolean;
 }
 
 /** 供应商插件的一个已登录账号（不含任何密钥或令牌）。 */
@@ -313,8 +315,11 @@ export interface PluginInstallProgress {
   error?: string;
 }
 
+export type PluginRunMode = "resident" | "idle";
+
 export interface PluginView {
-  plugin: { id: string; version: string; source: string; sourceName?: string; enabled: boolean; assistants?: string[]; tools: Record<string, { enabled?: boolean }>; config: Record<string, unknown>; profiles?: { id: string; name: string; config: Record<string, unknown> }[]; needsApproval?: boolean; capabilityChanges?: string[]; updateError?: string };
+  plugin: { id: string; version: string; source: string; sourceName?: string; enabled: boolean; runMode?: PluginRunMode; assistants?: string[]; tools: Record<string, { enabled?: boolean }>; config: Record<string, unknown>; profiles?: { id: string; name: string; config: Record<string, unknown> }[]; needsApproval?: boolean; capabilityChanges?: string[]; updateError?: string };
+  canSleep?: boolean;
   manifest: Record<string, unknown>;
   config: Record<string, Record<string, unknown>>;
   profiles?: PluginProfileView[];
@@ -334,8 +339,50 @@ export interface PluginView {
 }
 export interface PluginAvatarSeriesView { id: string; name: string; errors: string[] }
 export interface PluginsView { plugins: PluginView[]; migrationErrors: string[]; providerHost?: ProviderHostStatusView }
-export interface PluginSourceView { id: string; name: string; url: string; updatedAt?: string; error?: string; refreshing?: boolean }
-export interface PluginCatalogView { plugins: { id: string; version: string; manifest: Record<string, unknown>; installed: boolean; hasProviders?: boolean; source?: string; sourceName?: string; error?: string }[]; sources?: PluginSourceView[] }
+export interface PluginSourceView { id: string; name: string; subtitle?: string; url: string; updatedAt?: string; error?: string; refreshing?: boolean; git?: boolean; official?: boolean }
+export interface AppConfigFieldView {
+  type: "string" | "number" | "boolean" | "file" | "directory";
+  title?: string;
+  description?: string;
+  required?: boolean;
+  default?: string | number | boolean | (string | number | boolean)[];
+  options?: (string | number | boolean)[];
+  multiple?: boolean;
+  sensitive?: boolean;
+  min?: number;
+  max?: number;
+}
+export interface AppManifestView {
+  id: string;
+  version: string;
+  name: string;
+  description: string;
+  icon?: string;
+  run?: string;
+  setup?: string;
+  web: boolean;
+  autostart: boolean;
+  config?: Record<string, AppConfigFieldView>;
+  minHobVersion?: string;
+  license: string;
+  homepage?: string;
+}
+export interface CatalogAppItem {
+  id: string;
+  version: string;
+  manifest: AppManifestView;
+  source: string;
+  sourceName: string;
+  sourceSubtitle?: string;
+  official: boolean;
+  installedAssistants: string[];
+  error?: string;
+}
+export interface PluginCatalogView {
+  plugins: { id: string; version: string; manifest: Record<string, unknown>; installed: boolean; hasProviders?: boolean; source?: string; sourceName?: string; sourceSubtitle?: string; error?: string }[];
+  apps?: CatalogAppItem[];
+  sources?: PluginSourceView[];
+}
 export interface PluginLoginView {
   id: string;
   name: string;
@@ -347,7 +394,7 @@ export interface PluginLoginView {
 }
 export interface PluginLoginsView { service: string; logins: PluginLoginView[]; folders: string[] }
 
-export interface PluginPatch { enabled?: boolean; assistants?: string[] | null; tools?: Record<string, { enabled?: boolean }> }
+export interface PluginPatch { enabled?: boolean; runMode?: PluginRunMode; assistants?: string[] | null; tools?: Record<string, { enabled?: boolean }> }
 
 export interface LoginAutoEntry {
   provider: string;
@@ -759,6 +806,7 @@ export interface AssistantTopic {
 export interface AssistantTopicSummary extends AssistantTopic {
   last?: { text: string; at: Iso };
   unread: number;
+  readAt?: Iso; // 上次看这个话题的时间：之前结束的任务不再挂完成/受阻标记
   busy: boolean; // 这个话题的会话正在回复
   activity?: RouterActivity | null;
   todos?: TodoItem[];
@@ -780,8 +828,8 @@ export interface Group {
   members: string[]; // assistantId，含群主，顺序就是成员列表的顺序
   /** 用户没点名的消息谁来回应：缺省为 owner（群主回应）；all 为全员依次回应。话题继承群，可单独覆盖。 */
   replyMode?: GroupReplyMode;
-  models?: { conversation?: ModelPick; work?: ModelPick }; // 本群模型默认值
-  memberModels?: Record<string, { work?: ModelPick }>; // 各成员在本群的任务模型覆盖（老数据里的 conversation 读时忽略、写时去掉）
+  models?: { default?: ModelPick; readonly conversation?: ModelPick; readonly work?: ModelPick }; // 本群成员默认模型（conversation/work 仅供读取旧数据）
+  memberModels?: Record<string, { model?: ModelPick; readonly work?: ModelPick }>; // 各成员在本群的模型覆盖（work 仅供读取旧数据）
   overrides?: TopicOverrides; // 只有群话题有：话题自己改过的配置
   /** 首页助手/群列表的固定顺序：小的在前；没排过的按最近活跃排。 */
   listOrder?: number;
@@ -807,6 +855,7 @@ export interface TopicHandover {
   result?: string; // 关话题时送回给主助手的那句话
   resultFiles?: string[]; // 话题关闭时已交付的文件，和结论一起补送
   deliveredAt?: Iso; // 送到主助手的对话的时间；没有就是还没送到
+  externalDriven?: boolean; // 由外部/Webhook 驱动轮次转交，回流结论时保持 externalDriven
 }
 
 /** 一份待办里的一项：做什么，做到哪儿。 */
@@ -824,8 +873,8 @@ export type TodoArchiveWhy = "done" | "cleared" | "topicClosed" | "stale";
 
 /** 话题自己改过的配置。没写的项跟随上级（群或助手），上级改了跟着变。 */
 export interface TopicOverrides {
-  models?: { conversation?: ModelPick; work?: ModelPick };
-  memberModels?: Record<string, { work?: ModelPick }>; // 只有群话题有；成员只单设任务模型
+  models?: { default?: ModelPick; conversation?: ModelPick; work?: ModelPick }; // 群话题只用 default（conversation/work 供读旧数据与助手话题）
+  memberModels?: Record<string, { model?: ModelPick; readonly work?: ModelPick }>; // 只有群话题有；成员只单设一个模型（work 仅供读取旧数据）
   replyMode?: GroupReplyMode; // 只有群话题有
 }
 
@@ -844,16 +893,20 @@ export interface EffectiveRule extends Rule {
 
 export type InheritedGroupModel = { source: "member" | "topic" | "group" | "assistant" | "global"; pick: ModelPick };
 export type GroupMemberModel = { source: "topicMember" | InheritedGroupModel["source"]; pick: ModelPick; inherited: InheritedGroupModel };
+export type GroupDefaultModel =
+  | { source: "topic"; pick: ModelPick; inherited?: { source: "group"; pick: ModelPick } }
+  | { source: "group"; pick: ModelPick }
+  | { source: "eachMember" };
 export interface GroupProfile {
   group: Group;
   rules: EffectiveRule[];
   hiddenRules?: Rule[];
   replyMode?: { value: GroupReplyMode; source: "topic" | "group" };
-  models?: Record<"conversation" | "work", GroupMemberModel>;
-  memberModels: Record<string, Record<"conversation" | "work", GroupMemberModel>>;
+  defaultModel?: GroupDefaultModel;
+  memberModels: Record<string, GroupMemberModel>;
 }
 
-/** 话题的配置视图：两种话题同形，群话题多 memberModels（成员只有任务模型可改，对话模型只读显示）和 replyMode。 */
+/** 助手话题的配置视图：保留对话模型和任务模型两项。 */
 export interface TopicConfigView {
   rules: EffectiveRule[];
   hiddenRules: Rule[];
@@ -872,7 +925,7 @@ export interface TopicConfigView {
 
 /** 左栏里的一行群，或者群里的一个话题。 */
 export interface GroupSummary extends Group {
-  last?: { at: Iso; speaker: string | "user"; text: string }; // 左栏预览「服务器：…」
+  last?: { at: Iso; speaker?: string | "user"; text: string }; // 左栏预览「发言人：…」（系统消息无发言人）
   unread: number;
   busy: string[]; // 正在这个群（话题）里说话、或者有任务在跑的成员
   todos?: TodoItem[]; // 这个会话（综合、话题）的待办，按做的先后
@@ -1046,6 +1099,16 @@ export type SedimentStatus =
   | { status: "empty"; reason: string }
   | { status: "failed"; reason: string };
 
+export interface JobAppPublish {
+  appId: string;
+  sourceId: string;
+  sourceName: string;
+  sourceUrl: string;
+  notes?: string;
+  exportedVersion?: string;
+  exportDir?: string;
+}
+
 export interface Job {
   id: string; // "t-" + 4 位以上
   assistantId: string;
@@ -1070,6 +1133,8 @@ export interface Job {
   modelReason?: string; // 换了模型的原因，如「需要看图，换成了 X」
   inputs?: string[]; // 交给任务的附件（绝对路径）
   routineId?: string; // 由定时触发
+  webhookId?: string; // 由入站 Webhook 触发（哪一条）
+  externalDriven?: boolean; // 由外部/Webhook 驱动轮次派生，回流时保持 externalDriven
   after?: string[]; // 前置任务：这些都做完了才开始，有一个没做成它就不开始
   sediment?: SedimentStatus; // 在原任务中沉淀技能，不改变任务状态
   skillsUsed?: string[]; // 这次读过的沉淀技能（AssistantSkill.name：助手自己的和群里沉淀的）
@@ -1079,6 +1144,12 @@ export interface Job {
   startedBy?: string; // 群里派给别的成员时，派活的那个助手：结果和提问回到它，不回执行人的单聊
   /** 续做前每一轮结束时的样子（第 0 轮起）。任务详情里切换着看前几轮；对话里只留最新一轮那张卡，跟着任务实时变 */
   rounds?: JobRound[];
+  /** 用户钉住，定期清理时保留工作目录（含水位兜底） */
+  keepWork?: boolean;
+  /** 工作目录已被定期清理过 */
+  workCleaned?: { at: Iso; reason: "age" | "disk"; bytes: number };
+  /** 发布应用到市场任务的参数与已导出信息 */
+  appPublish?: JobAppPublish;
   activity: ActivityLine[]; // 最近 200 行
 }
 
@@ -1211,6 +1282,40 @@ export interface LoginCaptureAnswer {
   provider?: string;
 }
 
+export interface AppReleaseFileEntry {
+  path: string;
+  size: number;
+}
+
+export interface AppReleaseExcludeGroup {
+  category: string;
+  count: number;
+}
+
+export interface AppReleaseWarning {
+  kind: "hob_home" | "user_home" | "email" | "private_ip";
+  file: string;
+  line: number;
+  label: string;
+}
+
+export interface AppReleaseApproval {
+  jobId: string;
+  appId: string;
+  appName: string;
+  version: string;
+  sourceId: string;
+  sourceName: string;
+  official?: boolean;
+  notes?: string;
+  files: AppReleaseFileEntry[];
+  totalBytes: number;
+  excluded: AppReleaseExcludeGroup[];
+  warnings: AppReleaseWarning[];
+  exportDir?: string;
+  invalidReason?: string;
+}
+
 export interface Approval {
   id: string;
   assistantId: string; // 提问的助手
@@ -1234,6 +1339,7 @@ export interface Approval {
   ruleText?: string; // always 选项要写进规则的文字，如 "发布公众号"
   login?: { site: string; reason: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval; capture?: LoginCapture }; // login 工具的交接信息：自己登录卡、批准卡、录入卡、新密码批准卡，或抓到的登录
   app?: { id: string; access?: AppAccess }; // 谁能打开的确认卡：选 A 才把这个应用改成 access（没写就是公开）
+  appRelease?: AppReleaseApproval; // 发布应用确认卡：选 A 核对哈希导出并继续推送，选 B 取消
   createdAt: Iso;
   answeredAt?: Iso;
 }
@@ -1259,7 +1365,7 @@ export interface Draft {
   createdAt: Iso;
 }
 
-export type NoteIcon = "memory" | "rule" | "routine" | "split" | "info" | "skill";
+export type NoteIcon = "memory" | "rule" | "routine" | "split" | "info" | "skill" | "webhook";
 
 export type Item = (
   | { kind: "user"; id: string; at: Iso; text: string; quote?: { itemId: string; text: string }; files?: string[]; from?: { assistantId: string; name: string; delegationId: string }; forwardedFrom?: { groupId: string; itemId: string } | { assistantId: string; itemId?: string }; reactions?: { by: string; emoji: string }[] }
@@ -1319,6 +1425,39 @@ export interface FeedPost {
   unread?: boolean;
 }
 
+/** 关注清单里一项盯的是什么：GitHub 仓库、RSS、会更新的网页，或者搜索词。 */
+export type FeedWatchKind = "github" | "rss" | "page" | "search";
+
+/** 设置里只读显示的关注项：不含巡查用的指纹和正文快照。 */
+export interface FeedWatchItem {
+  id: string;
+  kind: FeedWatchKind;
+  /** github 是 owner/repo，rss 和 page 是 http(s) 地址，search 是搜索词 */
+  target: string;
+  /** 为什么盯它，引用用户说过的话 */
+  why: string;
+  createdAt: Iso;
+  /** 最近一次巡查的时间 */
+  checkedAt?: Iso;
+  /** 最近一次查到新东西的时间 */
+  foundAt?: Iso;
+  /** 最近一次巡查失败的原因；成功后清掉 */
+  error?: string;
+  /** 最近一次巡查失败的时间；成功后清掉 */
+  failedAt?: Iso;
+}
+
+/** 设置 → 后台功能 → 动态里「正在关注」的一组：一个助手和它的清单。 */
+export interface FeedWatchGroup {
+  assistantId: string;
+  assistantName: string;
+  items: FeedWatchItem[];
+}
+
+export interface FeedWatchView {
+  groups: FeedWatchGroup[];
+}
+
 /** 应用的状态：运行中、自己停下或被用户停下、出错退出。 */
 export type AppStatus = "running" | "stopped" | "failed";
 
@@ -1350,6 +1489,27 @@ export type AppIconChoice =
  * place 是创建它的会话（没有就是助手的主对话）：右栏的「应用」页签按它分，卡片和出错事件也回到那里。
  * autostart：Hob 重启后要不要自动把它拉起来；为假的应用重启后是「已停止」，要用的时候手动启动。
  */
+/** 从市场安装的应用的来源与版本信息（记在 apps.json 和 AppSummary 里，不含任何敏感配置）。 */
+export interface AppSourceRef {
+  sourceId: string;
+  sourceName?: string;
+  appId: string;
+  version: string;
+  previousVersion?: string;
+  run?: string;
+  setup?: string;
+  modified?: boolean;
+  updateError?: string;
+}
+
+export interface AppPublishedRef {
+  sourceId: string;
+  sourceName?: string;
+  version: string;
+  url: string;
+  at: Iso;
+}
+
 export interface AppSummary {
   id: string;
   name: string;
@@ -1370,6 +1530,10 @@ export interface AppSummary {
   visitsToday?: number;
   /** 列表和卡片上的图标：设过的 > 应用自带的（index.html、manifest、favicon）> 通用的「应用」预设 */
   icon?: AppIcon;
+  /** 从市场安装时的来源与版本信息 */
+  source?: AppSourceRef;
+  /** 最近一次发布到市场的记录 */
+  published?: AppPublishedRef;
 }
 
 /**
@@ -1484,6 +1648,10 @@ export interface ItemsPage {
   cards?: CardRecord[];
   delegations?: Delegation[];
   hasMore: boolean;
+  /** 使用 around= 定位某条时，表示目标之后（更新方向）是否还有更多条目。 */
+  hasMoreAfter?: boolean;
+  /** 本页条目中已被用户收藏的条目 id。 */
+  starredIds?: string[];
 }
 
 export interface Profile {
@@ -1622,12 +1790,13 @@ export interface ProactiveSettings {
 
 /**
  * 首页动态：每天所有助手一共发几条、总开关。
- * 和主动联系共用安静时段和间隔；关掉以后不再跑，首页那一块因为没有新内容只剩旧的。
+ * 巡查跟着自己的 15 分钟节拍；搜索词按每天的搜索预算摊到醒着的时段里轮流查，安静时段不搜。
  * 设置页在 设置 → 后台功能 → 动态。
  */
 export interface FeedSettings {
   enabled: boolean;
   dailyLimit: number; // 每天最多发几条：3、5、10
+  searchBudget: number; // 巡查每天最多搜几次（所有助手合计）：10、30、60、120
 }
 
 /**
@@ -1686,6 +1855,62 @@ export interface PushSettings {
   email: string;
 }
 
+/** 设置 → 存储与备份：定期清理配置。 */
+export interface CleanupSettings {
+  enabled: boolean; // 自动清理开关，默认关
+  jobWorkDays: number; // 任务工作目录保留天数（1–90，默认 7）
+  jobWorkMaxGb: number; // 工作目录合计上限（GB，默认 20）
+  diskFreeMinPercent: number; // 磁盘剩余下限（%，默认 10）
+  jobWork: boolean; // 清理任务工作目录（默认开）
+  cache: boolean; // 清理缓存（默认开）
+  migrationBackups: boolean; // 清理迁移留下的旧备份（默认开）
+}
+
+export type StorageCategoryKey =
+  | "conversations"
+  | "knowledge"
+  | "avatars"
+  | "skills"
+  | "apps"
+  | "settings"
+  | "assistantWork"
+  | "jobWork"
+  | "cache"
+  | "backups"
+  | "other";
+
+export interface StorageCategory {
+  key: StorageCategoryKey;
+  bytes: number;
+  autoClean: boolean;
+}
+
+export interface CleanupRunResult {
+  at: Iso;
+  trigger: "manual" | "auto";
+  jobsCleaned: number;
+  jobBytesFreed: number;
+  cacheEntriesRemoved: number;
+  cacheBytesFreed: number;
+  backupsRemoved: number;
+  backupBytesFreed: number;
+  totalBytesFreed: number;
+}
+
+export interface StorageStats {
+  computedAt: Iso;
+  diskTotalBytes: number;
+  diskFreeBytes: number;
+  diskError?: string;
+  categories: StorageCategory[];
+  lastCleanup?: CleanupRunResult;
+  lastError?: string;
+  lastErrorAt?: Iso;
+  lastConfigChangedAt?: Iso;
+  lastEnabledAt?: Iso;
+  cleaning?: boolean;
+}
+
 /** 每百万 token 的单价（美元），四项。 */
 export interface TokenPrice {
   input: number;
@@ -1701,14 +1926,37 @@ export interface UsageSettings {
 
 /**
  * 用量的来源：助手自己的对话、任务的会话，以及后台功能自己调模型的那几种。
- * 对话和任务从会话文件统计；动态是它自己的会话文件，主动联系是主对话里带标记的一轮；
- * 推荐提问、首页推荐、话题起名、头像标志物记在 system/background-usage.jsonl。
+ * 对话、任务、沉淀技能、定时任务、会话压缩和动态从会话文件统计；主动联系按轮次标记统计；
+ * 推荐提问、首页推荐、话题起名、头像标志物、头像构思记在 system/background-usage.jsonl。
  */
-export type UsageSource = "chat" | "job" | "feed" | "proactive" | "follow-up" | "home" | "topic-name" | "look";
+export type UsageSource =
+  | "chat"
+  | "job"
+  | "sediment"
+  | "routine"
+  | "compaction"
+  | "feed"
+  | "proactive"
+  | "follow-up"
+  | "home"
+  | "topic-name"
+  | "look"
+  | "avatar-cast";
 
-/** GET /api/usage 的一行：按天 × 助手 × 来源 × 服务商 × 模型汇总；day 是设置时区下的日期。 */
+export type UsageRange = "today" | "week" | "month" | "all";
+export type UsageGranularity = "day" | "month";
+
+/** 热力图的一天合计：近一年内每天的请求、token 和按当前价格估算的花费。 */
+export interface UsageHeatmapDay {
+  day: string; // YYYY-MM-DD
+  requests: number;
+  tokens: number;
+  cost: number;
+}
+
+/** GET /api/usage 的一行：按天（或按月，见 granularity）× 助手 × 来源 × 服务商 × 模型汇总；day 是设置时区下的日期。 */
 export interface UsageRow {
-  day: string; // 2026-11-06
+  day: string; // 2026-11-06 或 2026-11（按月时）
   assistantId: string;
   source: UsageSource;
   provider: string;
@@ -1741,12 +1989,20 @@ export interface UsagePrices {
   models: Record<string, UsageModelPrice>; // 键是模型 id
 }
 
-/** GET /api/usage：按天、助手、来源、服务商、模型分组的明细 + 价格；前端自己汇总。 */
+/** GET /api/usage：按请求时间范围汇总的明细 + 用到的单价；前端自己按维度二次汇总。 */
 export interface UsageView {
   timezone: string;
+  range?: UsageRange;
+  granularity?: UsageGranularity;
   rows: UsageRow[];
   assistants: UsageAssistant[];
   prices: UsagePrices;
+  /** 最近 365 天每日合计（热力图始终显示近一年，不随 range 裁掉） */
+  heatmap?: UsageHeatmapDay[];
+  /** 上一个等长时段的请求数（range 为 today / week / month 时返回，用于对比） */
+  previousRequests?: number;
+  /** 全部记录里最早一天的日期（YYYY-MM-DD，range 为 all 时用来算日均天数） */
+  firstDay?: string;
 }
 
 /** PUT /api/usage/price：改一个模型的单价，price 为 null 就恢复默认。 */
@@ -1776,10 +2032,14 @@ export interface Settings {
   skills?: { disabled: string[] };
   work: WorkSettings;
   push: PushSettings;
+  /** 定期清理；缺省用默认值（见 shared/cleanup.ts） */
+  cleanup?: CleanupSettings;
   /** 知识库二期：向量模型（Key 在 secrets.json 的 embedding）；缺省 = 关闭，只按关键词查 */
   knowledge?: { embedding: EmbeddingSettings };
   /** 消耗：按模型改过的单价；没改过的模型用 models.dev 的价格 */
   usage?: UsageSettings;
+  /** 定期备份：计划、加密、目标与保留策略（口令和密钥存在 secrets.json） */
+  backup?: BackupSettings;
 }
 
 /** 设置 → 知识库：向量模型，照图像生成的做法（兼容接口的地址 + 模型，Key 单独存）。 */
@@ -1837,6 +2097,7 @@ export interface SettingsPatch {
   skills?: { disabled: string[] };
   work?: Partial<WorkSettings>;
   push?: Partial<PushSettings>;
+  cleanup?: Partial<CleanupSettings>;
 }
 
 /** 一台订阅了推送的设备（密钥只存服务端，不回给页面）。 */
@@ -1878,6 +2139,19 @@ export interface PluginUpdate {
   source: string;
   current: string;
   latest: string;
+}
+
+/** 市场源里有比已安装版本更新的应用。 */
+export interface AppUpdate {
+  id: string;
+  appId: string;
+  source: string;
+  current: string;
+  latest: string;
+  run?: string;
+  setup?: string;
+  runChanged?: boolean;
+  setupChanged?: boolean;
 }
 
 /** GET /api/about：设置 → 关于 里显示的那几项。 */
@@ -1948,17 +2222,24 @@ export interface Bootstrap {
   delegations?: Delegation[];
   update?: UpdateCheck;
   pluginUpdates?: PluginUpdate[];
+  appUpdates?: AppUpdate[];
   /** 本机生成出来的头像角色和最近的生成过程（详情页刷新后能接着看） */
   avatars?: AvatarGenView;
   /** 自己做的头像（预设头像在前端代码里）：火苗下挑头像用 */
   faces?: Face[];
   /** 从手上的事里想出来的首页推荐；后台生成，变了才重来 */
   homeSuggestions?: HomeSuggestion[];
+  /** 当前静态网页版本指纹（dist/web 切换后供前端重连比对） */
+  webVersion?: string;
+  /** 动态未读数（侧栏/标签栏红点用，启动时不拉全量动态列表） */
+  feedUnreadCount?: number;
 }
 
 export type HobEvent =
   | { type: "stars" }
-  | { type: "feed" } // 动态有新的，或者用户反应变了；打开着的首页重拉
+  | { type: "web-update"; version: string }
+  | { type: "feed"; unreadCount?: number } // 动态有新的，或者用户反应变了；只推未读数，打开着的动态页才重拉列表
+  | { type: "feed-watch" } // 关注清单或某一项的巡查结果变了
   | { type: "rules" }
   | { type: "desktop-control"; screen: string; taken: boolean }
   | { type: "desktop-screens"; screens: DesktopScreen[]; users?: Record<string, DesktopScreenUser[]>; connected?: boolean }
@@ -1986,16 +2267,21 @@ export type HobEvent =
   | { type: "draft"; draft: Draft }
   | { type: "routine"; routine: Routine }
   | { type: "routine_removed"; id: string }
+  | { type: "webhooks" } // 入站 Webhook 或投递记录变了（设置页重拉）
   | { type: "profile"; assistantId: string } // rules/memories/worklog 变了，前端重拉 profile
   | { type: "knowledge" } // 知识库有变化，打开着的知识库页面重拉
   | { type: "skills"; assistantId: string } // 这个助手的技能有变化，打开着的技能列表重拉
   | { type: "update"; update: UpdateCheck } // 版本检查结果变化
   | { type: "plugin-updates"; updates: PluginUpdate[] } // 插件源里有新版本的已安装插件变化
+  | { type: "app-updates"; updates: AppUpdate[] } // 市场源里有新版本的已安装应用变化
   | ({ type: "plugin-install" } & PluginInstallProgress) // 安装/更新带模型插件时的 Bun/包进度
   | { type: "plugin-providers"; pluginId?: string; providerId?: string; host?: ProviderHostStatusView; signIn?: PluginSignInSessionView } // 供应商插件宿主、账号、登录或模型有变化
   | { type: "avatar-gen"; run?: AvatarGenRun; generated?: GeneratedAvatarCharacter[]; series?: AvatarSeries[]; seriesErrors?: AvatarSeriesError[]; notice?: string } // 头像生成的过程有变化（run），本机生成的图增减（换整份 generated），登记表变了（series / seriesErrors / notice，换整份）
   | { type: "faces"; faces: Face[] } // 自己做的头像增减（换整份）
-  | { type: "home-suggestions"; items: HomeSuggestion[] }; // 首页推荐重新生成（换整份）
+  | { type: "home-suggestions"; items: HomeSuggestion[] } // 首页推荐重新生成（换整份）
+  | { type: "backup" } // 备份状态或待恢复状态变化
+  | { type: "storage"; stats: StorageStats } // 存储空间占用或定期清理结果变化
+  | { type: "settings"; settings: SettingsFile }; // 设置（含主题、语言、模型、各能力配置）变化
 
 /** POST /api/assistants/:id/messages 的请求体 */
 export interface SendMessageBody {
@@ -2021,3 +2307,204 @@ export interface AnswerApprovalBody {
   provider?: string;
   notes?: string;
 }
+
+/* ---------------- 定期备份与恢复 ---------------- */
+
+export type BackupTargetType = "local" | "sftp" | "s3" | "webdav";
+
+export type BackupCategory =
+  | "conversations"
+  | "knowledge"
+  | "avatars"
+  | "skills"
+  | "apps"
+  | "settings";
+
+export interface BackupLocalTarget {
+  path: string;
+}
+
+export interface BackupSftpTarget {
+  host: string;
+  port: number;
+  user: string;
+  remoteDir: string;
+  auth: "key" | "password";
+  /** 已由用户确认的 SSH 主机指纹（例如 SHA256:...） */
+  hostFingerprint?: string;
+  /** 已确认的主机公钥（用于写入临时 known_hosts 做严格校验） */
+  hostKey?: string;
+}
+
+export interface BackupS3Target {
+  endpoint: string;
+  bucket: string;
+  prefix: string;
+  region: string;
+}
+
+export interface BackupWebdavTarget {
+  url: string;
+  user: string;
+  /** 用户确认过的自签名证书 SHA-256 指纹 */
+  certFingerprint?: string;
+}
+
+export interface BackupRetentionSettings {
+  keepDaily: number;
+  keepWeekly: number;
+  keepMonthly: number;
+}
+
+export interface BackupSettings {
+  enabled: boolean;
+  /** 每天在设置时区的几点备份（"HH:MM"，默认 "04:00"） */
+  time: string;
+  /** 是否加密备份包（默认开） */
+  encrypt: boolean;
+  /** 要备份的数据类别（默认六类全选；"其他"始终备份） */
+  categories: BackupCategory[];
+  /** 是否包含 assistants/asterisk/work（默认关） */
+  includeAssistantWork: boolean;
+  /** 是否包含任务工作目录（默认关；任务交付的文件随对话和任务记录始终备份） */
+  includeJobWork: boolean;
+  targetType: BackupTargetType;
+  local: BackupLocalTarget;
+  sftp: BackupSftpTarget;
+  s3: BackupS3Target;
+  webdav: BackupWebdavTarget;
+  retention: BackupRetentionSettings;
+}
+
+export interface BackupAppManifestEntry {
+  id: string;
+  assistantId: string;
+  name: string;
+  dir: string;
+  archivePrefix: string;
+}
+
+export interface BackupDeliverableEntry {
+  assistantId: string;
+  jobId: string;
+  originalPath: string;
+  archivePath: string;
+  archived?: boolean;
+  archiveFolder?: string;
+}
+
+export interface BackupManifest {
+  formatVersion: 1;
+  hobVersion: string;
+  createdAt: Iso;
+  categories: BackupCategory[];
+  fileCount: number;
+  rawBytes: number;
+  includeAssistantWork: boolean;
+  includeJobWork?: boolean;
+  apps: BackupAppManifestEntry[];
+  deliverables?: BackupDeliverableEntry[];
+}
+
+export interface BackupArchiveInfo {
+  name: string;
+  size: number;
+  createdAt: Iso;
+  encrypted: boolean;
+  preRestore: boolean;
+}
+
+export interface BackupPendingRestore {
+  archiveName: string;
+  createdAt: Iso;
+  stagedAt: Iso;
+  hobVersion: string;
+  categories: BackupCategory[];
+}
+
+export interface BackupLastRestore {
+  archiveName: string;
+  restoredAt: Iso;
+  hobVersion: string;
+  categories: BackupCategory[];
+  displacedAppDirs?: { from: string; to: string }[];
+}
+
+export interface BackupStatus {
+  running: boolean;
+  lastSuccessAt?: Iso;
+  lastSuccessSize?: number;
+  lastSuccessName?: string;
+  lastErrorAt?: Iso;
+  lastError?: string;
+  lastConfigChangedAt?: Iso;
+  lastEnabledAt?: Iso;
+  nextRunAt?: Iso;
+  archiveCount?: number;
+}
+
+export interface BackupView {
+  revision: number;
+  settings: BackupSettings;
+  envOverrides: {
+    target: boolean;
+    path: boolean;
+    password: boolean;
+  };
+  secretsConfigured: {
+    password: boolean;
+    sshPassword: boolean;
+    sshKey: boolean;
+    s3AccessKey: boolean;
+    s3SecretKey: boolean;
+    webdavPassword: boolean;
+  };
+  status: BackupStatus;
+  workDirBytes: number;
+  pendingRestore?: BackupPendingRestore;
+  lastRestore?: BackupLastRestore;
+}
+
+export interface BackupSaveBody {
+  revision: number;
+  backup: BackupSettings;
+  secrets?: {
+    password?: string;
+    sshPassword?: string;
+    sshKey?: string;
+    s3AccessKey?: string;
+    s3SecretKey?: string;
+    webdavPassword?: string;
+  };
+  clearSecrets?: {
+    password?: boolean;
+    sshPassword?: boolean;
+    sshKey?: boolean;
+    s3AccessKey?: boolean;
+    s3SecretKey?: boolean;
+    webdavPassword?: boolean;
+  };
+}
+
+export type BackupTestResult =
+  | { ok: true; message?: string; uploadMode?: "chunked" | "buffered"; archiveCount?: number }
+  | {
+      ok: false;
+      error: string;
+      needsHostTrust?: { fingerprint: string; hostKey: string };
+      needsCertTrust?: { fingerprint: string };
+    };
+
+export interface BackupInspectResult {
+  manifest: BackupManifest;
+  currentVersion: string;
+  newerVersion: boolean;
+}
+
+export interface BackupRestoreBody {
+  archiveName: string;
+  password?: string;
+  categories: BackupCategory[];
+  confirmNewerVersion?: boolean;
+}
+

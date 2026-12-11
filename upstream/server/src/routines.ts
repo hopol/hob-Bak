@@ -4,7 +4,7 @@ import { scriptToolList } from "./script-tools.ts";
 import { pluginCommandToolsForAssistant, pluginToolsForAssistant } from "./plugin-host.ts";
 import { t } from "../../shared/i18n.ts";
 import { pushAssistantTurnEnd } from "./push.ts";
-import { exec } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Cron } from "croner";
@@ -15,6 +15,7 @@ import { newId } from "./ids.ts";
 import { isValidTopicId, placeOf } from "./place.ts";
 import { assistantDir, engineDir, groupDir } from "./config.ts";
 import { proxyEnvironment } from "./network-proxy.ts";
+import { killProcessGroup, resolvePosixShell } from "./shell.ts";
 import { scrubSubprocessEnv } from "./subprocess-env.ts";
 
 /** 检查脚本最多跑这么久。 */
@@ -23,6 +24,10 @@ const CHECK_TIMEOUT_MS = 60_000;
 const CHECK_OUTPUT_MAX = 4000;
 /** 失败原因里带前这么多字 stderr。 */
 const CHECK_ERROR_MAX = 300;
+/** stdout/stderr 各自允许缓存的最大字节数，超出后终止进程组。 */
+const CHECK_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+/** 超时或超限发送 SIGTERM 后等待退出再补 SIGKILL 的宽限。 */
+const CHECK_KILL_GRACE_MS = 300;
 
 export interface RoutineInput {
   assistantId: string;
@@ -82,16 +87,24 @@ export function validate(schedules: string[], timezone: string): void {
 /** croner 调度：每个开启的定时按 schedules 起一个 Cron，增删改即时生效。 */
 export class RoutineScheduler {
   private timers = new Map<string, Cron[]>();
+  private inFlight = 0;
   /** 检查脚本的超时；测试里调小。 */
   checkTimeoutMs = CHECK_TIMEOUT_MS;
 
   constructor(private readonly runtime: HobRuntime) {}
 
+  isBusy(): boolean {
+    return this.inFlight > 0;
+  }
+
   start(): void {
     for (const routine of this.runtime.store.routines()) {
       const group = routine.groupId ? this.runtime.store.group(routine.groupId) : undefined;
-      if (group && routine.assistantId !== group.ownerId) this.transfer(routine, group.ownerId);
-      const current = this.runtime.store.routine(routine.id) ?? routine;
+      let current = routine;
+      if (group && routine.assistantId !== group.ownerId) {
+        this.transfer(routine, group.ownerId);
+        current = this.runtime.store.routine(routine.id) ?? routine;
+      }
       const assistantTopic = !group && current.topicId
         ? this.runtime.store.assistantTopic(current.assistantId, current.topicId)
         : undefined;
@@ -268,22 +281,32 @@ export class RoutineScheduler {
     if (!routine || !routine.active) return;
     if (routine.groupId && this.runtime.store.group(routine.groupId)?.closedAt) return;
     if (routine.topicId && this.runtime.store.assistantTopic(routine.assistantId, routine.topicId)?.closedAt) return;
+    // 排空准备重启期间到点的定时不触发：记入持久化队列，重启或排空取消后立即补跑
+    if (this.runtime.draining) {
+      this.runtime.proactive.deferRoutineForDrain(routine);
+      return;
+    }
     // 助手自己设的跟进碰在安静时段里：推到结束再送，这一次不算跑过
     if (this.runtime.proactive.shouldDeferRoutine(routine)) {
       this.runtime.proactive.deferRoutine(routine);
       return;
     }
-    let outcome: RoutineTick["outcome"] | undefined;
+    this.inFlight += 1;
     try {
-      outcome = (await this.tick(routine)).outcome;
-    } catch (error) {
-      await this.runtime.router.addItem(routine.assistantId, {
-        kind: "note",
-        icon: "routine",
-        text: t("定时任务「{name}」启动失败：{error}", { name: routine.name, error: error instanceof Error ? error.message : String(error) }),
-      }, this.place(routine));
+      let outcome: RoutineTick["outcome"] | undefined;
+      try {
+        outcome = (await this.tick(routine)).outcome;
+      } catch (error) {
+        await this.runtime.router.addItem(routine.assistantId, {
+          kind: "note",
+          icon: "routine",
+          text: t("定时任务「{name}」启动失败：{error}", { name: routine.name, error: error instanceof Error ? error.message : String(error) }),
+        }, this.place(routine));
+      }
+      await this.settle(routineId, outcome);
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
     }
-    await this.settle(routineId, outcome);
   }
 
   /** 停下来的时候到了吗：开了 once 的做得成就停；所有执行时间都跑完了也停。 */
@@ -296,9 +319,10 @@ export class RoutineScheduler {
     else if (timers.length && timers.every((cron) => cron.nextRun() === null)) await this.stopRoutine(routine, "finished");
   }
 
-  /** 到执行时间那一行：只运行一次的，顺带写明已经停了，不再另起一行。 */
+  /** 对话里标出这一次从哪开始：带检查脚本的一直在按时检查，留这一行是因为检查到了新内容，照实写；没脚本的每次到点都是一次运行。只运行一次的顺带写明已经停了。 */
   private dueNote(routine: Routine): string {
-    return routine.once ? t("定时任务「{name}」已到执行时间，仅运行一次，已停用", { name: routine.name }) : t("定时任务「{name}」已到执行时间", { name: routine.name });
+    if (routine.check) return routine.once ? t("定时任务「{name}」检查到新内容，只运行这一次，已停用", { name: routine.name }) : t("定时任务「{name}」检查到新内容", { name: routine.name });
+    return routine.once ? t("定时任务「{name}」开始运行，只运行这一次，已停用", { name: routine.name }) : t("定时任务「{name}」开始本次运行", { name: routine.name });
   }
 
   /** 停掉：和别的修改一样存盘、发事件，并在对话里留一条 note（到执行时间那行已经说过停了的不再留）。 */
@@ -356,7 +380,7 @@ export class RoutineScheduler {
     if (!group) throw new Error("定时任务所属的群不存在");
     const text = this.dueText(routine, output);
     // 到执行时间这条记录带上交给群主的全文；这一轮的来由就是它，转进话题、派任务时照原样带过去。
-    // 界面上只写一行「已到执行时间」：检查到的原始内容是给群主的材料，群主看过再告诉用户该知道的
+    // 界面上只写一行（开始本次运行 / 检查到新内容）：检查到的原始内容是给群主的材料，群主看过再告诉用户该知道的
     const item = this.runtime.groups.appendItem(gid, group.ownerId, { kind: "note", icon: "routine", text: this.dueNote(routine), routineId: routine.id, request: text });
     this.recordHanded(routine);
     void this.runtime.groups
@@ -390,31 +414,106 @@ export class RoutineScheduler {
       onCall: (tool) => calls.push(tool.label),
     });
     const binDirs = [join(engineDir(this.runtime.home), "bin"), ...this.runtime.plugins.binDirsForAssistant(routine.assistantId)];
+    const env = this.runtime.scriptTools.environment(
+      proxyEnvironment(scrubSubprocessEnv(process.env, this.runtime.memory), this.runtime.settings.settings.general),
+      credential.token,
+      binDirs,
+    );
     return new Promise((resolve) => {
-      exec(
-        script,
-        {
-          cwd: dir,
-          shell: "/bin/bash",
-          env: this.runtime.scriptTools.environment(
-            proxyEnvironment(scrubSubprocessEnv(process.env, this.runtime.memory), this.runtime.settings.settings.general),
-            credential.token,
-            binDirs,
-          ),
-          timeout: this.checkTimeoutMs,
-          maxBuffer: 4 * 1024 * 1024,
-        },
-        (error, stdout, stderr) => {
+      let settled = false;
+      let timedOut = false;
+      let overflowed = false;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const child = spawn(resolvePosixShell({ env }), ["-c", script], {
+        cwd: dir,
+        env,
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const finish = (result: CheckResult) => {
+        if (settled) return;
+        settled = true;
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
         credential.revoke();
-        if (error) {
-          const reason = error.killed
-            ? `检查脚本超时（${Math.round(this.checkTimeoutMs / 1000)} 秒）`
-            : `退出码 ${typeof error.code === "number" ? error.code : "未知"}${stderr.trim() ? `：${stderr.trim().slice(0, CHECK_ERROR_MAX)}` : ""}`;
-          resolve({ outcome: "failed", reason, ...(calls.length ? { tools: calls } : {}) });
+        resolve(result);
+      };
+
+      const terminateGroup = (fallbackReason: string) => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        killProcessGroup(child, "SIGTERM");
+        if (killTimer) return;
+        killTimer = setTimeout(() => {
+          killProcessGroup(child, "SIGKILL");
+          finish({ outcome: "failed", reason: fallbackReason, ...(calls.length ? { tools: calls } : {}) });
+        }, CHECK_KILL_GRACE_MS);
+        killTimer.unref();
+      };
+
+      const timeoutReason = () => `检查脚本超时（${Math.round(this.checkTimeoutMs / 1000)} 秒）`;
+      timeoutTimer = setTimeout(() => {
+        if (overflowed || timedOut) return;
+        timedOut = true;
+        terminateGroup(timeoutReason());
+      }, this.checkTimeoutMs);
+      timeoutTimer.unref();
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (overflowed || timedOut) return;
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > CHECK_MAX_BUFFER_BYTES) {
+          overflowed = true;
+          terminateGroup("检查脚本输出超过上限");
           return;
         }
-        const output = stdout.trim();
-        resolve(output ? { outcome: "hit", output: output.slice(0, CHECK_OUTPUT_MAX), ...(calls.length ? { tools: calls } : {}) } : { outcome: "quiet", ...(calls.length ? { tools: calls } : {}) });
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (overflowed || timedOut) return;
+        stderrBytes += chunk.length;
+        if (stderrBytes > CHECK_MAX_BUFFER_BYTES) {
+          overflowed = true;
+          terminateGroup("检查脚本输出超过上限");
+          return;
+        }
+        stderrChunks.push(chunk);
+      });
+
+      child.once("error", (error) => {
+        finish({
+          outcome: "failed",
+          reason: `无法运行检查脚本：${error.message}`,
+          ...(calls.length ? { tools: calls } : {}),
+        });
+      });
+
+      child.once("close", (code, signal) => {
+        if (timedOut) {
+          finish({ outcome: "failed", reason: timeoutReason(), ...(calls.length ? { tools: calls } : {}) });
+          return;
+        }
+        if (overflowed) {
+          finish({ outcome: "failed", reason: "检查脚本输出超过上限", ...(calls.length ? { tools: calls } : {}) });
+          return;
+        }
+        if (code !== 0 || signal) {
+          const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+          const reason = `退出码 ${typeof code === "number" ? code : "未知"}${stderrText ? `：${stderrText.slice(0, CHECK_ERROR_MAX)}` : ""}`;
+          finish({ outcome: "failed", reason, ...(calls.length ? { tools: calls } : {}) });
+          return;
+        }
+        const output = Buffer.concat(stdoutChunks).toString("utf8").trim();
+        finish(output
+          ? { outcome: "hit", output: output.slice(0, CHECK_OUTPUT_MAX), ...(calls.length ? { tools: calls } : {}) }
+          : { outcome: "quiet", ...(calls.length ? { tools: calls } : {}) });
       });
     });
   }
