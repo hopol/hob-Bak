@@ -39,6 +39,7 @@ import { systemDir } from "./config.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { readSecrets, writeSecret } from "./secrets.ts";
 import { readCurrentVersion } from "./update-check.ts";
+import { userToolsHomeExcludeDir } from "./user-tools.ts";
 
 export const BACKUP_PASSWORD_SECRET = "backup:password";
 export const BACKUP_SSH_PASSWORD_SECRET = "backup:sshPassword";
@@ -304,15 +305,8 @@ export class BackupService {
     this.cron = new Cron(
       backupCronExpression(settings.time),
       { timezone: this.timezone },
-      () => {
-        if (this.runtime.draining) return;
-        void this.runNow().catch((error) => console.error("定期备份失败：", error));
-      },
+      () => void this.runNow().catch((error) => console.error("定期备份失败：", error)),
     );
-  }
-
-  isBusy(): boolean {
-    return this.running;
   }
 
   saveConfig(body: BackupSaveBody): BackupView | undefined {
@@ -453,7 +447,7 @@ export class BackupService {
     const target = this.buildTarget();
     const stream = await target.getStream(archiveName);
     const pw = password || this.encryptionPassword() || undefined;
-    return await inspectStreamForRestore(stream, archiveName.endsWith(".enc"), pw);
+    return await inspectStreamForRestore(stream, undefined, pw);
   }
 
   async stageRestore(body: BackupRestoreBody): Promise<{
@@ -482,7 +476,6 @@ export class BackupService {
     const pending = await stageRestoreFromArchive({
       home: this.home,
       archiveStream: stream,
-      encrypted: body.archiveName.endsWith(".enc"),
       archiveName: body.archiveName,
       password: pw,
       categories,
@@ -583,6 +576,8 @@ export class BackupService {
       const excludeDirs = settings.targetType === "local" && settings.local.path.trim()
         ? [validateLocalBackupPath(settings.local.path, this.home)]
         : [];
+      const customUserToolsDir = userToolsHomeExcludeDir(this.home, this.env);
+      if (customUserToolsDir) excludeDirs.push(customUserToolsDir);
 
       const { archiveName, stream } = createBackupStream({
         home: this.home,
@@ -592,6 +587,7 @@ export class BackupService {
         includeAssistantWork: settings.includeAssistantWork,
         includeJobWork: options.preRestore ? false : settings.includeJobWork,
         excludeDirs,
+        env: this.env,
         createdAt: startedAt,
         preRestore: Boolean(options.preRestore),
       });

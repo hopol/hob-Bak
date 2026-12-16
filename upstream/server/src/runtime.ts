@@ -15,6 +15,7 @@ import { createMemoryManager, type MemoryManager } from "./memory/registry.ts";
 import { KnowledgeStore } from "./knowledge.ts";
 import { DesktopControl } from "./desktop-control.ts";
 import { DesktopEvents } from "./desktop-events.ts";
+import { DesktopScreenManager } from "./desktop-screens.ts";
 import { DelegationManager } from "./delegations.ts";
 import type { GroupManager } from "./groups.ts";
 import type { AssistantTopicManager } from "./assistant-topics.ts";
@@ -79,8 +80,6 @@ export interface HobRuntime {
   scriptTools: ScriptToolCredentials;
   home: string;
   config: HobConfig;
-  /** 正在排空准备重启：不再启动新的后台活，等手上的对话和任务结束 */
-  draining: boolean;
   store: Store;
   bus: Bus;
   knowledge: KnowledgeStore;
@@ -106,6 +105,7 @@ export interface HobRuntime {
   memory: MemoryManager;
   desktop: DesktopService;
   desktopControl: DesktopControl;
+  desktopScreens: DesktopScreenManager;
   desktopEvents: DesktopEvents;
   /** 服务商：设置里存不敏感的，Key 存 secrets.json，变动套进引擎 */
   providers: ProviderService;
@@ -219,6 +219,17 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   });
   // 引擎建好、拿到之前把服务商套进去（内置的设 Key、兼容接口注册成 provider）
   options.pi.configure = (runtime) => providers.applyTo(runtime);
+  options.pi.setCredentialAuthorizer((providerId, credential) =>
+    providers.authorizeStoredCredential(providerId, credential),
+  );
+  options.pi.getIdentityGeneration = (providerId) => providers.getIdentityGeneration(providerId);
+  options.pi.collectKnownSecrets = (providerId) => providers.collectKnownSecrets(providerId);
+  options.pi.verifyRequestTarget = (model) => providers.verifyRequestTarget(model);
+  options.pi.onOAuthRefreshFailure = (providerId, message, errorCode, generation) =>
+    providers.recordOAuthRefreshFailure(providerId, message, errorCode, generation);
+  options.pi.onOAuthRefreshSuccess = (providerId, generation) =>
+    providers.clearOAuthRefreshFailure(providerId, generation);
+  models.providerUsability = () => providers.providerUsabilityDeadlines();
   const envIdleMs = Number(process.env.HOB_PLUGIN_IDLE_MS);
   const plugins = new PluginHost(
     options.home,
@@ -244,6 +255,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     },
     getThinkingSettings: () => settings.settings.models.thinking,
     onProvidersChanged: () => providers.apply(),
+    hasConflictingProvider: (hobProviderId) => providers.hasConflictingConfiguredProvider(hobProviderId),
     ...(options.providerPlugins ?? {}),
   });
   providers.setProviderPlugins(providerPlugins);
@@ -252,7 +264,6 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     scriptTools: new ScriptToolCredentials(),
     home: options.home,
     config: options.config,
-    draining: false,
     store,
     bus,
     avatars,
@@ -269,6 +280,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     models,
   } as HobRuntime;
   runtime.desktopControl = new DesktopControl(runtime);
+  runtime.desktopScreens = new DesktopScreenManager(runtime, options.env ?? process.env);
   runtime.desktopEvents = new DesktopEvents(runtime);
   runtime.router = new RouterManagerImpl(runtime);
   runtime.apps = new AppHost(runtime, (app) => appScriptTools(runtime, app));
@@ -305,6 +317,14 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   runtime.webhooks = new WebhookManagerImpl({
     home: options.home,
     file: join(systemDir(options.home), "webhooks.json"),
+    baseUrl: (requestBase) => {
+      const configured = URL.parse((options.env ?? process.env).HOB_WEBHOOK_BASE_URL?.trim() ?? "");
+      if (configured && (configured.protocol === "http:" || configured.protocol === "https:")) {
+        return `${configured.origin}${configured.pathname}`;
+      }
+      // 工具没有当前请求，跟随最近一次已登录的访问。没有访问记录时才用监听地址。
+      return requestBase ?? (runtime.apps.hobOrigin ? runtime.apps.hobBase() : `http://${options.config.host}:${options.config.port}`);
+    },
     // 起任务走 Hob 现有的 job 机制；投消息就用 Hob 现有的会话时间线，不另造执行器
     deliver: async (trigger, event, text, opts) => deliverWebhook(runtime, trigger, event, text, opts),
     assistantExists: (assistantId) => Boolean(runtime.store.assistant(assistantId)),
@@ -353,7 +373,6 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     store,
     settings,
     bus,
-    isDraining: () => runtime.draining,
     isJobActive: (jobId) => runtime.jobs.isActive(jobId),
     isCacheBusy: (name) => {
       if (name === "plugin-sources") return plugins.store.sources.list().some((s) => plugins.store.sources.isRefreshing(s.id));

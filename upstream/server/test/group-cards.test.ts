@@ -26,7 +26,7 @@ function setup(): { hob: TestHob; group: Group } {
   const hob = makeHob({}, { memory: "off" });
   addAssistant(hob, "ops", "服务器", "机器");
   addAssistant(hob, "write", "写作", "周报");
-  const group = hob.runtime.groups.create({ name: "家里机器", purpose: "机器上的事", ownerId: "hob", members: ["hob", "ops", "write"] });
+  const group = hob.runtime.groups.create({ name: "运维", purpose: "机器上的事", ownerId: "hob", members: ["hob", "ops", "write"] });
   return { hob, group };
 }
 
@@ -339,7 +339,8 @@ describe("群里的卡片和结果回流", () => {
       await hob.runtime.groups.send(group.id, { text: "你好" });
       await settled(hob, group.id, 1);
       const state = await hob.runtime.router.ensure("hob", { groupId: group.id });
-      expect(state.session!.getActiveToolNames()).toContain("memory_read");
+      expect(state.session!.getActiveToolNames()).toContain("memory_search");
+      expect(state.session!.getActiveToolNames()).toContain("memory_write");
     } finally {
       hob.close();
     }

@@ -13,6 +13,7 @@ import { PiHost } from "../src/pi.ts";
 import { hashPassword } from "../src/password.ts";
 import { createRuntime, type HobRuntime } from "../src/runtime.ts";
 import { stopLoginCaptures } from "../src/login-capture.ts";
+import { stopPasskeySessions } from "../src/passkey.ts";
 import { defaultSettings } from "../src/settings.ts";
 
 const TEST_PASSWORD_HASH = hashPassword("test");
@@ -109,6 +110,8 @@ export interface MakeHobOptions {
   env?: NodeJS.ProcessEnv;
   /** 引擎的重试预算：失败用例把间隔调小，不干等十几秒 */
   retry?: { maxRetries?: number; baseDelayMs?: number };
+  /** 测试注入允许的订阅 OAuth 白名单（默认空集） */
+  allowedSubscriptionOAuth?: ReadonlySet<string>;
 }
 
 /**
@@ -182,6 +185,7 @@ export function makeHob(overrides: Partial<HobConfig> = {}, options: MakeHobOpti
     engineDir: join(home, "system", "engine"),
     nativeProviders: [faux.provider],
     retry: options.retry ?? { maxRetries: 1, baseDelayMs: 5 },
+    ...(options.allowedSubscriptionOAuth ? { allowedSubscriptionOAuth: options.allowedSubscriptionOAuth } : {}),
   });
   const runtime = createRuntime({
     home,
@@ -202,6 +206,7 @@ export function makeHob(overrides: Partial<HobConfig> = {}, options: MakeHobOpti
       runtime.desktopEvents.stop();
       runtime.desktopControl.dispose();
       stopLoginCaptures(runtime);
+      stopPasskeySessions(runtime);
       runtime.cleanup.stop();
       runtime.jobs.disposeAll();
       runtime.router.disposeAll();

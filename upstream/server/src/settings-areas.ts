@@ -27,6 +27,8 @@ import type {
   BackupTestResult,
   ClaudeCodeSettings,
   ClaudeCodeView,
+  DesktopProxyPreset,
+  DesktopProxyPresetView,
   DesktopTestResult,
   DesktopView,
   EmbeddingSettingsSaved,
@@ -49,6 +51,16 @@ import { join } from "node:path";
 import { claudeStatus } from "./claude-status.ts";
 import { cacheDir } from "./config.ts";
 import { checkDesktopUrl } from "./desktop.ts";
+import {
+  deleteProxyPresetSecret,
+  hasForbiddenProxyCredentialKey,
+  normalizeDesktopProxyCredentials,
+  normalizeDesktopProxyPreset,
+  normalizeDesktopProxyPresets,
+  normalizeProxyPresetId,
+  proxyPresetSecretKey,
+  writeProxyCredentials,
+} from "./desktop-proxy.ts";
 import { checkEmbeddingSettings, embed, embeddingKey, embeddingModel, EMBEDDING_KEY_SECRET } from "./embedding.ts";
 import { newId } from "./ids.ts";
 import { checkImageSettings, generateImage, imageConfigured, imageKey, IMAGE_KEY_SECRET } from "./image.ts";
@@ -57,7 +69,15 @@ import { loreConnection, saveLoreConnection, testLoreConnection } from "./memory
 import { checkModelsPatch, fitThinking, thinkingLevelsOf } from "./models.ts";
 import { applyNetworkProxy } from "./network-proxy.ts";
 import { inspectOpenAISearchStatus } from "./openai-search.ts";
-import { checkProvider, PROVIDER_APIS, providerKey, providerKeyName } from "./providers.ts";
+import { isListableProviderApi, PROVIDER_APIS } from "./providers.ts";
+import {
+  OAUTH_ONLY_BUILTIN_PROVIDERS,
+  isCommandConfigString,
+  isDisguisedSubscriptionOAuthToken,
+  isReservedProviderId,
+  normalizedOriginOf,
+} from "./oauth-policy.ts";
+import { sanitizeErrorSummary, sanitizeModelErrorMessage } from "./text.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { WebSearch } from "./search.ts";
 import { readSecrets, writeSecret } from "./secrets.ts";
@@ -258,61 +278,36 @@ async function probeModel(
 ): Promise<void> {
   const piRuntime = await ctx.runtime.pi.runtime();
   const model = await ctx.runtime.pi.model(ref);
+  await ctx.runtime.providers.assertAuthorizedForModel(model.provider);
   const info = ctx.runtime.models.find(ref);
   const effective = fitThinking(thinkingLevelsOf(info), thinking);
-  const key = providerKey(ctx.home, model.provider);
-  const result = await piRuntime.completeSimple(
-    model,
-    { messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-    {
-      ...(key ? { apiKey: key } : {}),
-      maxTokens: 8,
-      ...(effective === "off" ? {} : { reasoning: effective }),
-      signal: AbortSignal.timeout(15_000),
-      disableContinuation: true,
-    } as Parameters<typeof piRuntime.completeSimple>[2],
-  );
-  if (result.stopReason === "error" || result.stopReason === "aborted") {
-    throw new Error(result.errorMessage || "请求未完成。");
-  }
-}
-
-async function probeCustomProviderCandidate(
-  ctx: SettingsAreaContext,
-  provider: Extract<ProviderSettings, { kind: "custom" }>,
-  modelId: string,
-): Promise<void> {
-  const setting = provider.models.find((m) => m.id === modelId);
-  if (!setting) {
-    throw new SettingsActionError(`不能从服务商「${provider.id}」中移除当前默认对话模型「${modelId}」：请先在「模型」里更换默认对话模型。`, 400);
-  }
-  const piRuntime = await ctx.runtime.pi.runtime();
-  const key = providerKey(ctx.home, provider.id);
-  const candidateModel = {
-    ...(setting.extra ?? {}),
-    id: setting.id,
-    name: setting.name?.trim() || setting.id,
-    api: provider.api,
-    provider: provider.id,
-    baseUrl: provider.baseUrl,
-    reasoning: setting.reasoning === true,
-    input: setting.input?.length ? setting.input : (["text"] as ("text" | "image")[]),
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: setting.contextWindow ?? 128_000,
-    maxTokens: setting.maxTokens ?? 8_192,
-  };
-  const result = await piRuntime.completeSimple(
-    candidateModel as Parameters<typeof piRuntime.completeSimple>[0],
-    { messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-    {
-      ...(key ? { apiKey: key } : {}),
-      maxTokens: 8,
-      signal: AbortSignal.timeout(15_000),
-      disableContinuation: true,
-    } as Parameters<typeof piRuntime.completeSimple>[2],
-  );
-  if (result.stopReason === "error" || result.stopReason === "aborted") {
-    throw new Error(result.errorMessage || "请求未完成。");
+  const knownSecrets = ctx.runtime.providers.collectKnownSecrets(model.provider);
+  try {
+    const result = await piRuntime.completeSimple(
+      model,
+      { messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+      {
+        maxTokens: 8,
+        ...(effective === "off" ? {} : { reasoning: effective }),
+        signal: AbortSignal.timeout(15_000),
+        disableContinuation: true,
+      } as Parameters<typeof piRuntime.completeSimple>[2],
+    );
+    if (result.stopReason === "error" || result.stopReason === "aborted") {
+      throw new Error(
+        sanitizeModelErrorMessage(result.errorMessage || "请求未完成。", {
+          providerId: model.provider,
+          knownSecrets,
+        }),
+      );
+    }
+  } catch (error) {
+    throw new Error(
+      sanitizeModelErrorMessage(error instanceof Error ? error.message : String(error), {
+        providerId: model.provider,
+        knownSecrets,
+      }),
+    );
   }
 }
 
@@ -344,7 +339,7 @@ export async function applySettingsPatch(
         try {
           await probeModel(ctx, nextConv.ref, nextConv.thinking);
         } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
+          const reason = sanitizeErrorSummary(error, { fallback: "模型连通检查失败。" });
           throw new SettingsActionError(`对话模型 ${nextConv.ref} 连通检查未通过，已取消保存：${reason}`, 400);
         }
       }
@@ -418,6 +413,251 @@ export function updateDesktopSettings(
   ctx.runtime.desktopEvents.restart();
   emitSettingsChanged(ctx);
   return ctx.runtime.desktop.view();
+}
+
+function formatPresetReferenceList(ctx: SettingsAreaContext, presetId: string): string {
+  const refs = ctx.runtime.desktopScreens.findProxyPresetReferences(presetId);
+  const parts: string[] = [];
+  if (refs.screens.length) {
+    parts.push(`屏幕：${refs.screens.map((s) => `${s.name ? `「${s.name}」` : ""}${s.id}`).join("、")}`);
+  }
+  if (refs.jobs.length) {
+    parts.push(`任务：${refs.jobs.map((j) => `「${j.title}」（${j.id}）`).join("、")}`);
+  }
+  return parts.join("；");
+}
+
+export interface UpsertDesktopProxyPresetInput {
+  id: string;
+  name: unknown;
+  protocol: unknown;
+  host: unknown;
+  port: unknown;
+  hasAuth?: unknown;
+  username?: unknown;
+  password?: unknown;
+  clearCredentials?: unknown;
+  defaultTimezone?: unknown;
+  defaultLang?: unknown;
+  revision?: number;
+}
+
+export function upsertDesktopProxyPreset(
+  ctx: SettingsAreaContext,
+  input: UpsertDesktopProxyPresetInput,
+): {
+  preset: DesktopProxyPresetView;
+  proxyPresets: DesktopProxyPresetView[];
+  revision: number;
+  affectedRunningScreens: string[];
+} {
+  let id: string;
+  try {
+    id = normalizeProxyPresetId(input.id);
+  } catch (error) {
+    throw new SettingsActionError(error instanceof Error ? error.message : String(error), 400);
+  }
+  const existing = ctx.runtime.desktop.proxyPreset(id);
+  const hasUserOrPass = input.username !== undefined || input.password !== undefined;
+  const clearCredentials = input.clearCredentials === true;
+  if (input.clearCredentials !== undefined && typeof input.clearCredentials !== "boolean") {
+    throw new SettingsActionError("clearCredentials 须为布尔值。", 400);
+  }
+  if (
+    (input.username !== undefined && typeof input.username !== "string")
+    || (input.password !== undefined && typeof input.password !== "string")
+  ) {
+    throw new SettingsActionError("代理用户名和密码须为字符串。", 400);
+  }
+  if (clearCredentials && hasUserOrPass) {
+    throw new SettingsActionError("不能同时清除凭据并传入新的用户名或密码。", 400);
+  }
+  if (input.hasAuth === false && hasUserOrPass) {
+    const u = typeof input.username === "string" ? input.username.trim() : "";
+    const p = typeof input.password === "string" ? input.password : "";
+    if (u || p) {
+      throw new SettingsActionError("hasAuth 为 false 时不能同时提供代理用户名或密码。", 400);
+    }
+  }
+
+  let parsedCreds: { username: string; password: string } | undefined;
+  if (hasUserOrPass) {
+    const u = typeof input.username === "string" ? input.username.trim() : "";
+    const p = typeof input.password === "string" ? input.password : "";
+    if (u || p) {
+      try {
+        parsedCreds = normalizeDesktopProxyCredentials(input.username, input.password);
+      } catch (error) {
+        throw new SettingsActionError(error instanceof Error ? error.message : String(error), 400);
+      }
+    }
+  }
+
+  const effectiveHasAuth = clearCredentials
+    ? false
+    : parsedCreds
+      ? true
+      : typeof input.hasAuth === "boolean"
+        ? input.hasAuth
+        : (existing?.hasAuth ?? false);
+
+  let preset: DesktopProxyPreset;
+  try {
+    preset = normalizeDesktopProxyPreset({
+      id,
+      name: input.name,
+      protocol: input.protocol,
+      host: input.host,
+      port: input.port,
+      hasAuth: effectiveHasAuth,
+      ...(input.defaultTimezone !== undefined ? { defaultTimezone: input.defaultTimezone } : {}),
+      ...(input.defaultLang !== undefined ? { defaultLang: input.defaultLang } : {}),
+    });
+  } catch (error) {
+    throw new SettingsActionError(error instanceof Error ? error.message : String(error), 400);
+  }
+
+  const saved = ctx.runtime.settings.setDesktopProxyPreset(preset, input.revision);
+  if (!saved) throw new SettingsActionError(CONFLICT_ERROR, 409);
+
+  if (clearCredentials || !preset.hasAuth) {
+    deleteProxyPresetSecret(ctx.home, preset.id);
+  } else if (parsedCreds) {
+    writeProxyCredentials(ctx.home, proxyPresetSecretKey(preset.id), parsedCreds);
+  }
+
+  emitSettingsChanged(ctx);
+  ctx.runtime.desktopEvents?.emit();
+
+  const proxyPresets = ctx.runtime.desktop.proxyPresetViews();
+  const savedView = proxyPresets.find((item) => item.id === preset.id)!;
+  const affectedRunningScreens = ctx.runtime.desktopScreens
+    .runningScreensForProxyPreset(preset.id)
+    .map((meta) => meta.id);
+  return {
+    preset: savedView,
+    proxyPresets,
+    revision: saved.revision,
+    affectedRunningScreens,
+  };
+}
+
+export function deleteDesktopProxyPreset(
+  ctx: SettingsAreaContext,
+  idInput: string,
+  options: { force?: boolean } = {},
+): { deleted: true; revision: number; proxyPresets: DesktopProxyPresetView[] } {
+  let id: string;
+  try {
+    id = normalizeProxyPresetId(idInput);
+  } catch (error) {
+    throw new SettingsActionError(error instanceof Error ? error.message : String(error), 400);
+  }
+  const existing = ctx.runtime.desktop.proxyPreset(id);
+  if (!existing) {
+    throw new SettingsActionError(`出口代理预设不存在：${id}。`, 404);
+  }
+
+  const refs = ctx.runtime.desktopScreens.findProxyPresetReferences(id);
+  if (!options.force && (refs.screens.length > 0 || refs.jobs.length > 0)) {
+    const detail = formatPresetReferenceList(ctx, id);
+    throw new SettingsActionError(
+      `出口代理预设「${existing.name}」（${id}）正在被引用（${detail}），请先更换或关闭这些屏幕/任务后再删除，或传入 force=true 强制删除（强制删除后原屏幕不会降级为直连，将拒绝启动）。`,
+      409,
+    );
+  }
+
+  ctx.runtime.settings.removeDesktopProxyPreset(id);
+  deleteProxyPresetSecret(ctx.home, id);
+  emitSettingsChanged(ctx);
+  ctx.runtime.desktopEvents?.emit();
+  return {
+    deleted: true,
+    revision: ctx.runtime.settings.get().revision,
+    proxyPresets: ctx.runtime.desktop.proxyPresetViews(),
+  };
+}
+
+export function updateDesktopProxyPresets(
+  ctx: SettingsAreaContext,
+  revision: number,
+  presetsInput: unknown,
+  options: { forceDeleteReferenced?: boolean } = {},
+): {
+  proxyPresets: DesktopProxyPresetView[];
+  revision: number;
+  removedIds: string[];
+  affectedRunningScreens: string[];
+} {
+  if (!Array.isArray(presetsInput)) {
+    throw new SettingsActionError("proxyPresets 须为数组。", 400);
+  }
+  for (const item of presetsInput) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const forbidden = hasForbiddenProxyCredentialKey(item as Record<string, unknown>);
+      if (forbidden || "url" in (item as Record<string, unknown>)) {
+        throw new SettingsActionError(
+          "出口代理预设的用户名和密码不能写进 update_settings：请先保存不含凭据的预设，再用 request_secret(area=\"desktop\", field=\"proxy:<预设id>\", reason=\"...\") 请用户填写。",
+          400,
+        );
+      }
+    }
+  }
+  let normalized: DesktopProxyPreset[];
+  try {
+    normalized = normalizeDesktopProxyPresets(presetsInput);
+  } catch (error) {
+    throw new SettingsActionError(error instanceof Error ? error.message : String(error), 400);
+  }
+
+  const before = ctx.runtime.desktop.proxyPresets();
+  const nextIds = new Set(normalized.map((item) => item.id));
+  const removed = before.filter((item) => !nextIds.has(item.id));
+  if (!options.forceDeleteReferenced) {
+    for (const item of removed) {
+      const refs = ctx.runtime.desktopScreens.findProxyPresetReferences(item.id);
+      if (refs.screens.length > 0 || refs.jobs.length > 0) {
+        const detail = formatPresetReferenceList(ctx, item.id);
+        throw new SettingsActionError(
+          `出口代理预设「${item.name}」（${item.id}）正在被引用（${detail}），不能直接移除；请先更换或关闭这些屏幕/任务后再删除。`,
+          409,
+        );
+      }
+    }
+  }
+
+  const saved = ctx.runtime.settings.setDesktopProxyPresets(revision, normalized);
+  if (!saved) throw new SettingsActionError(CONFLICT_ERROR, 409);
+
+  for (const item of removed) {
+    deleteProxyPresetSecret(ctx.home, item.id);
+  }
+  for (const item of normalized) {
+    if (!item.hasAuth) {
+      deleteProxyPresetSecret(ctx.home, item.id);
+    }
+  }
+
+  emitSettingsChanged(ctx);
+  ctx.runtime.desktopEvents?.emit();
+
+  const beforeMap = new Map(before.map((item) => [item.id, item]));
+  const affectedSet = new Set<string>();
+  for (const item of normalized) {
+    const prev = beforeMap.get(item.id);
+    if (prev && JSON.stringify(prev) !== JSON.stringify(item)) {
+      for (const meta of ctx.runtime.desktopScreens.runningScreensForProxyPreset(item.id)) {
+        affectedSet.add(meta.id);
+      }
+    }
+  }
+
+  return {
+    proxyPresets: ctx.runtime.desktop.proxyPresetViews(),
+    revision: saved.revision,
+    removedIds: removed.map((item) => item.id),
+    affectedRunningScreens: [...affectedSet],
+  };
 }
 
 export async function testDesktopConnection(ctx: SettingsAreaContext): Promise<DesktopTestResult> {
@@ -497,26 +737,49 @@ export async function updateProviderSetting(
   body: unknown,
   options: { probeConversation?: boolean } = {},
 ): Promise<ProvidersView> {
-  const checked = checkProvider(id, body);
+  // 先统一校验分区、协议、目标与凭据资格，任何非法请求在触发任何探测前即直接拒绝
+  const validated = await ctx.runtime.providers.validateProviderUpdate(id, body);
   if (options.probeConversation) {
     const convRef = ctx.runtime.settings.settings.models.conversation.ref;
-    if (convRef.startsWith(`${checked.id}/`)) {
-      const modelId = convRef.slice(checked.id.length + 1);
-      const existing = ctx.runtime.settings.settings.providers.find((item) => item.id === checked.id);
-      if (checked.kind === "custom") {
-        const changedTransport = !existing || existing.kind !== "custom"
-          || existing.baseUrl !== checked.baseUrl
-          || existing.api !== checked.api
-          || !checked.models.some((m) => m.id === modelId);
-        if (changedTransport) {
+    if (convRef.startsWith(`${validated.next.id}/`)) {
+      const modelId = convRef.slice(validated.next.id.length + 1);
+      if (validated.next.kind === "custom") {
+        if (!validated.next.models.some((m) => m.id === modelId)) {
+          throw new SettingsActionError(
+            `不能从服务商「${validated.next.id}」中移除当前默认对话模型「${modelId}」：请先在「模型」里更换默认对话模型。`,
+            400,
+          );
+        }
+        const destinationOrProtocolChanged =
+          validated.willClearExistingAuth ||
+          validated.modelEffectiveApiChanged(modelId);
+        if (destinationOrProtocolChanged) {
+          if (!validated.hasExplicitNewAuthForModel(modelId)) {
+            // 绝不在保存前把旧凭据/旧注册探测到新目标、新协议或已清密状态，直接拒绝并引导先切默认模型或去设置页重新授权
+            throw new SettingsActionError(
+              `不能在不重新授权的情况下直接更改当前默认对话服务商「${validated.next.id}」的目标地址、协议、模型路由或清空凭据：请先在「模型」里切换默认对话模型，或在「设置 → 服务商」中重新填写凭据并保存。`,
+              400,
+            );
+          }
+          const modelProbeHeaders = validated.effectiveSubmittedHeadersForModel(modelId);
           try {
-            await probeCustomProviderCandidate(ctx, checked, modelId);
+            await ctx.runtime.providers.probeIsolatedCustomCandidate({
+              provider: validated.next,
+              modelId,
+              ...(validated.explicitKey ? { apiKey: validated.explicitKey } : {}),
+              ...(modelProbeHeaders ? { headers: modelProbeHeaders } : {}),
+            });
           } catch (error) {
             if (error instanceof SettingsActionError) throw error;
-            const reason = error instanceof Error ? error.message : String(error);
+            const reason = sanitizeErrorSummary(error, { fallback: "连接检查失败。" });
             throw new SettingsActionError(`新配置无法连接当前对话模型 ${convRef}，已取消保存：${reason}`, 400);
           }
         }
+      } else if (validated.kindChanged || (validated.willClearExistingAuth && !validated.explicitKey)) {
+        throw new SettingsActionError(
+          `不能在不重新授权的情况下直接更改当前默认对话服务商「${validated.next.id}」的类型或清空凭据：请先在「模型」里切换默认对话模型，或在「设置 → 服务商」中重新配置。`,
+          400,
+        );
       }
     }
   }
@@ -713,6 +976,7 @@ const FIELD_LABELS: Record<string, string> = {
   disabled: "停用的技能",
   enabled: "启用状态",
   url: "云桌面地址",
+  proxyPresets: "出口代理预设",
   maxJobs: "最大并行任务数",
   jobStallMinutes: "任务无响应判定时间",
   routerStallMinutes: "助手无响应判定时间",
@@ -997,23 +1261,80 @@ const PROVIDERS_AREA: SettingsArea = {
   ],
   read: async (ctx) => {
     const view = await ctx.runtime.providers.view();
-    const claude = await claudeStatus(ctx.home, ctx.runtime.settings.settings.claude?.executable || undefined);
+    const claudeCfg = ctx.runtime.settings.settings.claude ?? { enabled: false, plan: "pro" as const, executable: "" };
+    const claude = await claudeStatus(ctx.home, claudeCfg.executable || undefined);
+    const builtinById = new Map(view.builtin.map((b) => [b.id, b]));
+    // 专用安全 DTO：只返回模型选择与配置状态所需最小字段，去掉本机可执行路径、邮箱与任意嵌套 extra
+    const configured = view.providers.map((p) => ({
+      id: p.id,
+      kind: p.kind,
+      keyConfigured: p.keyConfigured,
+      ...(p.credentialReconfirmRequired ? { credentialReconfirmRequired: true } : {}),
+      ...(p.kind === "custom"
+        ? {
+            name: p.name,
+            api: p.api,
+            origin: normalizedOriginOf(p.baseUrl),
+            baseUrl: p.baseUrl,
+            models: p.models.map((m) => ({
+              id: m.id,
+              ...(m.name ? { name: m.name } : {}),
+              ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+              ...(typeof m.extra?.api === "string" ? { api: m.extra.api } : {}),
+            })),
+          }
+        : {}),
+      ...(p.oauth
+        ? {
+            oauth: {
+              loggedIn: p.oauth.loggedIn,
+              expired: p.oauth.expired,
+              ...(typeof p.oauth.canRefresh === "boolean" ? { canRefresh: p.oauth.canRefresh } : {}),
+              ...(p.oauth.expiresAt ? { expiresAt: p.oauth.expiresAt } : {}),
+              ...(p.oauth.usableUntil ? { usableUntil: p.oauth.usableUntil } : {}),
+              ...(p.oauth.refreshFailed ? { refreshFailed: true } : {}),
+              ...(p.oauth.errorCode ? { errorCode: p.oauth.errorCode } : {}),
+            },
+          }
+        : {}),
+    }));
+    const safeClaude = {
+      enabled: Boolean(claudeCfg.enabled),
+      plan: claudeCfg.plan,
+      executableConfigured: Boolean(claudeCfg.executable?.trim()),
+    };
+    const safeClaudeStatus = {
+      found: claude.found,
+      loggedIn: claude.loggedIn,
+      ...(claude.version ? { version: claude.version } : {}),
+      ...(claude.plan ? { plan: claude.plan } : {}),
+      ...(claude.error ? { error: claude.error } : {}),
+    };
     return {
       values: {
-        configured: view.providers,
-        claude: ctx.runtime.settings.settings.claude ?? { enabled: false, plan: "pro", executable: "" },
-        claudeStatus: claude,
+        configured,
+        claude: safeClaude,
+        claudeStatus: safeClaudeStatus,
       },
       dynamicOptions: {
         builtinProviders: view.builtin.map((b) => `${b.id}（${b.name}）`),
         api: [...PROVIDER_APIS],
       },
-      secrets: view.providers.map((p) => ({
-        field: `key:${p.id}`,
-        label: p.kind === "custom" ? `服务商「${p.name}」的 API Key` : `内置服务商「${p.id}」的 API Key`,
-        configured: p.keyConfigured,
-        description: `使用 request_secret(area="providers", field="key:${p.id}", reason="...") 请用户填写`,
-      })),
+      secrets: view.providers
+        .filter((p) => {
+          if (p.oauth?.loggedIn) return false;
+          if (p.kind === "builtin") {
+            if (OAUTH_ONLY_BUILTIN_PROVIDERS.has(p.id)) return false;
+            if (builtinById.get(p.id)?.supportsApiKey === false) return false;
+          }
+          return true;
+        })
+        .map((p) => ({
+          field: `key:${p.id}`,
+          label: p.kind === "custom" ? `服务商「${p.name}」的 API Key` : `内置服务商「${p.id}」的 API Key`,
+          configured: p.keyConfigured,
+          description: `使用 request_secret(area="providers", field="key:${p.id}", reason="...") 请用户填写`,
+        })),
     };
   },
   update: async (ctx, changes, options) => {
@@ -1051,6 +1372,13 @@ const PROVIDERS_AREA: SettingsArea = {
 
     const id = typeof changes.id === "string" ? changes.id.trim().toLowerCase() : "";
     if (!id) throw new SettingsActionError("请指定服务商 id（如 my-proxy 或 deepseek）。", 400);
+    const forbiddenHeaderPath = findProviderHeaderField(changes);
+    if (forbiddenHeaderPath) {
+      throw new SettingsActionError(
+        `敏感请求头字段（${forbiddenHeaderPath}）不能通过 update_settings 传入，请在「设置 → 服务商」页面操作。`,
+        400,
+      );
+    }
     const existing = ctx.runtime.settings.settings.providers.find((p) => p.id === id);
     const merged = existing
       ? { ...existing, ...changes, id }
@@ -1061,17 +1389,21 @@ const PROVIDERS_AREA: SettingsArea = {
     const saved = view.providers.find((p) => p.id === id);
     let testResult: string | undefined;
     if (saved) {
-      if (saved.keyConfigured) {
+      if (saved.keyConfigured || saved.oauth?.loggedIn) {
         try {
           if (saved.kind === "custom") {
-            const discovered = await ctx.runtime.providers.discover({ id: saved.id, api: saved.api, baseUrl: saved.baseUrl });
-            testResult = `连通测试通过（接口返回 ${discovered.models.length} 个模型）。`;
+            if (isListableProviderApi(saved.api)) {
+              const discovered = await ctx.runtime.providers.discover({ id: saved.id, api: saved.api, baseUrl: saved.baseUrl });
+              testResult = `连通测试通过（接口返回 ${discovered.models.length} 个模型）。`;
+            } else {
+              testResult = "该协议不支持自动拉取模型列表，已跳过连通测试。";
+            }
           } else {
             await ctx.runtime.providers.testConnection({ kind: "builtin", id: saved.id });
             testResult = "连通测试通过。";
           }
         } catch (error) {
-          testResult = `连通测试未通过：${error instanceof Error ? error.message : String(error)}`;
+          testResult = `连通测试未通过：${sanitizeErrorSummary(error, { fallback: "连接失败。" })}`;
         }
       } else {
         testResult = `尚未填写 API Key，请使用 request_secret(area="providers", field="key:${saved.id}", reason="...") 请用户填写。`;
@@ -1510,50 +1842,95 @@ const SKILLS_AREA: SettingsArea = {
 const DESKTOP_AREA: SettingsArea = {
   id: "desktop",
   name: "云桌面",
-  summary: "云桌面服务开关与服务地址。",
+  summary: "云桌面服务开关、服务地址与每屏可选出口代理预设。",
   where: "设置 → 云桌面",
   editable: true,
   settingsKeys: ["desktop"],
   fields: [
     { name: "enabled", label: "启用状态", type: "boolean", description: "是否启用云桌面" },
     { name: "url", label: "云桌面地址", type: "string", description: "不含路径的 http:// 或 https:// 地址" },
+    {
+      name: "proxyPresets",
+      label: "出口代理预设",
+      type: "array",
+      description: "命名出口代理预设列表：{ id, name, protocol (http|https|socks5), host, port, hasAuth?, defaultTimezone?, defaultLang? }；严禁在此写用户名或密码，带认证预设保存后用 request_secret(area=\"desktop\", field=\"proxy:<id>\") 请用户填写凭据",
+    },
   ],
   secrets: [
     { field: "token", label: "云桌面访问令牌", description: "云桌面服务的访问令牌" },
+    { field: "proxy:<presetId>", label: "出口代理预设凭据", description: "填写指定出口代理预设的用户名与密码（把 <presetId> 换成预设 id，如 proxy:jp-exit）", prefix: true },
   ],
   read: async (ctx) => {
     const view = ctx.runtime.desktop.view();
+    const presets = view.proxyPresets ?? [];
     return {
       values: view,
-      secrets: [{ field: "token", label: "云桌面访问令牌", configured: view.tokenConfigured, description: "云桌面服务的访问令牌" }],
+      secrets: [
+        { field: "token", label: "云桌面访问令牌", configured: view.tokenConfigured, description: "云桌面服务的访问令牌" },
+        ...presets.map((preset) => ({
+          field: `proxy:${preset.id}`,
+          label: `出口代理「${preset.name}」凭据`,
+          configured: preset.credentialsConfigured,
+          description: `使用 request_secret(area="desktop", field="proxy:${preset.id}", reason="...") 请用户填写代理用户名与密码`,
+        })),
+      ],
     };
   },
   update: async (ctx, changes) => {
     checkAllowedKeys(DESKTOP_AREA, changes);
     const before = ctx.runtime.desktop.view();
-    const url = "url" in changes ? changes.url : before.url;
-    const enabled = "enabled" in changes ? changes.enabled : before.enabled;
-    if (typeof url !== "string" || typeof enabled !== "boolean") {
-      throw new SettingsActionError("云桌面配置无效。", 400);
-    }
-    const saved = updateDesktopSettings(ctx, { revision: ctx.runtime.settings.get().revision, url, enabled });
     const changed: string[] = [];
-    if (saved.enabled !== before.enabled) changed.push(labelOf("enabled"));
-    if (saved.url !== before.url) changed.push(labelOf("url"));
+    const details: string[] = [];
+    const notes: string[] = [];
+
+    const wantsConnChange = "url" in changes || "enabled" in changes;
+    let savedConn = before;
+    if (wantsConnChange) {
+      const url = "url" in changes ? changes.url : before.url;
+      const enabled = "enabled" in changes ? changes.enabled : before.enabled;
+      if (typeof url !== "string" || typeof enabled !== "boolean") {
+        throw new SettingsActionError("云桌面配置无效。", 400);
+      }
+      savedConn = updateDesktopSettings(ctx, { revision: ctx.runtime.settings.get().revision, url, enabled });
+      if (savedConn.enabled !== before.enabled) changed.push(labelOf("enabled"));
+      if (savedConn.url !== before.url) changed.push(labelOf("url"));
+      details.push(`云桌面：${savedConn.enabled ? "已启用" : "未启用"}（${savedConn.url || "未填地址"}）`);
+    }
+
+    if ("proxyPresets" in changes) {
+      const beforeJson = JSON.stringify(ctx.runtime.desktop.proxyPresets());
+      const res = updateDesktopProxyPresets(ctx, ctx.runtime.settings.get().revision, changes.proxyPresets);
+      const afterJson = JSON.stringify(ctx.runtime.desktop.proxyPresets());
+      if (beforeJson !== afterJson) changed.push(labelOf("proxyPresets"));
+      details.push(`出口代理预设：共 ${res.proxyPresets.length} 个`);
+      const missingAuth = res.proxyPresets.filter((p) => p.hasAuth && !p.credentialsConfigured);
+      if (missingAuth.length) {
+        notes.push(
+          ...missingAuth.map(
+            (p) => `预设「${p.name}」（${p.id}）需要认证且尚未填写凭据，请用 request_secret(area="desktop", field="proxy:${p.id}", reason="...") 请用户填写。`,
+          ),
+        );
+      }
+      if (res.affectedRunningScreens.length) {
+        notes.push(`已更新的预设正被运行中的屏幕（${res.affectedRunningScreens.join("、")}）引用，需在空闲时停止/重启屏幕后生效。`);
+      }
+    }
+
     let testResult: string | undefined;
-    if (saved.enabled) {
-      if (saved.tokenConfigured) {
+    if (wantsConnChange && savedConn.enabled) {
+      if (savedConn.tokenConfigured) {
         const res = await testDesktopConnection(ctx);
         testResult = res.ok ? `云桌面连通测试通过（版本 ${res.health.version}）。` : `云桌面连通测试未通过：${res.error}`;
       } else {
         testResult = "尚未填写云桌面令牌，可用 request_secret(area=\"desktop\", field=\"token\", reason=\"...\") 请用户填写。";
       }
     }
+    const combinedTest = [testResult, ...notes].filter(Boolean).join("\n");
     return {
       changed,
-      details: [`云桌面：${saved.enabled ? "已启用" : "未启用"}（${saved.url || "未填地址"}）`],
+      details,
       effectiveNote: "已立即生效。",
-      ...(testResult ? { testResult } : {}),
+      ...(combinedTest ? { testResult: combinedTest } : {}),
     };
   },
   test: async (ctx) => {
@@ -1941,6 +2318,28 @@ function findSecretKeyInChanges(value: unknown, path = ""): string | undefined {
   return undefined;
 }
 
+/** 递归拦截 providers 区域变更中的任意 headers / clearHeaders / headersMode / clearKey 字段，防敏感请求头或凭据控制项经工具入参泄露。 */
+function findProviderHeaderField(value: unknown, path = ""): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const hit = findProviderHeaderField(value[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const full = path ? `${path}.${k}` : k;
+    const lower = k.toLowerCase();
+    if (lower === "headers" || lower === "clearheaders" || lower === "headersmode" || lower === "clearkey") {
+      return full;
+    }
+    const nested = findProviderHeaderField(v, full);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
 export async function readSettingsArea(ctx: SettingsAreaContext, areaId: string): Promise<string> {
   const area = getSettingsArea(areaId);
   if (!area) {
@@ -2021,6 +2420,7 @@ export interface ResolvedSecretField {
   area: SettingsArea;
   field: string;
   label: string;
+  inputKind?: "secret" | "credentials";
 }
 
 export async function resolveSecretField(
@@ -2047,14 +2447,26 @@ export async function resolveSecretField(
     if (!rawId) {
       throw new SettingsActionError("providers 的 field 请写成 key:<服务商id>，例如 key:my-proxy 或 key:openai。", 400);
     }
+    if (isReservedProviderId(rawId)) {
+      throw new SettingsActionError(`服务商「${rawId}」属于插件或系统保留标识，不能填写 API Key。`, 400);
+    }
     const existing = ctx.runtime.settings.settings.providers.find((p) => p.id === rawId);
+    const piRuntime = await ctx.runtime.pi.runtime();
     if (existing) {
+      if (existing.kind === "builtin") {
+        const builtin = piRuntime.getProvider(rawId);
+        if (OAUTH_ONLY_BUILTIN_PROVIDERS.has(rawId) || !builtin?.auth.apiKey) {
+          throw new SettingsActionError(`内置服务商「${rawId}」不支持 API Key 认证。`, 400);
+        }
+      }
       const label = existing.kind === "custom" ? `服务商「${existing.name}」的 API Key` : `服务商「${existing.id}」的 API Key`;
       return { area, field: `key:${rawId}`, label };
     }
-    const piRuntime = await ctx.runtime.pi.runtime();
     const builtin = piRuntime.getProvider(rawId);
-    if (builtin && rawId !== "claude-bridge") {
+    if (builtin && !isReservedProviderId(rawId)) {
+      if (OAUTH_ONLY_BUILTIN_PROVIDERS.has(rawId) || !builtin.auth.apiKey) {
+        throw new SettingsActionError(`内置服务商「${rawId}」不支持 API Key 认证。`, 400);
+      }
       return { area, field: `key:${rawId}`, label: `服务商「${builtin.name}」的 API Key` };
     }
     throw new SettingsActionError(
@@ -2071,8 +2483,31 @@ export async function resolveSecretField(
     return { area, field: `key:${name}`, label: `联网搜索「${name}」的 API Key` };
   }
 
-  if (area.id === "desktop" && ctx.runtime.desktop.deployed) {
-    throw new SettingsActionError("云桌面由部署配置，不能在此修改令牌。", 403);
+  if (area.id === "desktop") {
+    if (field === "token") {
+      if (ctx.runtime.desktop.deployed) {
+        throw new SettingsActionError("云桌面由部署配置，不能在此修改令牌。", 403);
+      }
+      return { area, field: "token", label: "云桌面访问令牌", inputKind: "secret" };
+    }
+    if (field.startsWith("proxy:")) {
+      const rawId = field.slice("proxy:".length).trim().toLowerCase();
+      let presetId: string;
+      try {
+        presetId = normalizeProxyPresetId(rawId);
+      } catch {
+        throw new SettingsActionError("出口代理凭据字段请写成 proxy:<预设id>（如 proxy:jp-exit）。", 400);
+      }
+      const preset = ctx.runtime.desktop.proxyPreset(presetId);
+      if (!preset) {
+        throw new SettingsActionError(
+          `未找到出口代理预设「${presetId}」：请先在「设置 → 云桌面」或用 update_settings(area="desktop", changes={ proxyPresets: [...] }) 添加该预设，再调用 request_secret。`,
+          400,
+        );
+      }
+      return { area, field: `proxy:${preset.id}`, label: `出口代理「${preset.name}」凭据`, inputKind: "credentials" };
+    }
+    throw new SettingsActionError("「云桌面」支持的密钥字段为 token 或 proxy:<预设id>（如 proxy:jp-exit）。", 400);
   }
   if (area.id === "memory" && field === "kioku.apiKey" && ctx.runtime.settings.memory().kioku.deployed) {
     throw new SettingsActionError("Kioku 由部署配置，不能在此修改 API Key。", 403);
@@ -2099,6 +2534,12 @@ export async function saveSecretField(
   const resolved = await resolveSecretField(ctx, areaId, field);
 
   if (areaId === "providers") {
+    if (isCommandConfigString(rawValue)) {
+      throw new SettingsActionError("不支持命令型 API Key 配置（!command）。", 400);
+    }
+    if (isDisguisedSubscriptionOAuthToken(rawValue)) {
+      throw new SettingsActionError("检测到被禁用的订阅 OAuth 令牌特征，已拒绝作为 API Key 保存。", 400);
+    }
     const providerId = resolved.field.slice(4);
     const existing = ctx.runtime.settings.settings.providers.find((p) => p.id === providerId);
     if (existing) {
@@ -2110,14 +2551,18 @@ export async function saveSecretField(
     let testResult: string | undefined;
     try {
       if (saved?.kind === "custom") {
-        const discovered = await ctx.runtime.providers.discover({ id: saved.id, api: saved.api, baseUrl: saved.baseUrl });
-        testResult = `连通测试通过（接口返回 ${discovered.models.length} 个模型）。`;
+        if (isListableProviderApi(saved.api)) {
+          const discovered = await ctx.runtime.providers.discover({ id: saved.id, api: saved.api, baseUrl: saved.baseUrl });
+          testResult = `连通测试通过（接口返回 ${discovered.models.length} 个模型）。`;
+        } else {
+          testResult = "该协议不支持自动拉取模型列表，已跳过连通测试。";
+        }
       } else {
         await ctx.runtime.providers.testConnection({ kind: "builtin", id: providerId });
         testResult = "连通测试通过。";
       }
     } catch (error) {
-      testResult = `连通测试未通过：${error instanceof Error ? error.message : String(error)}`;
+      testResult = `连通测试未通过：${sanitizeErrorSummary(error, { fallback: "连接失败。" })}`;
     }
     return { label: resolved.label, testResult };
   }
@@ -2145,6 +2590,40 @@ export async function saveSecretField(
   }
 
   if (areaId === "desktop") {
+    if (resolved.field.startsWith("proxy:")) {
+      const presetId = resolved.field.slice("proxy:".length);
+      const preset = ctx.runtime.desktop.proxyPreset(presetId);
+      if (!preset) {
+        throw new SettingsActionError(`出口代理预设不存在：${presetId}。`, 404);
+      }
+      let parsed: { username?: unknown; password?: unknown };
+      try {
+        const obj = JSON.parse(rawValue) as unknown;
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          throw new Error();
+        }
+        parsed = obj as { username?: unknown; password?: unknown };
+      } catch {
+        throw new SettingsActionError("代理凭据格式无效，请通过凭据表单填写用户名与密码。", 400);
+      }
+      let creds: { username: string; password: string };
+      try {
+        creds = normalizeDesktopProxyCredentials(parsed.username, parsed.password);
+      } catch (error) {
+        throw new SettingsActionError(error instanceof Error ? error.message : String(error), 400);
+      }
+      writeProxyCredentials(ctx.home, proxyPresetSecretKey(preset.id), creds);
+      if (!preset.hasAuth) {
+        ctx.runtime.settings.setDesktopProxyPreset({ ...preset, hasAuth: true });
+      }
+      emitSettingsChanged(ctx);
+      ctx.runtime.desktopEvents?.emit();
+      const running = ctx.runtime.desktopScreens.runningScreensForProxyPreset(preset.id).map((s) => s.id);
+      const testResult = running.length
+        ? `凭据已安全保存至本机密钥库。正在运行的屏幕（${running.join("、")}）需停止或重启后才会启用新凭据。`
+        : "凭据已安全保存至本机密钥库（未执行外部代理连通探测）。";
+      return { label: resolved.label, testResult };
+    }
     const current = ctx.runtime.settings.settings.desktop ?? { url: "", enabled: false };
     updateDesktopSettings(ctx, { revision: ctx.runtime.settings.get().revision, url: current.url, enabled: current.enabled, token: value });
     let testResult: string | undefined;

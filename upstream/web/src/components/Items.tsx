@@ -1,8 +1,8 @@
 // 对话条目的渲染：气泡、选择题、任务卡、草稿卡、文件卡、灰字提示。
-import { t, tIn } from "../../../shared/i18n.ts";
+import { currentLocale, t, tIn } from "../../../shared/i18n.ts";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { Approval, ApprovalOption, AssistantSummary, Delegation, Draft, GroupItem, GroupSummary, Item, Job, NoteIcon, SedimentStatus } from "../../../shared/types.ts";
+import type { Approval, ApprovalOption, AssistantSummary, Delegation, Draft, FillLoginCandidate, LoginApprovalScope, GroupItem, GroupSummary, Item, Job, NoteIcon, SedimentStatus } from "../../../shared/types.ts";
 import { attachmentName, isImagePath } from "../../../shared/media.ts";
 import { plainText as plain } from "../../../shared/plain-text.ts";
 import { isRoutineDueNote } from "../../../shared/routine-note.ts";
@@ -15,13 +15,17 @@ import { ImageGenCard } from "./ImageGen.tsx";
 import { Brief } from "./Brief.tsx";
 import { spokenPreview, topicFace } from "../topics.ts";
 import { PhotoStack } from "./PhotoStack.tsx";
+import { HOLD_MS } from "./hold-menu.ts";
 import { ReplyInput } from "./ReplyInput.tsx";
+import { StopJobButton } from "./StopJobButton.tsx";
 import { Avatar } from "../sprites.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { VirtualList, type VirtualRow, type VirtualViewportProps } from "./VirtualList.tsx";
 import { fileIcon } from "../file-icons.ts";
-import { flashItem, isFresh, useLeave } from "../motion.ts";
+import { flashItem, isFresh, prefersReducedMotion, useLeave } from "../motion.ts";
 import { copyText } from "../clipboard.ts";
+import { useDesktopScreens } from "../desktop-screens.ts";
+import { desktopCatalogOf } from "../panel-stack.ts";
 import {
   answer,
   createDraft,
@@ -43,6 +47,8 @@ import {
   openLivePreview,
   openNoteGroup,
   openJob,
+  openTextReader,
+  openTurn,
   replyJob,
   retryDelegation,
   saveLoginCapture,
@@ -55,18 +61,22 @@ import {
   shallow,
   switchLoginSelf,
   toggleStar,
-  stopJob,
   useAppSelect,
 } from "../store.ts";
 import { fmtDuration, fmtElapsed, fmtList, fmtWhen, isToday, needDivider } from "../util.ts";
 import { jobReason, jobRoundView } from "../steps.ts";
-import { actionsFor, menuPosition, moveSwipe, swipeReply, type SwipeState } from "../message-menu.ts";
+import { actionsFor, menuPosition, moveSwipe, swipeOffset, swipeReply, type SwipeState } from "../message-menu.ts";
 import { DELEGATION_STATUS, JOB_STATUS, StatusTag, jobStatusIcon, jobStatusMeta, sedimentText } from "./status-meta.tsx";
 import { membersOf } from "./Groups.tsx";
 import { Disclosure } from "./Disclosure.tsx";
 import { CardView } from "./CardView.tsx";
 import { approvalAnswerFromAction, approvalToCardRecord } from "../approval-card.ts";
 import type { CardActionRequest, CardText } from "../../../shared/cards.ts";
+import type { CardRecord } from "../../../shared/types.ts";
+import { cardRecordPlainText, mayHaveInlineCards, parseReply, replyPlainText, type ReplySegment } from "simple-intelligent-ui";
+import { DEFAULT_CARD_MESSAGES, InlineCardMessage, ZH_CARD_MESSAGES } from "simple-intelligent-ui/react";
+import { hasMermaidFence, splitMermaidMarkdown } from "simple-intelligent-ui/mermaid";
+import { inlineCardRecordsForPlainText, resolveInlineCardRecord } from "../../../shared/cards.ts";
 
 /* ---------------- markdown ---------------- */
 
@@ -136,12 +146,16 @@ function isStarredInState(
 
 const Tools = memo(function Tools({
   text,
+  getCopyText,
   itemId,
+  onOpenTurn,
   menu = false,
   close,
 }: {
   text: string;
+  getCopyText?: () => string;
   itemId: string;
+  onOpenTurn?: () => void;
   menu?: boolean;
   close?: () => void;
 }) {
@@ -159,7 +173,7 @@ const Tools = memo(function Tools({
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
   const copy = async () => {
-    if (!(await copyText(text))) {
+    if (!(await copyText(getCopyText ? getCopyText() : text))) {
       setNotice(t("复制失败：浏览器不允许写入剪贴板"));
       return;
     }
@@ -193,23 +207,41 @@ const Tools = memo(function Tools({
       >
         <Icon name={copied ? "check" : "copy"} size={16} />{menu ? t("复制") : null}
       </button>
+      {onOpenTurn ? (
+        <button
+          title={t("查看过程")}
+          aria-label={t("查看过程")}
+          onClick={() => {
+            onOpenTurn();
+            close?.();
+          }}
+        >
+          <Icon name="tasks" size={16} />{menu ? t("查看过程") : null}
+        </button>
+      ) : null}
     </div>
     </>
   );
 });
 
-type Popup = { anchor: HTMLElement; item: Item; text: string; right: boolean };
+type Popup = { anchor: HTMLElement; item: Item | GroupItem; text: string; right: boolean };
 
 function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; close: () => void; selectText: () => void; closing: boolean }) {
-  const { convKind, convId, starred } = useAppSelect((s) => {
+  const groupSpeaker = "speaker" in popup.item && typeof popup.item.speaker === "string" && popup.item.speaker !== "user" ? popup.item.speaker : null;
+  const { convKind, convId, starred, assistantId, topicId, groupId } = useAppSelect((s) => {
     const conv = starConversation(s);
     return {
       convKind: conv.kind,
       convId: conv.id,
       starred: isStarredInState(s, conv, popup.item.id),
+      assistantId: s.gsel ? groupSpeaker : s.sel,
+      topicId: s.gsel ? null : s.tsel,
+      groupId: s.gsel ?? null,
     };
   }, shallow);
   const conversation = { kind: convKind, id: convId };
+  const hasTurn = popup.item.kind === "assistant" && !popup.item.streaming && Boolean(popup.item.turn?.tools) && Boolean(assistantId);
+  const actions = actionsFor(popup.item.kind, { hasTurn });
   const menu = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ top: number; left: number; above: boolean } | null>(null);
   useLayoutEffect(() => {
@@ -219,7 +251,7 @@ function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; clo
     el.style.transition = "none";
     el.style.transform = "none";
     const box = el.getBoundingClientRect();
-    const pos = menuPosition(box, { top: 0, left: 0, right: window.innerWidth, bottom: window.innerHeight }, popup.right, actionsFor(popup.item.kind).length);
+    const pos = menuPosition(box, { top: 0, left: 0, right: window.innerWidth, bottom: window.innerHeight }, popup.right, actions.length);
     const placeholder = document.createElement("div");
     const computed = getComputedStyle(el);
     const { padding, backgroundColor, border } = computed;
@@ -227,8 +259,8 @@ function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; clo
     el.before(placeholder);
     el.classList.add("message-lifted");
     el.setAttribute("popover", "manual");
-    Object.assign(el.style, { position: "fixed", left: `${box.left}px`, top: `${pos.bubbleTop}px`, width: `${box.width}px`, maxWidth: `${box.width}px`, margin: "0", padding, backgroundColor, border, maxHeight: pos.maxHeight === undefined ? "none" : `${pos.maxHeight}px`, overflow: pos.maxHeight === undefined ? "visible" : "hidden" });
-    if (pos.maxHeight !== undefined) el.classList.add("message-clipped");
+    Object.assign(el.style, { position: "fixed", left: `${box.left}px`, top: `${pos.bubbleTop}px`, width: `${box.width}px`, maxWidth: `${box.width}px`, margin: "0", padding, backgroundColor, border, maxHeight: pos.maxHeight === undefined ? "none" : `${pos.maxHeight}px`, overflow: pos.maxHeight === undefined ? "visible" : "auto" });
+    if (pos.maxHeight !== undefined) el.classList.add("message-scrollable");
     el.showPopover();
     el.style.removeProperty("transform");
     el.style.removeProperty("transition");
@@ -239,11 +271,19 @@ function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; clo
       if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) { event.stopPropagation(); close(); }
     };
     el.addEventListener("pointerdown", backdrop);
+    // 浮起时手指还按着：这时就能选字，系统会把同一次长按接着当成选字。先清掉已有选区，松手后才放开选字
+    window.getSelection()?.removeAllRanges();
+    const allowSelect = () => el.classList.add("message-selectable");
+    const ends = ["pointerup", "touchend", "touchcancel"] as const;
+    for (const type of ends) document.addEventListener(type, allowSelect, { once: true, capture: true });
     return () => {
+      for (const type of ends) document.removeEventListener(type, allowSelect, { capture: true });
       el.removeEventListener("pointerdown", backdrop);
       if (el.matches(":popover-open")) el.hidePopover();
       el.removeAttribute("popover");
-      el.classList.remove("message-lifted", "message-clipped", "message-closing");
+      el.scrollTop = 0;
+      el.scrollLeft = 0;
+      el.classList.remove("message-lifted", "message-scrollable", "message-closing", "message-selectable");
       if (oldStyle === null) el.removeAttribute("style"); else el.setAttribute("style", oldStyle);
       placeholder.remove();
     };
@@ -257,15 +297,19 @@ function MessagePopup({ popup, close, selectText, closing }: { popup: Popup; clo
     if (action === "star") { void toggleStar(conversation, popup.item.id); close(); }
     if (action === "select") selectText();
     if (action === "job" && popup.item.kind === "job") { openJob(popup.item.jobId); close(); }
+    if (action === "turn" && assistantId) {
+      openTurn(assistantId, popup.item.id, { ...(topicId ? { topicId } : {}), ...(groupId ? { groupId } : {}) });
+      close();
+    }
   };
   return createPortal(<div ref={menu} popover="manual" className={`message-popup-menu${popup.right ? " right" : ""}${position.above ? " above" : ""}${closing ? " closing" : ""}`} style={{ top: position.top, left: position.left }} onPointerDown={(event) => {
     if (event.target !== event.currentTarget) return;
     const r = event.currentTarget.getBoundingClientRect();
     if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) close();
   }}>
-    {actionsFor(popup.item.kind).map((action) => <button key={action} onClick={() => run(action)}>
-      <span>{action === "reply" ? t("回复") : action === "copy" ? t("复制") : action === "select" ? t("选择文字") : action === "star" ? (starred ? t("取消收藏") : tIn("消息", "收藏")) : t("查看任务详情")}</span>
-      <Icon name={action === "reply" ? "reply" : action === "copy" ? "copy" : action === "select" ? "textSelect" : action === "star" ? (starred ? "starFilled" : "star") : "chev"} size={17} />
+    {actions.map((action) => <button key={action} onClick={() => run(action)}>
+      <span>{action === "reply" ? t("回复") : action === "copy" ? t("复制") : action === "select" ? t("选择文字") : action === "star" ? (starred ? t("取消收藏") : tIn("消息", "收藏")) : action === "turn" ? t("查看过程") : t("查看任务详情")}</span>
+      <Icon name={action === "reply" ? "reply" : action === "copy" ? "copy" : action === "select" ? "textSelect" : action === "star" ? (starred ? "starFilled" : "star") : action === "turn" ? "tasks" : "chev"} size={17} />
     </button>)}
   </div>, document.body);
 }
@@ -393,18 +437,7 @@ const JobCard = memo(function JobCard({ job: current, round, fresh, itemId }: { 
                 {t("补充要求")}
               </button>
             ) : null}
-            {running ? (
-              <button
-                className="hob-btn hob-btn-sm hob-btn-danger-quiet job-stop"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void stopJob(job.id);
-                }}
-              >
-                <Icon name="stop" size={14} />
-                {t("停止")}
-              </button>
-            ) : null}
+            {running ? <StopJobButton jobId={job.id} /> : null}
           </div>
         ) : null}
         {reply.mounted ? (
@@ -571,15 +604,16 @@ const ApprovalCard = memo(function ApprovalCard({ approval, fresh }: { approval:
 });
 
 const QuestionCard = memo(function QuestionCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
+  if (approval.browserHandoff) return <BrowserHandoffCard approval={approval} fresh={fresh} />;
   if (approval.login?.fillNewPassword) return <FillNewPasswordCard approval={approval} fresh={fresh} />;
   if (approval.login?.fillLogin) return <FillLoginCard approval={approval} fresh={fresh} />;
   if (approval.login?.entry) return <LoginEntryCard approval={approval} fresh={fresh} />;
-  return approval.login ? <LoginCard approval={approval} fresh={fresh} /> : <ApprovalCard approval={approval} fresh={fresh} />;
+  return approval.login ? <BrowserHandoffCard approval={approval} fresh={fresh} /> : <ApprovalCard approval={approval} fresh={fresh} />;
 });
 
-/** 批准卡、录入卡上点了「我自己登录」：同一张卡换成自己登录卡的样子（标题换成「需要登录：网站」，reason 照旧），还挂着等用户登完 */
+/** 批准卡、录入卡上点了「我自己登录」：同一张卡换成「在浏览器打开」交接卡的样子，还挂着等用户登完 */
 function SelfLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
-  return <LoginCard approval={{ ...approval, title: t("需要登录：{site}", { site: approval.login!.site }) }} fresh={fresh} />;
+  return <BrowserHandoffCard approval={approval} fresh={fresh} />;
 }
 
 /** 「我自己登录」的文字按钮：放按钮行最左边，右边仍是原来的按钮 */
@@ -594,8 +628,99 @@ function passwordCharacterText(characters: string[]): string {
   return characters.map((character) => ({ lowercase: t("小写字母"), uppercase: t("大写字母"), numbers: t("数字"), symbols: t("符号") }[character] ?? character)).join(t("、"));
 }
 
+function useLoginScreenInfo(approval: Approval): { name: string; isolated: boolean; isolationText?: string } | null {
+  const desktop = useDesktopScreens();
+  const screenId = approval.browserHandoff?.screenId ?? approval.login?.screenId;
+  if (!screenId) return null;
+  const meta = desktopCatalogOf(desktop).find((item) => item.id === screenId);
+  if (meta?.kind === "primary") return null;
+  if (!meta && desktop.profiles[approval.assistantId] === screenId) return null;
+  const name = meta?.kind === "named"
+    ? (meta.name || meta.id)
+    : meta?.kind === "ephemeral"
+      ? (meta.name ? t("临时 · {name}", { name: meta.name }) : t("临时屏幕"))
+      : screenId.startsWith("ep-")
+        ? t("临时屏幕")
+        : screenId;
+  const isolated = meta?.loginIsolation === "isolated";
+  const isolationText = meta ? (isolated ? t("独立登录") : t("共享登录")) : undefined;
+  return { name, isolated, isolationText };
+}
+
+function candidateHostOf(candidate: FillLoginCandidate): string {
+  for (const entry of candidate.uris) {
+    const uri = typeof entry === "string" ? entry : entry.uri;
+    if (!uri) continue;
+    try { return new URL(uri).host || uri; } catch { return uri; }
+  }
+  return "";
+}
+
+/** 兜底去重：同一个提供者的同一条凭据（provider:id）只留一条，历史已存卡片也能正确显示。 */
+function uniqueFillCandidates(candidates: FillLoginCandidate[]): FillLoginCandidate[] {
+  const seen = new Set<string>();
+  const unique: FillLoginCandidate[] = [];
+  for (const candidate of candidates) {
+    const key = `${candidate.provider}:${candidate.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(candidate);
+  }
+  return unique;
+}
+
+/**
+ * 多个候选账号时每行的主标题和补充说明：
+ * 用户名相同时带出条目名、文件夹和来源；若仍撞行再补保存的网址或条目编号后缀，避免两行一模一样。
+ */
+function formatFillCandidateRows(candidates: FillLoginCandidate[]): Array<{ candidate: FillLoginCandidate; id: string; primary: string; meta: string }> {
+  const userCounts = new Map<string, number>();
+  for (const candidate of candidates) {
+    const key = candidate.username.trim().toLowerCase();
+    userCounts.set(key, (userCounts.get(key) ?? 0) + 1);
+  }
+  const multiProviders = new Set(candidates.map((candidate) => candidate.provider)).size > 1;
+  const rows = candidates.map((candidate) => {
+    const primary = candidate.username.trim() || candidate.name.trim();
+    const sharedUser = (userCounts.get(candidate.username.trim().toLowerCase()) ?? 0) > 1;
+    const name = candidate.name.trim();
+    const folder = candidate.folder?.trim() ?? "";
+    const providerName = candidate.providerName.trim();
+    const parts: string[] = [];
+    if (sharedUser && name && name !== primary) parts.push(name);
+    if (folder) parts.push(folder);
+    if (sharedUser || multiProviders) {
+      if (providerName) parts.push(providerName);
+    }
+    return { candidate, id: `${candidate.provider}:${candidate.id}`, primary, parts };
+  });
+  const signature = (row: { primary: string; parts: string[] }) => `${row.primary}\0${row.parts.join(" · ")}`;
+  const countMap = (list: typeof rows) => {
+    const map = new Map<string, number>();
+    for (const row of list) {
+      const sig = signature(row);
+      map.set(sig, (map.get(sig) ?? 0) + 1);
+    }
+    return map;
+  };
+  const firstCounts = countMap(rows);
+  for (const row of rows) {
+    if ((firstCounts.get(signature(row)) ?? 0) <= 1) continue;
+    const host = candidateHostOf(row.candidate);
+    if (host && !row.parts.includes(host)) row.parts.push(host);
+  }
+  const secondCounts = countMap(rows);
+  for (const row of rows) {
+    if ((secondCounts.get(signature(row)) ?? 0) <= 1) continue;
+    const shortId = row.candidate.id.trim().slice(0, 6);
+    if (shortId) row.parts.push(`#${shortId}`);
+  }
+  return rows.map(({ candidate, id, primary, parts }) => ({ candidate, id, primary, meta: parts.join(" · ") }));
+}
+
 function FillNewPasswordCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
   const fill = approval.login!.fillNewPassword!;
+  const screenInfo = useLoginScreenInfo(approval);
   const [folder, setFolder] = useState(fill.folder ?? "");
   const pending = approval.status === "pending" && fill.state === "pending";
   const expired = approval.status === "expired";
@@ -614,9 +739,10 @@ function FillNewPasswordCard({ approval, fresh }: { approval: Approval; fresh: b
       </div>
       {approval.detail ? <div className="qs">{approval.detail}</div> : null}
       <div className="qfill-group">
-        <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{fill.host}</span><span className="qfill-ok"><Icon name="check" size={13} />{websiteMatch}</span></div>
-        <div className="qfill-row"><span className="qfill-label">{t("用户名")}</span><span className="qfill-value">{fill.username}</span></div>
-        <div className="qfill-row"><span className="qfill-label">{t("密码")}</span><span className="qfill-value">{t("{provider} 生成", { provider: fill.providerName })}</span><span className="qfill-provider">{t("{length} 位 · {characters}", { length: fill.length, characters: passwordCharacterText(fill.characters) })}</span></div>
+        <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><div className="qfill-main"><span className="qfill-value">{fill.host}</span><span className="qfill-ok"><Icon name="check" size={13} />{websiteMatch}</span></div></div>
+        {screenInfo ? <div className="qfill-row"><span className="qfill-label">{t("屏幕")}</span><div className="qfill-main"><span className="qfill-value">{screenInfo.name}</span>{screenInfo.isolationText ? <span className="qfill-provider">{screenInfo.isolated ? <Icon name="lock" size={12} /> : null}{screenInfo.isolationText}</span> : null}</div></div> : null}
+        <div className="qfill-row"><span className="qfill-label">{t("用户名")}</span><div className="qfill-main"><span className="qfill-value">{fill.username}</span></div></div>
+        <div className="qfill-row"><span className="qfill-label">{t("密码")}</span><div className="qfill-main"><span className="qfill-value">{t("{provider} 生成", { provider: fill.providerName })}</span><span className="qfill-provider">{t("{length} 位 · {characters}", { length: fill.length, characters: passwordCharacterText(fill.characters) })}</span></div></div>
         {fill.mode === "register" ? <div className="qfill-row"><span className="qfill-label">{t("存到")}</span><span className="qfill-selectwrap"><select className="qfill-select" disabled={disabled} value={disabled ? (fill.folder ?? "") : folder} onChange={(event) => setFolder(event.target.value)}><option value="">{t("不放进文件夹")}</option>{fill.folders.map((item) => <option key={item} value={item}>{item}</option>)}</select><Icon name="down" size={13} /></span></div> : null}
       </div>
       {fill.state === "failed" ? <div className="qfill-result bad">{fill.result}</div> : done ? <div className="qfill-result"><Icon name="check" size={15} />{fill.result}</div> : fill.state === "rejected" ? <div className="qfill-result">{t("已拒绝")}</div> : null}
@@ -628,27 +754,60 @@ function FillNewPasswordCard({ approval, fresh }: { approval: Approval; fresh: b
   );
 }
 
+function LoginScopeRow({ scope, candidate, choosing = false }: { scope?: LoginApprovalScope; candidate?: FillLoginCandidate; choosing?: boolean }) {
+  if (!scope?.autoSubmit) return null;
+  const password = scope.methods.includes("password");
+  const totp = scope.methods.includes("totp") && candidate?.hasTotp && candidate.capabilities?.fillTotp;
+  const label = choosing ? t("选好账号后显示提交内容")
+    : password && totp ? t("密码和验证器动态口令")
+    : password ? t("账号和密码")
+    : totp ? t("验证器动态口令") : undefined;
+  if (!label) return null;
+  return <div className="qfill-row"><span className="qfill-label">{t("自动提交")}</span><bdi className="qfill-wrap" aria-live="polite">{label}</bdi></div>;
+}
+
 function FillLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
   const fill = approval.login!.fillLogin!;
+  const candidates = uniqueFillCandidates(fill.candidates);
+  const screenInfo = useLoginScreenInfo(approval);
   // 先调完所有 hook 再按状态换成自己登录卡：同一张卡点了「我自己登录」会就地换样子，hook 数不能变
-  const [selected, setSelected] = useState(fill.chosenId ?? (fill.candidates.length === 1 ? `${fill.candidates[0]!.provider}:${fill.candidates[0]!.id}` : ""));
+  const [selected, setSelected] = useState(fill.chosenId ?? (candidates.length === 1 ? `${candidates[0]!.provider}:${candidates[0]!.id}` : ""));
   if (approval.status !== "answered" && fill.state === "self") return <SelfLoginCard approval={approval} fresh={fresh} />;
-  const chosen = fill.candidates.find((candidate) => `${candidate.provider}:${candidate.id}` === (fill.chosenId ?? selected)) ?? fill.candidates[0];
+  const chosen = candidates.find((candidate) => `${candidate.provider}:${candidate.id}` === (fill.chosenId ?? selected)) ?? candidates[0];
   const pending = approval.status === "pending" && fill.state !== "mismatch";
+  const answered = approval.status === "answered";
   const expired = approval.status === "expired";
   const disabled = approval.status !== "pending";
-  const status = fill.state === "failed" ? fill.result : fill.state === "rejected" ? t("已拒绝") : fill.state === "self" ? t("已选择自己登录") : fill.state === "filled" ? fill.result : undefined;
-  const providerNames = [...new Set(fill.candidates.map((candidate) => candidate.providerName))].join(t("、"));
-  const savedHosts = [...new Set(fill.candidates.flatMap((candidate) => candidate.uris.map((entry) => {
+  const chosenOptionLabel = approval.chosen ? approval.options.find((item) => item.key === approval.chosen)?.label : undefined;
+  const status = fill.state === "failed"
+    ? fill.result
+    : fill.state === "rejected"
+      ? t("已拒绝")
+      : fill.state === "self"
+        ? t("已选择自己登录")
+        : fill.state === "filled"
+          ? (fill.result || (chosenOptionLabel ? t(chosenOptionLabel) : undefined))
+          : answered && chosenOptionLabel
+            ? t(chosenOptionLabel)
+            : undefined;
+  const providerNames = [...new Set(candidates.map((candidate) => candidate.providerName))].join(t("、"));
+  const savedHosts = [...new Set(candidates.flatMap((candidate) => candidate.uris.map((entry) => {
     const uri = typeof entry === "string" ? entry : entry.uri;
     try { return new URL(uri).host || uri; } catch { return uri; }
   })))];
-  const activeCandidateId = expired ? "" : disabled ? (fill.chosenId ?? (fill.candidates.length === 1 ? `${fill.candidates[0]!.provider}:${fill.candidates[0]!.id}` : "")) : selected;
-  const chosenSelf = !expired && approval.status === "answered" && fill.state === "self";
-  const chosenKey = !expired && approval.status === "answered" && fill.state !== "self" ? approval.chosen : undefined;
+  const activeCandidateId = expired ? "" : disabled ? (fill.chosenId ?? (candidates.length === 1 ? `${candidates[0]!.provider}:${candidates[0]!.id}` : "")) : selected;
+  const candidateRows = candidates.length > 1 ? formatFillCandidateRows(candidates) : [];
+  const chosenRowMeta = chosen && candidateRows.length
+    ? candidateRows.find((row) => row.id === `${chosen.provider}:${chosen.id}`)?.meta
+    : chosen
+      ? [chosen.providerName, chosen.folder].filter(Boolean).join(" · ")
+      : "";
+  const hasAlwaysOption = !fill.passkey?.register && approval.options.some((option) => option.key === "C" || option.always);
+  const allowAlways = hasAlwaysOption && !screenInfo?.isolated;
+  const purpose = approval.login!.reason?.trim();
   return (
     <div className={`b q qfill${disabled ? " hc-disabled" : ""}${fresh ? " enter" : ""}`}>
-      <div className="qfill-source"><Icon name="key" size={16} />{t("Hob · 填写登录")}</div>
+      <div className="qfill-source"><Icon name="key" size={16} />{fill.passkey ? t("Hob · 通行密钥") : t("Hob · 填写登录")}</div>
       <div className="hc-head">
         <div className="qt">{approval.title}</div>
         {expired ? <span className="hob-tag hc-ended-tag">{t("已结束")}</span> : null}
@@ -657,51 +816,94 @@ function FillLoginCard({ approval, fresh }: { approval: Approval; fresh: boolean
       {fill.state === "mismatch" ? (
         <>
           <div className="qfill-group">
-            <div className="qfill-row"><span className="qfill-label">{t("当前页面")}</span><span className="qfill-value">{fill.currentHost ?? fill.host}</span><span className="qfill-bad"><Icon name="alert" size={13} />{t("对不上")}</span></div>
-            <div className="qfill-row"><span className="qfill-label">{t("保存的网址")}</span><span className="qfill-value">{savedHosts.join("、")}</span></div>
+            <div className="qfill-row"><span className="qfill-label">{t("当前页面")}</span><div className="qfill-main"><bdi className="qfill-wrap" dir="ltr">{fill.currentHost ?? fill.host}</bdi><span className="qfill-bad"><Icon name="alert" size={13} />{t("对不上")}</span></div></div>
+            <div className="qfill-row"><span className="qfill-label">{t("保存的网址")}</span><div className="qfill-main"><bdi className="qfill-wrap" dir="ltr">{savedHosts.join("、")}</bdi></div></div>
+            {screenInfo ? <div className="qfill-row"><span className="qfill-label">{t("屏幕")}</span><div className="qfill-main"><span className="qfill-value">{screenInfo.name}</span>{screenInfo.isolationText ? <span className="qfill-provider">{screenInfo.isolated ? <Icon name="lock" size={12} /> : null}{screenInfo.isolationText}</span> : null}</div></div> : null}
           </div>
           <div className="qfill-hint">{t("登录页的网址和 {provider} 里保存的不一致，可能是仿冒的页面。", { provider: providerNames })}</div>
         </>
       ) : (
         <>
           <div className="qfill-group">
-            <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{fill.host}</span><span className="qfill-ok"><Icon name="check" size={13} />{t("和保存的网址一致")}</span></div>
-            {chosen && (fill.candidates.length === 1 || (!pending && Boolean(fill.chosenId))) ? <div className="qfill-row"><span className="qfill-label">{t("账号")}</span><span className="qfill-value">{chosen.username}</span><span className="qfill-provider">{chosen.providerName}{chosen.folder ? ` · ${chosen.folder}` : ""}</span></div> : null}
+            <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><div className="qfill-main"><bdi className="qfill-value qfill-wrap" dir="ltr">{fill.host}</bdi><span className="qfill-ok"><Icon name="check" size={13} />{t("和保存的网址一致")}</span></div></div>
+            {screenInfo ? <div className="qfill-row"><span className="qfill-label">{t("屏幕")}</span><div className="qfill-main"><span className="qfill-value">{screenInfo.name}</span>{screenInfo.isolationText ? <span className="qfill-provider">{screenInfo.isolated ? <Icon name="lock" size={12} /> : null}{screenInfo.isolationText}</span> : null}</div></div> : null}
+            {pending && purpose && purpose !== approval.detail?.trim() && purpose !== approval.title?.trim() && (
+              <div className="qfill-row"><span className="qfill-label">{t("登录用途")}</span><bdi className="qfill-wrap">{purpose}</bdi></div>
+            )}
+            {pending && !fill.passkey && <LoginScopeRow scope={fill.scope} candidate={chosen} choosing={!activeCandidateId} />}
+            {chosen && (candidates.length === 1 || (!pending && Boolean(fill.chosenId))) ? <div className="qfill-row"><span className="qfill-label">{t("账号")}</span><div className="qfill-main"><span className="qfill-value">{chosen.username}</span>{chosenRowMeta ? <span className="qfill-provider">{chosenRowMeta}</span> : null}</div></div> : null}
           </div>
-          {fill.candidates.length > 1 ? <div className="opts qfill-options">{fill.candidates.map((candidate) => { const id = `${candidate.provider}:${candidate.id}`; const active = activeCandidateId === id; return <button className={`opt${active ? " chosen" : ""}`} disabled={!pending} aria-pressed={active} key={id} onClick={() => setSelected(id)}><span className="key">{candidate.username.slice(0, 1).toUpperCase()}</span><span className="olabel">{candidate.username}{candidate.folder ? ` · ${candidate.folder}` : ""}</span>{active ? <span className="ck"><Icon name="check" size={16} /></span> : null}</button>; })}</div> : null}
-          {status ? <div className={`qfill-result${fill.state === "failed" ? " bad" : ""}`}>{fill.state === "failed" ? null : <Icon name="check" size={15} />}{status}</div> : null}
-          <div className="qfoot qacts">
-            <SelfLoginButton approvalId={approval.id} disabled={!pending} chosen={chosenSelf} />
-            <button className={`hob-btn${chosenKey === "A" ? " hc-btn-chosen" : ""}`} disabled={!pending} aria-pressed={chosenKey === "A" ? true : undefined} onClick={() => void answer(approval.id, { key: "A", ...(selected ? { candidateId: selected } : {}) })}>{chosenKey === "A" ? <Icon name="check" size={14} /> : null}{t("不允许")}</button>
-            <button className={`hob-btn${chosenKey === "B" ? " hc-btn-chosen" : ""}`} disabled={!pending || !selected} aria-pressed={chosenKey === "B" ? true : undefined} onClick={() => void answer(approval.id, { key: "B", candidateId: selected })}>{chosenKey === "B" ? <Icon name="check" size={14} /> : null}{t("这次允许")}</button>
-            <button className={`hob-btn hob-btn-primary${chosenKey === "C" ? " hc-btn-chosen" : ""}`} disabled={!pending || !selected} aria-pressed={chosenKey === "C" ? true : undefined} onClick={() => void answer(approval.id, { key: "C", candidateId: selected })}>{chosenKey === "C" ? <Icon name="check" size={14} /> : null}{t("这个网站以后都允许")}</button>
-          </div>
+          {candidates.length > 1 && !answered ? (
+            <div className="opts qfill-options">
+              {candidateRows.map((row, index) => {
+                const active = activeCandidateId === row.id;
+                return (
+                  <button className={`opt${active ? " chosen" : ""}`} disabled={!pending} aria-pressed={active} key={row.id} onClick={() => setSelected(row.id)}>
+                    <span className="key">{index + 1}</span>
+                    <span className="olabel">
+                      <span className="qfill-opt-user">{row.primary}</span>
+                      {row.meta ? <span className="qfill-opt-meta">{row.meta}</span> : null}
+                    </span>
+                    {active ? <span className="ck"><Icon name="check" size={16} /></span> : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+          {status ? <div className={`qfill-result${fill.state === "failed" ? " bad" : ""}`}>{fill.state === "failed" || fill.state === "rejected" ? null : <Icon name="check" size={15} />}{status}</div> : null}
+          {pending ? (
+            <div className={`qfoot qacts${allowAlways ? " qfill-acts-multi" : !fill.passkey?.register ? " qfill-acts-three" : ""}`}>
+              {/* 添加通行密钥的卡没有「我自己登录」这回事（用户要自己加就在网站上加） */}
+              {fill.passkey?.register ? null : <SelfLoginButton approvalId={approval.id} />}
+              <button className="hob-btn" onClick={() => void answer(approval.id, { key: "A", ...(selected ? { candidateId: selected } : {}) })}>{t("不允许")}</button>
+              <button className={`hob-btn${!allowAlways ? " hob-btn-primary" : ""}`} disabled={!selected} onClick={() => void answer(approval.id, { key: "B", candidateId: selected })}>{fill.passkey?.register ? t("允许") : t("这次允许")}</button>
+              {/* 添加通行密钥与独立登录屏不支持「以后都允许」 */}
+              {allowAlways ? <button className="hob-btn hob-btn-primary" disabled={!selected} onClick={() => void answer(approval.id, { key: "C", candidateId: selected })}>{t("这个网站以后都允许")}</button> : null}
+            </div>
+          ) : null}
         </>
       )}
     </div>
   );
 }
 
-function LoginCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
-  const login = approval.login!;
+/** 「在浏览器打开」：要用户在云桌面上亲手做的一件事（含自己登录交接）。一句要做的事，不是主屏时带上屏幕名，一个按钮；做完收成一行。 */
+function BrowserHandoffCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
+  const handoff = approval.browserHandoff;
+  const login = approval.login;
+  const screenInfo = useLoginScreenInfo(approval);
   const pending = approval.status === "pending";
   const done = approval.status === "answered";
   const expired = approval.status === "expired";
+  const site = login?.fillLogin?.host || login?.entry?.host || login?.site || "";
+  const taskText = handoff ? handoff.task : t("登录 {site}", { site });
+  const screenId = handoff?.screenId ?? login?.screenId;
+  const url = handoff?.url;
+  const capture = !handoff && login?.capture && login.capture.state !== "dismissed" && (pending || login.capture.state === "saved");
+  if (!pending && !capture) {
+    return (
+      <div className={`b q qhandoff qhandoff-done${fresh ? " enter" : ""}`}>
+        <Icon name={done ? "check" : "pointer"} size={14} />
+        <span className="qhandoff-done-state">{done ? t("已完成") : expired ? t("已结束") : t("已取消")}</span>
+        <span className="qhandoff-done-text">{taskText}</span>
+      </div>
+    );
+  }
   return (
-    <div className={`b q qlogin${!pending ? " hc-disabled" : ""}${fresh ? " enter" : ""}`}>
-      <div className="hc-head">
-        <div className="qt">{approval.title}</div>
-        {expired ? <span className="hob-tag hc-ended-tag">{t("已结束")}</span> : null}
-      </div>
-      <div className="qs">{t("网站：{site}", { site: login.site })}</div>
-      <div className="qs">{login.reason}</div>
-      {login.capture && login.capture.state !== "dismissed" && (pending || login.capture.state === "saved") ? <LoginCaptureBlock approval={approval} /> : null}
-      {done ? <div className="qfill-result"><Icon name="check" size={15} />{t("已完成")}</div> : null}
-      <div className="qfoot qacts">
-        <button className={`hob-btn hob-btn-primary${done ? " hc-btn-chosen" : ""}`} disabled={!pending} aria-pressed={done ? true : undefined} onClick={() => openLoginDesktop(approval.id, approval.assistantId)}>
-          <Icon name={done ? "check" : "pointer"} size={14} />{t("去登录")}
+    <div className={`b q qhandoff${fresh ? " enter" : ""}`}>
+      <div className="qhandoff-task">{taskText}</div>
+      {screenInfo ? (
+        <div className="qhandoff-screen">
+          <Icon name={screenInfo.isolated ? "lock" : "monitor"} size={12} />
+          <span>{screenInfo.isolationText ? t("{name} · {isolation}", { name: screenInfo.name, isolation: screenInfo.isolationText }) : screenInfo.name}</span>
+        </div>
+      ) : null}
+      {capture ? <LoginCaptureBlock approval={approval} /> : null}
+      {pending ? (
+        <button className="qhandoff-bar" onClick={() => openLoginDesktop(approval.id, approval.assistantId, screenId, url)}>
+          <Icon name="pointer" size={14} />{t("在浏览器打开")}
         </button>
-      </div>
+      ) : null}
     </div>
   );
 }
@@ -750,6 +952,7 @@ function LoginCaptureBlock({ approval }: { approval: Approval }) {
 /** 录入卡：密码管理器里没有这个网站的账号，用户在卡上填一次，Hob 存进密码管理器再填进页面。密码只在提交的那一次请求里经过。 */
 function LoginEntryCard({ approval, fresh }: { approval: Approval; fresh: boolean }) {
   const entry = approval.login!.entry!;
+  const screenInfo = useLoginScreenInfo(approval);
   const [provider, setProvider] = useState(entry.provider ?? entry.providers[0]?.provider ?? "");
   const [username, setUsername] = useState(entry.account ?? "");
   const [password, setPassword] = useState("");
@@ -784,9 +987,14 @@ function LoginEntryCard({ approval, fresh }: { approval: Approval; fresh: boolea
         <div className="qt">{approval.title}</div>
         {expired ? <span className="hob-tag hc-ended-tag">{t("已结束")}</span> : null}
       </div>
-      <div className="qs">{t("密码管理器里还没有这个网站的账号。在这里填一次，Hob 存进{provider}再填进登录页，助手看不到。", { provider: disabled && entry.provider ? savedName : providerName })}</div>
+      <div className="qs">{entry.scope?.autoSubmit
+        ? t("Hob 会把账号保存到{provider}，再填写并提交登录。助手看不到密码。", { provider: disabled && entry.provider ? savedName : providerName })
+        : t("密码管理器里还没有这个网站的账号。在这里填一次，Hob 存进{provider}再填进登录页，助手看不到。", { provider: disabled && entry.provider ? savedName : providerName })}</div>
       <div className="qfill-group">
-        <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><span className="qfill-value">{entry.host}</span></div>
+        <div className="qfill-row"><span className="qfill-label">{t("网站")}</span><div className="qfill-main"><span className="qfill-value">{entry.host}</span></div></div>
+        {screenInfo ? <div className="qfill-row"><span className="qfill-label">{t("屏幕")}</span><div className="qfill-main"><span className="qfill-value">{screenInfo.name}</span>{screenInfo.isolationText ? <span className="qfill-provider">{screenInfo.isolated ? <Icon name="lock" size={12} /> : null}{screenInfo.isolationText}</span> : null}</div></div> : null}
+        {pending && approval.login!.reason?.trim() && <div className="qfill-row"><span className="qfill-label">{t("登录用途")}</span><bdi className="qfill-wrap">{approval.login!.reason.trim()}</bdi></div>}
+        {pending && <LoginScopeRow scope={entry.scope} />}
         <form className="qfill-form" onSubmit={(event) => { event.preventDefault(); if (!disabled) void submit(); }}>
           <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-user-${approval.id}`}>{t("用户名")}</label><span className="qfill-inputwrap"><input id={`entry-user-${approval.id}`} className="qfill-input" disabled={disabled} placeholder={t("用户名或邮箱")} value={disabled ? (account ?? username) : username} onChange={(event) => setUsername(event.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} /></span></div>
           <div className="qfill-row"><label className="qfill-label" htmlFor={`entry-pass-${approval.id}`}>{t("密码")}</label><span className="qfill-inputwrap"><input id={`entry-pass-${approval.id}`} className="qfill-input" disabled={disabled} placeholder={t("这个网站的密码")} type={!disabled && show ? "text" : "password"} value={disabled ? storedPasswordValue : password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" /><button type="button" className="qfill-toggle" disabled={disabled} aria-label={show ? t("隐藏密码") : t("显示密码")} title={show ? t("隐藏密码") : t("显示密码")} onClick={() => setShow(!show)}><Icon name={show ? "eyeoff" : "eye"} size={15} /></button></span></div>
@@ -807,7 +1015,7 @@ function LoginEntryCard({ approval, fresh }: { approval: Approval; fresh: boolea
 
 function FileCard({ name, path, meta, fresh, itemId }: { name: string; path: string; meta?: string; fresh: boolean; itemId: string }) {
   return (
-    <button className={`att filecard${fresh ? " enter" : ""}`} data-item-id={itemId} onClick={() => openFilePreview(path, name)}>
+    <button className={`att filecard${fresh ? " enter" : ""}`} data-item-id={itemId} onClick={e => openFilePreview(path, name, { origin: e.currentTarget })}>
       <span className="ico">
         <Icon name={fileIcon(path)} size={18} />
       </span>
@@ -824,7 +1032,7 @@ function FileCard({ name, path, meta, fresh, itemId }: { name: string; path: str
 /** 图片条目：缩略图，点开文件预览（预览里再点可以放大）。 */
 function ImageCard({ name, path, fresh, itemId }: { name: string; path: string; fresh: boolean; itemId: string }) {
   return (
-    <button className={`imgcard${fresh ? " enter" : ""}`} data-item-id={itemId} onClick={() => openFilePreview(path)} title={name}>
+    <button className={`imgcard${fresh ? " enter" : ""}`} data-item-id={itemId} onClick={e => openFilePreview(path, name, { origin: e.currentTarget })} title={name}>
       <img src={photoUrl(path)} alt={name} loading="lazy" />
     </button>
   );
@@ -1002,6 +1210,103 @@ const CardItem = memo(function CardItem({ cardId, fresh, itemId }: { cardId: str
   return card ? <CardView record={card} fresh={fresh} itemId={itemId} /> : null;
 });
 
+/**
+ * 回复正文里写的一张卡片。交互卡片按服务端记录显示（提交后锁成「已提交」，刷新了也还是）；
+ * 记录还没建好（正在写）、纯展示卡片、或记录来源与当前回复对不上时，直接按解析结果只读显示。
+ */
+const InlineCard = memo(function InlineCard({
+  card,
+  cardIds,
+  itemId,
+  cardIndex,
+  digest,
+  closed,
+  interactionBroken,
+  held,
+  streaming,
+}: {
+  card: CardRecord["card"];
+  cardIds: readonly (string | null)[] | undefined;
+  itemId: string;
+  cardIndex: number;
+  digest: string;
+  closed: boolean;
+  interactionBroken: boolean;
+  held: boolean;
+  streaming: boolean;
+}) {
+  const record = useAppSelect((s) => {
+    if (held || !closed || interactionBroken) return undefined;
+    return resolveInlineCardRecord((id) => s.cards[id], cardIds, card, { itemId, cardIndex, digest });
+  });
+  if (record) return <CardView record={record} fresh={false} bare className="inline-card" />;
+  const live: CardRecord = { id: "inline", owner: { type: "assistant", assistantId: "" }, card, status: "open", createdAt: "" };
+  return <CardView record={live} fresh={false} bare readOnly skeleton={streaming} className="inline-card" />;
+});
+
+function fencedMermaid(source: string, closed: boolean): string {
+  let maxRun = 2;
+  for (const match of source.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  const fence = "`".repeat(maxRun + 1);
+  return closed ? `${fence}mermaid\n${source}\n${fence}` : `${fence}mermaid\n${source}`;
+}
+
+/** 正文里独立的 ```mermaid 代码块：复用 SIU 的 InlineCardMessage 渲染成无标题图示卡片（懒加载 Mermaid 运行时）。 */
+const BareMermaidCard = memo(function BareMermaidCard({
+  source,
+  closed,
+  streaming,
+}: {
+  source: string;
+  closed: boolean;
+  streaming: boolean;
+}) {
+  const text = useMemo(() => fencedMermaid(source, closed || !streaming), [source, closed, streaming]);
+  return (
+    <InlineCardMessage
+      text={text}
+      streaming={streaming && !closed}
+      cardClassName="b q inline-card"
+      cardClassNames={{ root: "hob-card" }}
+      messages={currentLocale() === "en" ? DEFAULT_CARD_MESSAGES : ZH_CARD_MESSAGES}
+    />
+  );
+});
+
+type ReplyPart =
+  | { kind: "text"; part: { table: boolean; md: string } }
+  | { kind: "card"; card: Extract<ReplySegment, { type: "card" }>; cardIndex: number }
+  | { kind: "mermaid"; source: string; closed: boolean };
+
+/** 助手的一条回复切成几块：文字照旧走表格拆分，正文里的 `<card>` 与独立 `mermaid` 代码块按顺序画成卡片（气泡 → 卡片 → 气泡）。 */
+function replyParts(text: string, streaming: boolean): ReplyPart[] {
+  const { segments } = parseReply(text, { streaming });
+  const out: ReplyPart[] = [];
+  let cards = 0;
+  for (const segment of segments) {
+    if (segment.type === "card") {
+      out.push({ kind: "card", card: segment, cardIndex: cards });
+      cards += 1;
+      continue;
+    }
+    const mmd = splitMermaidMarkdown(segment.text, { streaming });
+    if (!mmd.hasMermaid && !mmd.pending) {
+      for (const part of splitTables(segment.text)) out.push({ kind: "text", part });
+      continue;
+    }
+    for (const piece of mmd.segments) {
+      if (piece.kind === "mermaid") {
+        out.push({ kind: "mermaid", source: piece.source, closed: piece.closed });
+      } else {
+        for (const part of splitTables(piece.text)) out.push({ kind: "text", part });
+      }
+    }
+  }
+  return out;
+}
+
 const ItemView = memo(function ItemView({
   item,
   inlineDraftId,
@@ -1009,17 +1314,22 @@ const ItemView = memo(function ItemView({
   touch,
   swipeDistance,
   swipeReady,
+  swipePart = 0,
+  swipeTop,
   onTouchStartItem,
   mentions,
   quoteSenderName,
   forwarded,
 }: {
-  item: Item;
+  item: Item | GroupItem;
   inlineDraftId?: string;
   fresh: boolean;
   touch: boolean;
   swipeDistance: number;
   swipeReady: boolean;
+  /** 一条回复被卡片分成几块时，左滑的是第几块（`data-part`）；回复图标对齐到这块的顶上（`swipeTop`，相对这一行） */
+  swipePart?: number;
+  swipeTop?: number;
   onTouchStartItem?: (item: Item | GroupItem, event: React.PointerEvent) => void;
   /** 群里的成员名字：消息里的 @名字 标成强调色 */
   mentions?: string[];
@@ -1034,14 +1344,28 @@ const ItemView = memo(function ItemView({
   const [albumOpen, setAlbumOpen] = useState(false);
   // 带附件的不收：照片是定宽的，按文字收会把照片裁掉
   const bubble = useFit<HTMLDivElement>(item.kind === "user" && !item.files?.length ? item.text : undefined);
-  // 手机上长按不弹系统菜单；浮起来或在选字的那条放行，系统才能选文字
-  const preventMenu = touch ? (event: React.MouseEvent) => { if (!(event.target as Element).closest(".message-lifted, .message-selecting")) event.preventDefault(); } : undefined;
+  // 手机上长按不弹系统菜单；浮起来的那条放行，系统才能选文字
+  const preventMenu = touch ? (event: React.MouseEvent) => { if (!(event.target as Element).closest(".message-lifted")) event.preventDefault(); } : undefined;
   const startTouch = onTouchStartItem ? (event: React.PointerEvent) => onTouchStartItem(item, event) : undefined;
-  const swipeStyle = swipeDistance ? { transform: `translateX(-${Math.min(64, swipeDistance * 0.8)}px)`, transition: "none" } : undefined;
+  // 左滑回复：64px 之前 1:1 跟手，过了用橡皮筋越拖越沉；减弱动效时气泡不动，只看得到右边的回复图标
+  const swipeStyle = swipeDistance && !prefersReducedMotion() ? { transform: `translateX(-${swipeOffset(swipeDistance, document.documentElement.clientWidth)}px)`, transition: "none" } : undefined;
   const progress = Math.min(1, swipeDistance / 48);
-  const swipeIcon = swipeDistance > 0 ? <span className={`swipe-reply${swipeReady ? " ready" : ""}`} style={{ opacity: progress, transform: `scale(${progress})` }}><span className="swipe-reply-inner"><Icon name="reply" size={18} /></span></span> : null;
+  const swipeIcon = swipeDistance > 0 ? <span className={`swipe-reply${swipeReady ? " ready" : ""}`} style={{ opacity: progress, transform: `scale(${progress})`, ...(swipeTop !== undefined ? { top: swipeTop + 8 } : {}) }}><span className="swipe-reply-inner"><Icon name="reply" size={18} /></span></span> : null;
   const pend = useAppSelect((s) => (item.kind === "user" ? pendingOf(s, pendingKeyOf(s), item.id) : undefined));
   const noteSel = useAppSelect((s) => (item.kind === "note" && item.targetTopicId ? s.sel : null));
+  const groupSpeaker = "speaker" in item && typeof item.speaker === "string" && item.speaker !== "user" ? item.speaker : null;
+  const turnTarget = useAppSelect(
+    (s) => {
+      if (item.kind !== "assistant" || item.streaming || !item.turn?.tools) {
+        return { assistantId: null as string | null, topicId: undefined as string | undefined, groupId: undefined as string | undefined };
+      }
+      if (s.gsel) {
+        return { assistantId: groupSpeaker, topicId: undefined, groupId: s.gsel };
+      }
+      return { assistantId: s.sel, topicId: s.tsel ?? undefined, groupId: undefined };
+    },
+    shallow,
+  );
 
   if (item.kind === "user") {
     const photos = item.files?.filter(isImagePath) ?? [];
@@ -1050,15 +1374,15 @@ const ItemView = memo(function ItemView({
     const album = photos.length > 1;
     // 照片单独成块（一张就是一张圆角图，几张是一摞），文字另起一个气泡放在下面，不挤在一起
     const hasBubble = Boolean(item.from || item.quote || item.text || others.length);
-    const open = (f: string) => {
-      if (!f.startsWith("pending/")) openFilePreview(f, attachmentName(f));
+    const open = (f: string, origin: HTMLElement) => {
+      if (!f.startsWith("pending/")) openFilePreview(f, attachmentName(f), { origin });
     };
     const photo = (f: string, cls: string) => (
-      <button key={f} className={cls} onClick={() => open(f)} title={attachmentName(f)}>
+      <button key={f} className={cls} onClick={e => open(f, e.currentTarget)} title={attachmentName(f)}>
         <img src={photoUrl(f)} alt={attachmentName(f)} loading="lazy" />
       </button>
     );
-    const fileRow = (f: string) => <button className="ufile" onClick={() => open(f)}><span className="fi"><Icon name={fileIcon(f)} size={16} /></span><span className="fn">{attachmentName(f)}</span></button>;
+    const fileRow = (f: string) => <button className="ufile" onClick={e => open(f, e.currentTarget)}><span className="fi"><Icon name={fileIcon(f)} size={16} /></span><span className="fn">{attachmentName(f)}</span></button>;
     return (
       <div className="message-row right" id={item.from ? `forward-${item.from.delegationId}` : undefined} data-item-id={item.id} onPointerDown={startTouch} onContextMenu={preventMenu}>
         {swipeIcon}
@@ -1107,6 +1431,10 @@ const ItemView = memo(function ItemView({
   }
 
   if (item.kind === "assistant") {
+    const hasCards = Boolean(item.streaming) || Boolean(item.cards?.length) || mayHaveInlineCards(item.text) || hasMermaidFence(item.text);
+    const parts: ReplyPart[] = hasCards
+      ? replyParts(item.text, Boolean(item.streaming))
+      : splitTables(item.text).map((part) => ({ kind: "text", part }));
     return (
       <>
         {item.routine ? (
@@ -1119,21 +1447,48 @@ const ItemView = memo(function ItemView({
         <div className="message-row" data-item-id={item.id} onPointerDown={startTouch} onContextMenu={preventMenu}>
           {swipeIcon}
           <div className={`hov msg${enter}`}>
-          {/* 表格单独成卡片（框内左右滑），前后的文字照旧是气泡；第一块接住滑动回复和菜单定位 */}
-          {splitTables(item.text).map((part, i, parts) =>
-            part.table ? (
-              <div key={i} className="tablecard" ref={i === 0 ? bubble : undefined} style={i === 0 ? swipeStyle : undefined}>
-                <Markdown text={part.md} />
-              </div>
-            ) : (
-              <div key={i} className={`b${inlineDraftId && i === parts.length - 1 ? " wide" : ""}`} ref={i === 0 ? bubble : undefined} style={i === 0 ? swipeStyle : undefined}>
-                {i === 0 && item.quote ? <button className={`quote${quoteSenderName ? " named" : ""}`} onClick={(event) => jumpToQuote(event, item.quote!.itemId)}>{quoteSenderName ? t("{name}：", { name: quoteSenderName }) : ""}{item.quote.text}</button> : null}
-                <Markdown text={part.md} streaming={item.streaming && i === parts.length - 1} mentions={mentions} />
-                {inlineDraftId && i === parts.length - 1 ? <InlineDraft draftId={inlineDraftId} /> : null}
-              </div>
-            ),
-          )}
-          <Tools text={item.text} itemId={item.id} />
+          {/* 表格单独成卡片（框内左右滑），前后的文字照旧是气泡；正文里的 <card> 和独立 mermaid 按顺序画成卡片；第一块接住滑动回复和菜单定位 */}
+          {parts.map((entry, i) => entry.kind === "card" ? (
+            <InlineCard
+              key={`c${i}`}
+              card={entry.card.card}
+              cardIds={item.cards}
+              itemId={item.id}
+              cardIndex={entry.cardIndex}
+              digest={entry.card.digest}
+              closed={entry.card.closed}
+              interactionBroken={entry.card.interactionBroken}
+              held={Boolean(item.holdCards?.includes(entry.cardIndex))}
+              streaming={entry.card.streaming || Boolean(item.holdCards?.includes(entry.cardIndex))}
+            />
+          ) : entry.kind === "mermaid" ? (
+            <BareMermaidCard
+              key={`m${i}`}
+              source={entry.source}
+              closed={entry.closed}
+              streaming={Boolean(item.streaming)}
+            />
+          ) : entry.part.table ? (
+            <div key={i} className="tablecard" data-part={i} ref={i === 0 ? bubble : undefined} style={i === swipePart ? swipeStyle : undefined}>
+              <Markdown text={entry.part.md} />
+            </div>
+          ) : (
+            <div key={i} className={`b${inlineDraftId && i === parts.length - 1 ? " wide" : ""}`} data-part={i} ref={i === 0 ? bubble : undefined} style={i === swipePart ? swipeStyle : undefined}>
+              {i === 0 && item.quote ? <button className={`quote${quoteSenderName ? " named" : ""}`} onClick={(event) => jumpToQuote(event, item.quote!.itemId)}>{quoteSenderName ? t("{name}：", { name: quoteSenderName }) : ""}{item.quote.text}</button> : null}
+              <Markdown text={entry.part.md} streaming={item.streaming && i === parts.length - 1} mentions={mentions} />
+              {inlineDraftId && i === parts.length - 1 ? <InlineDraft draftId={inlineDraftId} /> : null}
+            </div>
+          ))}
+          <Tools
+            text={mayHaveInlineCards(item.text) ? replyPlainText(item.text) : item.text}
+            getCopyText={() => itemCopyText(item)}
+            itemId={item.id}
+            onOpenTurn={
+              turnTarget.assistantId
+                ? () => openTurn(turnTarget.assistantId!, item.id, { ...(turnTarget.topicId ? { topicId: turnTarget.topicId } : {}), ...(turnTarget.groupId ? { groupId: turnTarget.groupId } : {}) })
+                : undefined
+            }
+          />
           </div>
         </div>
       </>
@@ -1220,21 +1575,39 @@ function opensGroup(prev: Item | undefined, cur: Item): boolean {
   return (prev.kind === "user") !== (cur.kind === "user") || Boolean(cur.lead);
 }
 
+/** 复制当前消息的文字版：助手消息里的卡片按当前值（open）或定格快照（done）生成，不改写原始历史。 */
+export function itemCopyText(item: Item | GroupItem): string {
+  const st = typeof getState === "function" ? getState() : undefined;
+  if (item.kind === "job") return st?.jobs[item.jobId]?.title ?? "";
+  if (item.kind === "question") return st?.approvals[item.approvalId]?.title ?? "";
+  if (item.kind === "card") {
+    const rec = st?.cards[item.cardId];
+    return rec ? cardRecordPlainText(rec) : "";
+  }
+  if (item.kind === "image") return t("图片");
+  if (item.kind === "file") return item.name;
+  if (item.kind === "assistant") {
+    if (!item.cards?.length && !/<card\b/i.test(item.text)) return item.text;
+    const records = inlineCardRecordsForPlainText(item.id, item.cards, (id) => st?.cards[id]);
+    return replyPlainText(item.text, records);
+  }
+  return "text" in item ? item.text : "";
+}
+
 /**
  * 消息上的指针手势：触屏长按出菜单、左滑回复（桌面上没有这两样，悬停就有工具行）。
  * 单聊的列表和群里的时间线共用这一份。
  */
-function useItemGestures() {
+function useItemGestures(mentions?: string[]) {
   const touch = useNoHover();
   const [popup, setPopup] = useState<Popup | null>(null);
   const popupRef = useRef(popup);
   popupRef.current = popup;
   const [closing, setClosing] = useState(false);
   const closeTimer = useRef(0);
-  const [selected, setSelected] = useState<HTMLElement | null>(null);
-  const press = useRef<{ timer: number; pointerId: number; item: Item; text: string; anchor: HTMLElement; swipe: SwipeState; ready: boolean } | null>(null);
+  const press = useRef<{ timer: number; pointerId: number; item: Item; text: string; anchor: HTMLElement; part: number; top?: number; swipe: SwipeState; ready: boolean } | null>(null);
   const suppressClick = useRef(false);
-  const [swipe, setSwipe] = useState<{ id: string; distance: number; ready: boolean } | null>(null);
+  const [swipe, setSwipe] = useState<{ id: string; part: number; top?: number; distance: number; ready: boolean } | null>(null);
   const close = useCallback(() => {
     setClosing(true);
     window.clearTimeout(closeTimer.current);
@@ -1253,7 +1626,6 @@ function useItemGestures() {
         window.setTimeout(() => { suppressClick.current = false; }, 1000);
         close();
       }
-      if (selected && event.target instanceof Node && !selected.contains(event.target)) { selected.classList.remove("message-selecting"); window.getSelection()?.removeAllRanges(); setSelected(null); }
     };
     const move = (event: PointerEvent) => {
       const p = press.current;
@@ -1266,20 +1638,32 @@ function useItemGestures() {
       const ready = swipeReply(p.swipe);
       if (ready && !p.ready) navigator.vibrate?.(10);
       p.ready = ready;
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        if (ready) { setQuote({ itemId: p.item.id, text: plain(p.text).slice(0, 60) }); focusComposer(); cancel(); }
-        return;
-      }
-      setSwipe({ id: p.item.id, distance: p.swipe.distance, ready });
+      // 减弱动效时气泡不动（ItemView 不写 transform），图标照常显示进度和就绪；引不引用和正常模式一样，松手时才定
+      setSwipe({ id: p.item.id, part: p.part, top: p.top, distance: p.swipe.distance, ready });
     };
     const up = (event: PointerEvent) => {
       const p = press.current;
       if (!p || p.pointerId !== event.pointerId) return;
-      if (swipeReply(p.swipe)) { setQuote({ itemId: p.item.id, text: plain(p.text).slice(0, 60) }); focusComposer(); }
+      // 被卡片分开的后几块：引用这一块自己的字，不是整条回复的开头
+      const partText = p.anchor.dataset.part && p.anchor.dataset.part !== "0" ? p.anchor.querySelector(":scope > div")?.textContent?.trim() : undefined;
+      if (swipeReply(p.swipe)) { setQuote({ itemId: p.item.id, text: (partText || plain(p.text)).slice(0, 60) }); focusComposer(); }
       cancel();
     };
-    const scroll = () => { cancel(); if (popupRef.current) close(); if (selected) { selected.classList.remove("message-selecting"); window.getSelection()?.removeAllRanges(); setSelected(null); } };
-    const click = (event: MouseEvent) => { if (suppressClick.current && event.target instanceof Element && !event.target.closest(".message-popup-menu")) { event.preventDefault(); event.stopPropagation(); suppressClick.current = false; } };
+    const scroll = (event: Event) => {
+      cancel();
+      if (popupRef.current) {
+        if (event.target instanceof Node && popupRef.current.anchor.contains(event.target)) return;
+        close();
+      }
+    };
+    const click = (event: MouseEvent) => {
+      if (!suppressClick.current) return;
+      suppressClick.current = false;
+      if (event.target instanceof Element && !event.target.closest(".message-popup-menu")) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
     document.addEventListener("pointerdown", down, true);
     document.addEventListener("pointermove", move, true);
     document.addEventListener("pointerup", up, true);
@@ -1295,21 +1679,22 @@ function useItemGestures() {
       document.removeEventListener("scroll", scroll, true);
       document.removeEventListener("click", click, true);
     };
-  }, [close, selected]);
+  }, [close]);
   const startTouch = useCallback((item: Item | GroupItem, event: React.PointerEvent) => {
     if (event.pointerType !== "touch" || !actionsFor(item.kind).length) return;
     const target = event.target as Element;
     const interactive = target.closest("a,button,input,textarea,select,[contenteditable],.draft,.album-stack");
     const cardRoot = interactive && (interactive.matches(".filecard,.imgcard,.igen-img") && (item.kind === "file" || item.kind === "image"));
     if (interactive && !cardRoot) return;
+    // 回复正文里的卡片有自己的滑动和点按（轮播、标签页、翻卡），不接长按菜单和左滑回复
+    if (target.closest(".inline-card")) return;
     const row = event.currentTarget as HTMLElement;
     const anchor = target.closest<HTMLElement>(".u,.b,.tablecard,.igen,.filecard,.imgcard,.media-audio,.media-video") ?? row.querySelector<HTMLElement>(".u,.b,.tablecard,.igen,.filecard,.imgcard,.media-audio,.media-video");
     // 已经浮起来的那条再长按：交给系统选文字，不再弹我们的菜单
-    if (!anchor || selected === anchor || popupRef.current?.anchor === anchor) return;
+    if (!anchor || popupRef.current?.anchor === anchor) return;
     if (press.current) { window.clearTimeout(press.current.timer); press.current.anchor.classList.remove("message-press"); }
     anchor.classList.add("message-press");
-    const st = typeof getState === "function" ? getState() : undefined;
-    const text = item.kind === "job" ? st?.jobs[item.jobId]?.title ?? "" : item.kind === "question" ? st?.approvals[item.approvalId]?.title ?? "" : item.kind === "image" ? t("图片") : item.kind === "file" ? item.name : "text" in item ? item.text : "";
+    const text = itemCopyText(item);
     const { clientX: x, clientY: y, pointerId } = event;
     const timer = window.setTimeout(() => {
       press.current = null;
@@ -1319,21 +1704,25 @@ function useItemGestures() {
       window.clearTimeout(closeTimer.current);
       setClosing(false);
       setPopup({ anchor, item, text, right: item.kind === "user" });
-    }, 400);
-    press.current = { timer, pointerId, item, text, anchor, swipe: { x, y, direction: "pending", distance: 0 }, ready: false };
-  }, [selected]);
+    }, HOLD_MS);
+    const part = Number(anchor.dataset.part ?? 0);
+    const top = part ? anchor.getBoundingClientRect().top - row.getBoundingClientRect().top : undefined;
+    press.current = { timer, pointerId, item, text, anchor, part, top, swipe: { x, y, direction: "pending", distance: 0 }, ready: false };
+  }, []);
   const selectText = () => {
     if (!popup) return;
-    const el = popup.anchor;
-    close();
-    window.setTimeout(() => {
-      el.classList.add("message-selecting");
-      const range = document.createRange();
-      range.selectNodeContents(el.querySelector(".u-text, .markdown") ?? el);
-      const selection = window.getSelection();
-      selection?.removeAllRanges(); selection?.addRange(range);
-      setSelected(el);
-    }, 200);
+    const target = popup.item;
+    window.clearTimeout(closeTimer.current);
+    suppressClick.current = false;
+    setClosing(false);
+    setPopup(null);
+    if (target.kind === "user" || target.kind === "assistant") {
+      openTextReader({
+        kind: target.kind,
+        text: itemCopyText(target),
+        ...(mentions?.length ? { mentions } : {}),
+      });
+    }
   };
   return { touch, swipe, onTouchStartItem: touch ? startTouch : undefined, popup: popup ? <MessagePopup popup={popup} close={close} selectText={selectText} closing={closing} /> : null };
 }
@@ -1455,6 +1844,8 @@ export const ItemList = memo(function ItemList({
               touch={touch}
               swipeDistance={swiping ? swipe.distance : 0}
               swipeReady={swiping ? swipe.ready : false}
+              swipePart={swiping ? swipe.part : 0}
+              swipeTop={swiping ? swipe.top : undefined}
               onTouchStartItem={onTouchStartItem}
               forwarded={item.kind === "user" ? item.forwardedFrom : undefined}
             />
@@ -1503,9 +1894,9 @@ export const GroupItemList = memo(function GroupItemList({
 }: { g: GroupSummary; items: GroupItem[] } & VirtualViewportProps) {
   const assistants = useAppSelect((s) => s.assistants, sameAssistantsMeta);
   const items = useMemo(() => visibleItems(all), [all]);
-  const { touch, swipe, onTouchStartItem, popup } = useItemGestures();
   const members = useMemo(() => membersOf(g, assistants), [g, assistants]);
   const names = useMemo(() => members.map((m) => m.name), [members]);
+  const { touch, swipe, onTouchStartItem, popup } = useItemGestures(names);
   const quoteNames = useMemo(() => {
     const byId = new Map<string, string | "user">();
     for (const entry of items) byId.set(entry.id, entry.speaker);
@@ -1547,6 +1938,8 @@ export const GroupItemList = memo(function GroupItemList({
                 touch={touch}
                 swipeDistance={swiping ? swipe.distance : 0}
                 swipeReady={swiping ? swipe.ready : false}
+                swipePart={swiping ? swipe.part : 0}
+                swipeTop={swiping ? swipe.top : undefined}
                 onTouchStartItem={onTouchStartItem}
                 mentions={names}
                 quoteSenderName={quoteNames.get(item.id)}
@@ -1590,6 +1983,8 @@ export const GroupItemList = memo(function GroupItemList({
                       touch={touch}
                       swipeDistance={swiping ? swipe.distance : 0}
                       swipeReady={swiping ? swipe.ready : false}
+                      swipePart={swiping ? swipe.part : 0}
+                      swipeTop={swiping ? swipe.top : undefined}
                       onTouchStartItem={onTouchStartItem}
                       mentions={names}
                       quoteSenderName={quoteNames.get(entry.id)}

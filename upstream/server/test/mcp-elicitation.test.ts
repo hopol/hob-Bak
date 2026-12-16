@@ -7,7 +7,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { McpError } from "@earendil-works/pi-mcp";
 import type { CardRecord } from "../../shared/types.ts";
 import { answerApproval, answerCard, retirePluginCards } from "../src/actions.ts";
-import { validateCard } from "../src/cards.ts";
+import { validateCard } from "simple-intelligent-ui";
 import { buildElicitationCard, parseElicitationRequest, resolveElicitationAction } from "../src/mcp-elicitation.ts";
 import { PluginHost, pluginToolsForAssistant } from "../src/plugin-host.ts";
 import { call, makeHob, seedPluginSource, text, waitFor, type TestHob } from "./helpers.ts";
@@ -643,8 +643,19 @@ describe("mcp elicitation runtime flow", () => {
       const jobCard = openElicitations(hob).find((card) => JSON.stringify(card.card).includes("清理缓存"))!;
       const chatCard = openElicitations(hob).find((card) => JSON.stringify(card.card).includes("重启网关"))!;
 
-      hob.faux.appendResponses([text("好，等你确认。")]);
-      hob.faux.appendResponses([call("report", { outcome: "done", result: "缓存清理完了" }), text("清理完了")]);
+      // 两个确认同时放行，对话与任务并发回到同一个假模型队列：按上下文分发回复，避免负载下互相抢走彼此的回复
+      let jobReported = false;
+      const routeReply = (context: { messages: unknown[] }) => {
+        if (JSON.stringify(context.messages).includes("清理缓存")) {
+          if (!jobReported) {
+            jobReported = true;
+            return call("report", { outcome: "done", result: "缓存清理完了" });
+          }
+          return text("清理完了");
+        }
+        return text("好，等你确认。");
+      };
+      hob.faux.appendResponses([routeReply, routeReply, routeReply]);
       expect((await answerCard(hob.runtime, chatCard.id, { action: { tag: "button", elicitation_action: "accept" }, button_text: "允许" })).status).toBe(200);
       expect((await answerCard(hob.runtime, jobCard.id, { action: { tag: "button", elicitation_action: "accept" }, button_text: "允许" })).status).toBe(200);
       await chatTurn;

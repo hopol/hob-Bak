@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { applyEngineEnv } from "../src/boot.ts";
-import { formatStartupMessage, type HobServer } from "../src/main.ts";
+import { formatStartupMessage, startHob, type HobServer } from "../src/main.ts";
+import { hashPassword } from "../src/password.ts";
 import { call, makeHob, text } from "./helpers.ts";
 
 function tempHome(): string {
@@ -53,6 +54,27 @@ describe("启动时把环境指向 HOB_HOME", () => {
       XAI_API_KEY: "xai",
       GROQ_API_KEY: "groq",
       MISTRAL_API_KEY: "mistral",
+      ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-leaked",
+      ANTHROPIC_FEDERATION_RULE_ID: "rule-1",
+      ANTHROPIC_ORGANIZATION_ID: "org-1",
+      ANTHROPIC_SERVICE_ACCOUNT_ID: "sa-1",
+      ANTHROPIC_IDENTITY_TOKEN_FILE: "/tmp/id-token",
+      ANTHROPIC_WORKSPACE_ID: "ws-1",
+      COPILOT_GITHUB_TOKEN: "ghu_copilot",
+      KIMI_API_KEY: "sk-kimi",
+      META_API_KEY: "sk-meta",
+      RADIUS_API_KEY: "sk-radius",
+      GOOGLE_APPLICATION_CREDENTIALS: "/tmp/adc.json",
+      GOOGLE_CLOUD_PROJECT: "my-gcp-project",
+      GCLOUD_PROJECT: "my-gcloud-project",
+      GOOGLE_CLOUD_LOCATION: "us-central1",
+      AZURE_OPENAI_BASE_URL: "https://ambient.openai.azure.com",
+      AZURE_OPENAI_RESOURCE_NAME: "ambient-res",
+      AZURE_OPENAI_API_VERSION: "2024-10-21",
+      AZURE_OPENAI_DEPLOYMENT_NAME_MAP: "gpt-4o=dep1",
+      AWS_BEARER_TOKEN_BEDROCK: "bedrock-bearer-tok",
+      AWS_BEDROCK_SKIP_AUTH: "1",
+      AWS_BEDROCK_FORCE_HTTP1: "1",
       CLAUDECODE: "1",
       CLAUDE_CODE_OAUTH_TOKEN: "oauth",
       CLAUDE_CODE_ANYTHING_ELSE: "1",
@@ -60,6 +82,31 @@ describe("启动时把环境指向 HOB_HOME", () => {
       PATH: "/usr/bin",
     };
     applyEngineEnv(env, tempHome());
+    for (const key of [
+      "ANTHROPIC_OAUTH_TOKEN",
+      "ANTHROPIC_FEDERATION_RULE_ID",
+      "ANTHROPIC_ORGANIZATION_ID",
+      "ANTHROPIC_SERVICE_ACCOUNT_ID",
+      "ANTHROPIC_IDENTITY_TOKEN_FILE",
+      "ANTHROPIC_WORKSPACE_ID",
+      "COPILOT_GITHUB_TOKEN",
+      "KIMI_API_KEY",
+      "META_API_KEY",
+      "RADIUS_API_KEY",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+      "GOOGLE_CLOUD_PROJECT",
+      "GCLOUD_PROJECT",
+      "GOOGLE_CLOUD_LOCATION",
+      "AZURE_OPENAI_BASE_URL",
+      "AZURE_OPENAI_RESOURCE_NAME",
+      "AZURE_OPENAI_API_VERSION",
+      "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_BEDROCK_SKIP_AUTH",
+      "AWS_BEDROCK_FORCE_HTTP1",
+    ]) {
+      expect(env[key], key).toBeUndefined();
+    }
     for (const key of Object.keys(env)) {
       expect(key === "PATH" || !/API_KEY$|BASE_URL$|AUTH_TOKEN$|^CLAUDE/.test(key), key).toBe(true);
     }
@@ -205,5 +252,67 @@ describe("命令行参数与启动日志", () => {
 
     expect(formatStartupMessage(fakeServer(31101))).toBe("Hob 在 http://127.0.0.1:31100，应用端口 31101（数据目录 /tmp/hob-home）");
     expect(formatStartupMessage(fakeServer(false))).toBe("Hob 在 http://127.0.0.1:31100（数据目录 /tmp/hob-home）");
+  });
+
+  it("HOB_HOME/system 下残留旧 IM 渠道文件时正常启动且不删改这些文件", async () => {
+    const home = tempHome();
+    const savedEnv = {
+      PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+      PI_MEMORY_DIR: process.env.PI_MEMORY_DIR,
+      LORE_HOME: process.env.LORE_HOME,
+    };
+    applyEngineEnv(process.env, home);
+    const sysDir = join(home, "system");
+    mkdirSync(sysDir, { recursive: true });
+    writeFileSync(join(sysDir, "config.json"), JSON.stringify({
+      passwordHash: hashPassword("test"),
+      cookieSecret: "s",
+    }));
+    const channelsPath = join(sysDir, "channels.json");
+    const channelMapPath = join(sysDir, "channel-map.json");
+    const secretsPath = join(sysDir, "secrets.json");
+    const channelsRaw = JSON.stringify({
+      version: 1,
+      publicUrl: "https://hob.example.test",
+      lines: [
+        {
+          id: "ln-legacy-1",
+          platform: "telegram",
+          config: {},
+          botName: "@legacy_bot",
+          node: { kind: "assistant", assistantId: "hob" },
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+    });
+    const channelMapRaw = JSON.stringify({
+      version: 1,
+      lines: { "ln-legacy-1": { threads: {}, messages: [], buttons: [] } },
+    });
+    const secretsRaw = JSON.stringify({
+      "channel:ln-legacy-1:token": "123456:legacy-secret-token",
+    });
+    writeFileSync(channelsPath, channelsRaw);
+    writeFileSync(channelMapPath, channelMapRaw);
+    writeFileSync(secretsPath, secretsRaw);
+
+    let server: HobServer | undefined;
+    try {
+      server = await startHob({ home, port: 0, appsPort: false });
+      const res = await fetch(`http://127.0.0.1:${server.port}/api/me`);
+      expect(res.status).toBe(401);
+      expect(readFileSync(channelsPath, "utf8")).toBe(channelsRaw);
+      expect(readFileSync(channelMapPath, "utf8")).toBe(channelMapRaw);
+      expect(JSON.parse(readFileSync(secretsPath, "utf8"))).toMatchObject({
+        "channel:ln-legacy-1:token": "123456:legacy-secret-token",
+      });
+    } finally {
+      if (server) await server.close();
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });

@@ -13,6 +13,7 @@ import {
   updateSettingsArea,
   type SettingsAreaContext,
 } from "./settings-areas.ts";
+import { sanitizeErrorSummary } from "./text.ts";
 
 type Tool = ToolDefinition<any, any>;
 
@@ -77,7 +78,7 @@ export function buildSettingsTools(
         try {
           return ok(await readSettingsArea(ctx, area));
         } catch (error) {
-          return fail(error instanceof Error ? error.message : String(error));
+          return fail(sanitizeErrorSummary(error, { fallback: "查看设置失败，请稍后重试。" }));
         }
       },
     },
@@ -111,7 +112,7 @@ export function buildSettingsTools(
           if (outcome.testResult) parts.push(outcome.testResult);
           return ok(parts.join("\n"));
         } catch (error) {
-          return fail(error instanceof Error ? error.message : String(error));
+          return fail(sanitizeErrorSummary(error, { fallback: "修改设置失败，请稍后重试。" }));
         }
       },
     },
@@ -133,6 +134,35 @@ export function buildSettingsTools(
         }
         try {
           const resolved = await resolveSecretField(ctx, area, field);
+          const formElements = resolved.inputKind === "credentials"
+            ? [
+                {
+                  tag: "input" as const,
+                  name: "username",
+                  label: t("用户名"),
+                  input_type: "text" as const,
+                  placeholder: t("请输入代理用户名"),
+                  required: false,
+                },
+                {
+                  tag: "input" as const,
+                  name: "password",
+                  label: t("密码"),
+                  input_type: "password" as const,
+                  placeholder: t("请输入代理密码"),
+                  required: false,
+                },
+              ]
+            : [
+                {
+                  tag: "input" as const,
+                  name: "secret",
+                  label: t("密钥"),
+                  input_type: "password" as const,
+                  placeholder: t("请输入{label}", { label: resolved.label }),
+                  required: true,
+                },
+              ];
           const record: CardRecord = {
             id: newId("c-"),
             owner: { type: "assistant", assistantId },
@@ -150,14 +180,7 @@ export function buildSettingsTools(
                     tag: "form",
                     name: "secret_form",
                     elements: [
-                      {
-                        tag: "input",
-                        name: "secret",
-                        label: t("密钥"),
-                        input_type: "password",
-                        placeholder: t("请输入{label}", { label: resolved.label }),
-                        required: true,
-                      },
+                      ...formElements,
                       {
                         tag: "button",
                         text: t("取消"),
@@ -182,7 +205,7 @@ export function buildSettingsTools(
           await runtime.router.addCard(assistantId, record, place);
           return endTurn(`已向用户发出填写「${resolved.label}」的卡片，这一轮先到这里；用户填写或取消后，结果会回到对话。`);
         } catch (error) {
-          return fail(error instanceof Error ? error.message : String(error));
+          return fail(sanitizeErrorSummary(error, { fallback: "发起密钥填写失败，请稍后重试。" }));
         }
       },
     },

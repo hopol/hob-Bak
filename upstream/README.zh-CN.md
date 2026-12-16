@@ -43,7 +43,7 @@
 
 ## 对话里的卡片
 
-助手和插件可以直接在对话里发结构化卡片，把表格、折叠详情、开关或表单放进消息流，省得来回复制粘贴。需要你拍板或补充信息时，提问也做成了一张卡，能把多个选择题和填空题合在一起，一次填完提交。
+助手直接在回复里写卡片，和文字穿插着显示：表格、状态列表、趋势、柱状、占比、时间线和表单，省得来回复制粘贴。需要你拍板或补充信息时，问题也写在卡片上：选一选、填一填、按下按钮，答案就回到助手那里。没有按钮的卡片一直能改，你随手勾选、修改，助手下次开口时会看到改了什么。
 
 ![在对话里的提问卡上点选、填空、提交，助手接着回复](docs/screenshots/cards.webp)
 
@@ -63,7 +63,7 @@
 
 ## 云桌面
 
-可选。每个助手一个浏览器，在一个里登录的网站，其他助手的浏览器里也是登录的。只要桌面醒着，右栏就实时显示它的屏幕，你可以在旁边看，也可以接管：右栏原地展开，你自己在页面上点、输入，再交还给它。网站要登录时，Hob 核对网址、你批准后自己把账号密码填进页面，密码不经过助手。
+可选。每个助手有一块主屏和自己的浏览器，还能另开屏幕：长期屏保留登录、标签页和文件，临时屏随任务结束清掉。屏幕之间默认共享登录，也可以让一块屏单独登录，配自己的代理、时区和语言。除了浏览器，助手还能在桌面上执行命令、装软件、托管桌面程序，和每块屏幕互传文件。所有屏幕在同一个容器里，单独登录隔开的是浏览器登录状态，不隔离文件和进程。只要桌面醒着，右栏就实时显示它的屏幕，你可以在旁边看，也可以接管：右栏原地展开，你自己在页面上点、输入，再交还给它。网站要登录时，Hob 核对网址、你批准后自己填密码、两步验证码或通行密钥，不经过助手。
 
 ![右栏里助手的浏览器在动，点「接管」右栏原地展开，在页面上点一下、输入几个字，再点「交还」](docs/screenshots/desktop.webp)
 
@@ -91,7 +91,7 @@
 - **知识库**：整理和预览文件，绑定给助手，引用能跳回原文；配了向量模型可以混合检索，PDF 也能建索引。
 - **联网搜索**：OpenAI Responses API、SearXNG、Exa、Tavily、Brave、Serper、Jina、Firecrawl、Perplexity、You.com、Ollama。
 - **密码**：自带一个本机密码库，也能接 Bitwarden。网站要登录时，Hob 核对网址、你批准后直接把账号密码填进云桌面的登录页，密码不经过助手；没存过的网站在卡片上填一次就存下；你自己在云桌面上登录时输入的密码，也能存下来下次用。
-- **记忆**：存在本地，或者接入 Kioku（原生 HTTP/MCP 集成，支持浏览器设备码一键授权、部署环境变量接管以及本地 `MEMORY.md` 幂等迁入），或接入 [Lore](https://github.com/FFatTiger/lore)。
+- **记忆**：存在本地（基于 `@tea-agent/pi-agent-memory`，纯本地 Markdown 存储、内置 SQLite FTS5 关键词检索与每轮自动召回，并自动迁移旧版 `pi-memory` 数据），或者接入 Kioku（原生 HTTP/MCP 集成，支持浏览器设备码一键授权、部署环境变量接管以及本地 `MEMORY.md` 幂等迁入），或接入 [Lore](https://github.com/FFatTiger/lore)。
 - **页面和图片**：助手可以把对比、调研做成网页在侧栏打开；配上 OpenAI 兼容的图像接口就能画图和改图。
 - **项目目录**：建群、话题或助手时可以绑一个项目目录。在那里聊天，命令和文件默认就在这个目录，并读项目的 `AGENTS.md`；任务也在这个目录里跑，几个任务并行时可以各用一个子目录（比如 worktree）。
 - **收藏、搜索和导出**：收藏一条消息，搜所有对话，把一段对话导出成 Markdown。
@@ -171,6 +171,30 @@ Hob 是单个 Node 进程，数据全在 `HOB_HOME`（默认 `~/.hob`）。
   ```
   从 1.5 之前的版本升级会自动迁移数据目录并留一份完整备份，细节和回退方法见 [1.5.0 发版说明](https://github.com/FFatTiger/hob/releases/tag/v1.5.0)；Docker 里回退用 `docker compose run --rm hob node bin/hob.mjs layout --restore`（先停掉 Hob）。
 - **命令行**：`hob status` 看各个助手在做什么、待你确认的事和应用状态（`--watch` 持续刷新，`--format waybar` 给状态栏用，`--notify` 在 Linux 上弹桌面通知）；`hob doctor` 检查 Node、数据目录和本机工具。`hob --help` 列出所有命令和常用环境变量。systemd 用户级服务模板在 `deploy/hob.service`。
+
+### 通过反向代理部署到子路径
+
+同一份构建可以放在根目录或子路径。以 `https://console.example/hob/` 为例，在 Nginx 的 `http` 块定义 `map $http_upgrade $hob_connection { default upgrade; '' ''; }`，在处理该域名 HTTPS 的 `server` 块中加入以下配置。
+
+```nginx
+location = /hob { return 308 /hob/$is_args$args; }
+location ^~ /hob/ {
+    proxy_pass http://127.0.0.1:30148/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /hob;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $hob_connection;
+    proxy_buffering off;
+}
+```
+
+- 308 补上尾斜杠并保留查询参数。浏览器会保留 `#` 后的路由。`proxy_pass` 末尾的 `/` 让代理只剥一次 `/hob`，例如 `/hob/api/events` 转到 `/api/events`。
+- 保留外部 Host（含非默认端口），由可信代理覆盖上述转发头。根部署去掉前缀头。前缀只用 `[A-Za-z0-9._~/-]`，不支持 `..`、`//`、`%` 或非 ASCII 字符。若固定 Webhook 地址，须带前缀，如 `HOB_WEBHOOK_BASE_URL=https://console.example/hob`。
+- `api/events/ws` 和 `api/desktop/vnc` 需要 WebSocket 升级和原始 Origin，`api/events` 的 SSE 要关闭缓冲。PWA 和推送需要 HTTPS。同源路径之间没有多租户 Cookie 或浏览器存储隔离，只与可信站点共用同一源。
 
 ## 配置
 

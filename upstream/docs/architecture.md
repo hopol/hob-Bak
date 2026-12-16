@@ -21,9 +21,9 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 ## 进程和底座
 
-- 单个 Node 22 进程：`server/`（Hono + WebSocket 实时事件，连不上时退回 SSE）+ `web/`（Vite + React，构建后由 server 静态托管）。入口是 `server/src/boot.ts`。
-- 底座是 pi SDK `@earendil-works/pi-coding-agent@1.7.0`（引擎），在进程内 `createAgentSession`。界面、提示词、错误信息里不出现 pi：用户不需要知道它。
-  - 服务商和凭据全归 Hob 自己管：引擎目录是 `HOB_HOME/system/engine`（`authPath` 在这里，模型配置 `modelsPath` 是 `HOB_HOME/system/engine/models.json`），不读不写任何别的工具的配置。
+- 单个 Node 22 进程：`server/`（Hono + WebSocket 实时事件，连不上时退回 SSE）+ `web/`（Vite + React，构建后由 server 静态托管）。入口是 `server/src/boot.ts`，用 tsx 直接跑 TypeScript（`node --import tsx`）。tsx 的 esbuild 开着 keepNames，会给带名字的函数塞一个 `__name(...)` 调用；送进网页里执行的回调是按源码序列化的，页面里没有 `__name`。所以 Hob 的 `evaluate`、`evaluateAll` 一律包一层 `desktop-tools.ts` 的 `pageFunction`，它在源码外面补上 `__name`；`server/test/page-function-tsx.test.ts` 用 tsx 和真 Chrome 实跑核对，并检查 `server/src` 里每个 `evaluate` 都包了这一层。
+- 底座是 pi SDK `@earendil-works/pi-coding-agent@1.10.0`（引擎），在进程内 `createAgentSession`。常规对话、任务与报错信息不暴露内部引擎实现，仅在用户主动选择「从本机导入」及 OAuth 失效引导重新登录时说明本机 `pi` 来源与独立副本边界。
+  - 服务商和凭据全归 Hob 自己管：引擎目录是 `HOB_HOME/system/engine`（`authPath` 在这里，派生思考档配置 `modelsPath` 是 `HOB_HOME/system/engine/models.json`）；运行时不自动读取、同步或写回任何别的工具配置，仅在用户主动触发预览或提交导入时只读扫描 `HOB_LOCAL_PI_DIR` 并在 Hob 保存独立副本。
   - Hob 为每个 Router 和 Worker 会话显式设置 `cacheWarming: "streaming"`。1.5.1 的默认值改为 `idle`，只对模型声明了 prompt cache 生命周期且预计节省达到阈值的请求生效；Hob 同时维护许多可独立空闲的会话，idle 会在两轮之间额外发刷新请求，因此保留升级前只在活动运行期间预热的行为。
   - 启动时和每次服务商变动，把设置里的服务商套进引擎：内置服务商 `setRuntimeApiKey` / `removeRuntimeApiKey`，兼容接口 `registerProvider` / `unregisterProvider`。
   - 思考档也按 Hob 自己的设置写给引擎（见下文“思考档”）：兼容接口写进模型的 `thinkingLevelMap`，内置服务商写进 `HOB_HOME/system/engine/models.json` 的 `providers.<id>.modelOverrides`，写完 `refresh()` 一次让引擎重读。
@@ -32,7 +32,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 ### 工作目录（`server/src/workspace.ts`）
 
-非主助手、群、群话题、助手话题可以在创建时绑一个项目目录（`cwd`），创建后不能改（不进入随时可改的话题覆盖层）。在哪个会话里就用哪个会话的目录，全部经 `resolveWorkspaceCwd(store, home, assistantId, place)` 解析：
+非主助手、群、群话题、助手话题可以在创建时绑一个项目目录（`cwd`），创建后不能改（不进入随时可改的话题覆盖层）。工作目录属于归属树里的「继承，上级定了就锁住」属性（见下文「核心对象 → 归属树」）：会话目录解析经 `resolveWorkspaceCwd(store, home, assistantId, place)` 委托给 `ownership.ts` 的 `resolveCwd`，建话题时的上级锁定检查走 `lockedByParent`：
 
 - 群和群话题：群绑了，群和它所有话题都用群的，话题不能另绑；群没绑，话题创建时可以绑自己的；都没绑就是没绑定。成员助手自己的 `cwd` 在群里不生效。
 - 助手和助手话题：非主助手绑了，主对话和所有助手话题都沿用助手的，话题不能另绑；助手没绑，话题创建时可以绑自己的；都没绑就是没绑定。主助手不支持绑定。
@@ -53,6 +53,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 | `KIOKU_SERVER_URL`、`KIOKU_API_KEY`、`KIOKU_API_KEY_FILE`、`KIOKU_CONFIG_DIR` | 删掉（保留 `HOB_KIOKU_*` 供 Hob 部署态使用；任务/浏览器的子进程 shell 再经 `memoryRegistry.scrubShellEnv` 清洗 `HOB_KIOKU_*`） | 防止继承用户本机 Kioku 客户端凭据，同时避免子进程命令读到 Hob 部署密钥 |
 | `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`XAI_API_KEY`、`GROQ_API_KEY`、`MISTRAL_API_KEY`、`CLAUDECODE`、`CLAUDE_CODE_*` | 删掉（`CLAUDE_CODE_` 按前缀删） | 从启动终端继承的是用户别的客户端的模型凭据，任务里跑的命令能直接读到；Hob 的服务商 Key 只来自自己的 `secrets.json`，删掉后模型列表、服务商、任务都照常 |
 | `HOB_LOCAL_PI_DIR`、`HOB_LOCAL_KIOKU_CONFIG_DIR`、`HOB_LOCAL_LORE_HOME` | 记下原值（原 `PI_CODING_AGENT_DIR` / `KIOKU_CONFIG_DIR` / `LORE_HOME`，没设就是 `~/.pi/agent`、`~/.config/kioku` 和 `~/.lore`；用户自己设了就尊重） | 「从本机导入」要读的目录，只记路径、不记密钥 |
+| `HOB_USER_TOOLS_DIR` | 未设置、空值或 `off`/`false`/`0` 时完全关闭（宿主机零侵入，不改 `HOME` / `PATH`）；设为绝对路径（Docker 镜像默认 `/data/local`）时，启动在 `prepareHome` 后由 `user-tools.ts` 幂等建目录，子进程经 `scrubSubprocessEnv` 统一注入 `NPM_CONFIG_*`、`PYTHONUSERBASE`、`PIP_CACHE_DIR`、`UV_*`、`XDG_BIN_HOME`、`GOBIN`、`GOPATH`、`CARGO_HOME` 并将 `<dir>/bin`、`<dir>/cargo/bin` 去重前置到 `PATH`（不设 `HOME=/data` 或 `PIP_USER=1`）；外层 `scriptTools.environment` 保证 `engine/bin > 插件 bin > <dir>/bin > <dir>/cargo/bin > 系统 PATH`，内部 `plugin-sources` 的 `git clone` 与 `plugin-host` 的 `execSecret` 显式传 `{ userTools: false }` 剥离用户工具 `PATH` | 让容器内非 root `node` 用户安装的 CLI 工具跨重建持久保存且缓存可清理，同时不影响宿主机 npm 部署、Python `venv` 与内部安全命令 |
 
 结果：任务里跑 pi 命令用的是 Hob 的引擎目录，子进程继承的是 Hob 的变量，没有任何外部客户端的凭据。
 - 数据目录 `HOB_HOME`（默认 `~/.hob`），按归属放：系统的东西在 `system/`，能重建的在 `cache/`，助手自己的东西在 `assistants/<id>/`。全部是 JSON / JSONL 文件，原子写（写临时文件再 rename）：
@@ -82,7 +83,9 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
     thumbs/                  对话图片的缩略图
     previews/                设置 → 图像生成「生成测试图片」生成的图
     github/                  GitHub 抓取缓存
+    tools/                   包管理器下载缓存（npm / pip / uv；排除备份，按 cache 策略 30 天 / 5 GB 自动清理）
     usage-prices.json        models.dev 拉下来的模型单价和上次更新的时间（一天最多更新一次）
+  local/                     持久化用户工具本体（Docker 经 HOB_USER_TOOLS_DIR=/data/local 启用：bin / lib / uv / go / cargo；排除备份、不参与定期清理、/api/files 拒绝读取）
   knowledge/                 知识库（几个助手共用）：entries.json、collections.json、blobs/、pages/、text/、index/
   feed/                      首页动态：posts.jsonl（动态和反应）、watch.json（关注清单和巡查状态）、candidates.jsonl（待判断的新东西，超过 3 天丢掉）、state.json（每日一轮的时间）
   avatars/<系列 id>/          这一套里生成出来的图：<图 id>.json（带 face）+ .webp / .png；runs/ 下是生成过程 <run id>.json 和每次出图的原图
@@ -108,7 +111,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
     skills/                  本助手的技能（含 .history/、.archive/、skills.json），各话题共用
     spill/                   主对话/单聊里大工具结果的全文
     approvals.json           这个助手提的审批 Approval[]（含主对话、群和助手话题）
-    apps.json                这个助手的应用 AppRecord[]（名字、目录、命令、谁能打开、访问密钥、所在会话 place、要不要随 Hob 启动、运行意图、用户或助手设过的图标、市场来源、非敏感配置与发布记录 published）；进程输出只在内存里
+    apps.json                这个助手的应用 AppRecord[]（名字、目录、命令、谁能打开、访问密钥、所在会话 place、要不要随 Hob 启动、运行意图、用户或助手设过的图标、市场来源、非敏感配置 config、非敏感自定义环境变量 env 与发布记录 published）；进程输出只在内存里
     app-code/<应用 id>/<版本>/  从市场安装的应用代码目录，只保留当前版本和上一个版本（用于回滚）
     app-releases/<应用 id>/<版本>/  发布到市场前经扫描并由用户确认导出的干净代码目录（按版本保留）
     app-data/<应用 id>/      每个应用独占的持久数据目录（HOB_APP_DATA），第一次启动时建好，重启、更新、回滚和删除应用都保留
@@ -169,6 +172,19 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 ## 核心对象（契约在 `shared/types.ts`，前后端共用，改它要两边一起改）
 
 - **`Place`（会话地址，`server/src/place.ts`）**：`{ groupId?: string; topicId?: string }`，统一表达一件事属于哪个会话——都不填是助手的主对话（单会话助手即单聊），`groupId` 是群的综合或群话题，`topicId` 是助手自己的话题；两者不同时存在。`Job`、`Approval`、`CardRecord`、`Routine`、`PageLive`、`DesktopScreenUser` 和相关实时事件都据此定位会话和回流；`Delegation` 另记 `fromTopicId` / `toTopicId`，`TopicHandover` 记 `fromTopicId`。
+- **归属树（`server/src/ownership.ts`）**：统一表达「全局 → 助手 / 群 → 话题」的归属关系与配置继承。
+  - **节点**：树根 `"global"`，以及四种可序列化对话节点 `OwnerNode`（带稳定字符串键）：助手（`assistant`，`a:<aid>`，单会话助手单聊或多话题助手主对话）、助手话题（`assistantTopic`，`at:<aid>:<tid>`，父节点为助手）、群（`group`，`g:<gid>`，群的综合）、群话题（`groupTopic`，`gt:<tid>`，父节点为群）。
+  - **属性分类与生效规则**：
+
+    | 类 | 规则 | 属性 |
+    |---|---|---|
+    | 继承，可覆盖 | 自己设了用自己的，没设往上找，一直找到全局或默认 | 助手话题模型（`topic` > `assistant` > `global`，对话与任务分别叠加）；群/群话题成员模型（六层，对话与任务共用：`topicMember` > `member` > `topic` > `group` > `assistant` > `global`）；群话题的回应方式（`replyMode`：`groupTopic` > `group` > 默认 `owner`） |
+    | 继承，上级定了就锁住 | 上级设了，下级只能跟随；上级没设，下级可以自己设 | 工作目录（`cwd`，另有：只在创建时能设，之后不能改） |
+    | 合并 | 上级的加本级的，本级可以改写、停用上级某条 | 规则（`own` / `changed` / `hidden` 有独立语义，由 `server/src/topic-config.ts` 负责，不硬塞进归属树） |
+    | 在哪建归哪 | 用 `Place` 记出处，结果回到那里 | 定时、任务、应用、卡片、提问 |
+    | 固定在一层 | 不往话题以外继承 | 技能、记忆、补充提示词、名字形象职责、能力开关、知识库、通知、插件（这些在助手上；群自己的技能在群上） |
+
+  - **接口**：`nodeKey` / `parseNodeKey` / `sameNode` 做节点键互转；`nodeOf(assistantId, place, store)` 与 `placeOfNode(node)`（及 `groupNodeOf`）在会话地址与节点间互转（群节点不依赖助手）；`parentOf(node, store)`、`chainOf(node, store)` 从当前节点一路遍历到 `"global"`；解析结果统一为 `ResolvedValue<T>`（`{ value, source, inherited? }`，`source` 为生效节点或 `"global"` / `"default"`，`inherited` 为不算当前层时的值与来源），通用求值走 `resolveChain`；锁住类属性用 `lockedBy(node, prop, store)`（及建下级前的 `lockedByParent(parent, prop, store)`）返回锁住它的上级节点。工作目录（`workspace.ts`、建话题时的锁定检查）和群话题回应方式经此求值。模型的几层候选各自带成员维度和可用性过滤，仍在 `models.ts`（`groupModelPick`、`groupDefaultModelPick`、`assistantTopicModelPick`），返回同样的 `{ source, pick, inherited }`，层次照上表。
 - **Assistant（助手）**：主助手 `id = "hob"` 唯一内置，首次启动自动创建；其余都是用户数据。首次启动另外带上「敏捷团队」：5 个收起的助手（产品负责人、架构师、开发、测试、发布）和一个默认群，只建一次，标记写在 `system/seeded.json`，用户删了、归档了都不补回来；这 5 个是 `hidden`（收起的助手），老用户已经占了同名 id（`po`、`dev`…）就换一个不冲突的，不覆盖原来的助手。`duty` 是职责简介，`dutyLong` 是详细职责；创建助手时从草稿复制，旧助手启动时从对应的已创建草稿幂等回填。`topics?: { enabledAt: Iso }` 是多话题模式的单向开关：存在即为多话题模式，缺失为单会话；只能开启不能关回，主助手不支持。`look?: { emblem?, error? }` 是头像特征（标志物），只在画头像时用、不进任何给模型的上下文（见下文“助手的头像特征”）。长期记忆不属于某个助手（见下文“记忆”）。
 - **AssistantTopic（助手话题）**：多话题助手名下的独立会话（id 为 `tp-` + 6 位），记录 `id`、`assistantId`、`name`（最多 40 字）、`nameAuto`（未指定标题时自动生成，改名后去掉）、`cwd`（助手未绑定目录时可在创建时绑定）、`overrides`、`createdAt`、`createdBy`、`closedAt`、`closeNote`；主对话仍是原 `router.jsonl`。摘要类型 `AssistantTopicSummary` 附带 `last`、`unread`、`readAt`、`busy`、`activity`、`todos`、`suggestions`。
 - **话题覆盖层（`TopicOverrides` / `RuleOverrides`）**：群话题和助手话题共用。`TopicOverrides` 存话题自己改过的配置：助手话题用 `models?: { conversation?: ModelPick; work?: ModelPick }`，群话题用 `models?: { default?: ModelPick }`、`memberModels?: Record<string, { model?: ModelPick }>`（每位成员单设一个模型，对话和任务共用）和 `replyMode?: GroupReplyMode`；未写的项跟随上级。`RuleOverrides`（存 `rule-overrides.json`）记录 `own: Rule[]`（仅本话题规则）、`changed`（对上级某条规则文字的覆盖）和 `hidden`（本话题停用的上级规则）。每条 `Rule` 只含 `id`、`text`、`changedAt`，是一行完整的话；读旧数据时把残留的 `mode` 就地拼成「执行前确认：…」或「直接执行：…」，下次保存写回新格式。
@@ -181,11 +197,17 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 - **Routine（定时）**：cron 表达式或具体时间（`croner` 库），带 `groupId`（群综合或群话题）、`topicId`（助手话题）和 `pausedBy?: "topicClosed"`（见下文“定时”）。定时任务保存「要做的事」是谁写的（`instructionBy`：`"user"` 或助手 id）；到点时区分标明。
 - **Draft（新助手草稿）**：提议创建助手时生成，可带 `cwd` 与 `topics?: boolean`（建成多话题助手）。点"创建"才真正建助手，在新助手对话开头写一行"X月X日 由 X 创建"。
 
-## 应用（`apps.ts`、`apps-serve.ts`、`apps-tools.ts`）
+## 应用（`apps.ts`、`app-env.ts`、`app-cards.ts`、`search-market-apps.ts`、`apps-serve.ts`、`apps-tools.ts`）
 
 应用是 Hob 一直替用户跑着的程序，带网页或不带：退出了会重新拉起，Hob 重启后接着跑，用户看得到它的状态和输出，出错停下时助手会收到消息。它常常是从助手替用户办的长期的事里长出来的：用户把一件事长期交给助手，要办好它，助手不在对话里时也得有程序在跑，这个程序就做成应用；之后用户的想法变了、要添新能力，就在它上面接着改。它和定时任务的分别在于谁干活：定时任务到点叫醒助手，每次由助手判断；应用是程序自己一直干，遇到它定不了的事才用 `$handoff` 交给助手。只为手上这一步服务的进程照常在命令里跑，用完关掉。
 
-- **运行**：`AppHost`（`runtime.apps`）用 `bash -c <command>` 在应用目录里起进程，环境里有 `PORT`（Hob 分配的空闲端口，程序监听 `127.0.0.1:$PORT`）、`HOB_APP_DATA`（指向 `assistants/<id>/app-data/<应用 id>/`，第一次启动时自动建好，重启、更新、回滚和删除应用都不删它；已有应用不迁移，不读它也能照旧跑）、用户配置项同名环境变量（敏感值只存在 `secrets.json` 里，不进 `apps.json`、工具返回与日志，日志中自动脱敏），以及和定时检查脚本一样的工具桥（`HOB_TOOLS_URL` 加一个只属于这次运行的令牌）。输出保留最近 500 行。没有命令、只有 `index.html` 的静态网页，不起进程，由 Hob 直接提供目录里的文件。
+- **运行**：`AppHost`（`runtime.apps`）用 `bash -c <command>` 在应用目录里起进程，环境由单一权威模块 `app-env.ts`（`buildAppProcessEnv`）与市场 `setup` 统一装配：宿主机清洗基座（`scrubSubprocessEnv`）→ 网络代理层 → 用户配置层（`app.json` 声明配置默认值、非敏感 `AppRecord.config` + 敏感 `secrets.json` `app:<id>:config:<key>`、以及所有应用通用的自定义环境变量 `AppRecord.env` + 敏感 `app:<id>:env:<key>` 原样字符串）→ Hob 运行期变量（`HOB_APP_DATA`、`PORT` 以及工具桥 `HOB_TOOLS_URL`/`HOB_TOOLS_TOKEN`/`NODE_OPTIONS`）。系统保留与危险变量统一维护在 `shared/app-env.ts`（大小写不敏感匹配 `PORT`、`HOB_*`、`PI_*`、`LD_*`、`DYLD_*`、`PATH`/`BASH_ENV`/`SHELL`/`LESSOPEN`/`PAGER`/`EDITOR`/`VISUAL`、`NODE_OPTIONS`/`NODE_EXTRA_CA_CERTS`/`SSL_CERT_*`、`PYTHON*`/`PERL5*`/`RUBYOPT`/`LUA_INIT*`、`npm_config_*`/`GIT_*`、代理变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 及 `HOME`/`TMPDIR`/`XDG_*`），以 `resolveAppRuntimeEnv` 运行期装配出口的一次 `isAllowedAppEnvKey` 过滤为准，输入处调同一函数给出可读报错；敏感值按长度降序（`>= 4`，多行密钥每行 `>= 8`）脱敏为 `[已隐藏]`，不写入 `apps.json`，也不进入 `GET /api/apps/:id/config`、`AppSummary`、事件、工具返回、`$notify`/`$handoff` 转发消息或日志；删除应用时清理 `app:<id>:` 全前缀；发布导出前额外拦截源码中硬编码的当前应用敏感值字面量。**安全边界**：应用与 Hob 使用同一个系统用户运行，已安装的应用进程可以读取本机 `HOB_HOME` 里的文件（包括其他应用的密钥）；上述措施保证敏感值不进对话、不进模型上下文、不进日志，不提供应用进程之间的系统级隔离。输出保留最近 500 行。没有命令、只有 `index.html` 的静态网页，不起进程，由 Hob 直接提供目录里的文件。
+  - **环境变量管理与启动门禁**：提供受登录保护的 `GET/PUT /api/apps/:id/config`（应用详情页「环境变量」卡片：无缺项默认收起、缺必填或配置出错自动展开；运行中保存默认重启并等待带网页应用 `waitReady`，超时保留已保存配置返回 `restartError`；未运行时只保存不启动）。`AppHost.run` 顶部统一校验 `app.json` 声明的 `required: true` 项，缺项抛 `AppMissingConfigError`：`POST /start` 与 `/restart` 返回 `400`（`/restart` 先校验不杀原进程），`start_app` 登记为 `stopped` 并引导用 `update_app_env` / `request_app_secrets` 或在应用页「环境变量」补齐（不让在对话发密钥），`resume()` 与崩溃重试跳过不进循环，`show_app` 附带轻摘要（声明配置数、敏感已设数、缺项键名与自定义变量数）。市场详情页前置展示「所需配置」清单并在卡片仅存在必填项时轻提示 `需配置 N 项`；市场更新检查（`AppUpdate.missingConfig`）检出新版本新增或不兼容必填项，在更新弹窗补填；更新和回滚全程保留自定义环境变量，升级成功时清理新版本不再声明的敏感项（升级中途失败自动回滚时会恢复；之后用户手动回滚到旧版本不会恢复已清理的旧密钥，需重新填写）。
+  - **市场应用搜索与确认安装卡 / 环境变量工具三件套**（`search-market-apps.ts`、`app-cards.ts`）：
+    - `search_market_apps` 对所有助手开放（含未开 `exec` 的助手，引导改由具备权限的助手或在市场页安装），查官方与第三方源（自动 `sources.open()`）、标注官方/第三方、兼容性、已安装/可更新/同名冲突与 `app.json.config` 字段清单（不含敏感值）。
+    - `install_market_app` 只发系统安全卡（`CardRecord.appInstall`），不静默安装，参数拒绝 `sensitive: true` 与 `type: "file"` 键及保留环境变量名。发卡时对市场缓存目录树计算防 TOCTOU 快照（`computeAppDirSnapshot`：拒符号链接、单文件 >1MB、目录 >20MB，校验 `treeSha256`、`configDigest`、`version`、`run`、`setup`），该快照只在 `cards.json` 持久化并经 `publicCardRecord` 剥离不出端。用户点击「确认安装」后重新校验快照，有变动则拦截并作废卡片；用户填入的敏感值仅在内存中转写入 `secrets.json`，不写 `cards.json`、不进 `saveCardValues`（400 阻断）、不进事件总线与助手上下文（Router 走 `endTurn` + `deliverCardAnswer`，Worker 走 `waitForCard` + `resolveCardWait`，Worker 结束/取消时自动作废未决卡片）。网页端的 `POST /api/apps/install` 与 `POST /api/apps/:id/update` 复用同一份 `computeAppDirSnapshot`（通过 `appSnapshotDigest` 随目录项和 `AppUpdate` 下发摘要），提交时必须带上页面看到的版本与快照摘要，服务端核对不一致返回 `409` 并提示刷新页面。
+    - `show_app_env`（只读脱敏清单）、`update_app_env`（非敏感增量增删改，保护已有敏感项不被覆盖/删除；运行中默认自动重启、未运行不启动）、`request_app_secrets`（要求至少含 1 个敏感项才允许发系统安全配置卡 `CardRecord.appEnv`，提交后原地定格为 `••••••` 掩码，删除应用或 Worker 结束自动作废未决卡）。
+    - 应用脚本工具边界：`appScriptTools` 通过 `scriptToolList` 白名单只提供可脚本化的本机/插件工具加上 `$notify`、`$handoff`，不包含应用管理、市场、设置与填卡工具。
   - **别的语言怎么调工具**：node 跑的 JS 由 `script-tools-preload.mjs` 经 `NODE_OPTIONS` 注入 `tools` 全局对象（`tools.名字({ 参数 })`、`tools.$list()`）。别的语言写的程序不经过它，直接向 `HOB_TOOLS_URL` 发 POST：请求头 `Authorization: Bearer $HOB_TOOLS_TOKEN`，JSON 请求体 `{ name, args }`；成功时 `200` 和 `{ value }`，出错时非 2xx 和 `{ error }`。调的是同一批工具，包括 `$notify`、`$handoff`。`start_app` 的说明里写了这一句。
 - **提示词**（`prompt.ts`）：助手开着执行命令时，系统提示词里的 `APPS_PROMPT_LINES` 五段讲应用是什么、什么时候从替用户办的事里长成应用、和定时任务的分工、做好要自己试一遍、`access` 三档。其中「## 应用」一节（`appSection`）列这个会话能管的应用，范围和 `show_app` 不填参数时一样（`AppHost.manageable`：主助手列全部助手的，其余助手列自己的，归档助手的不列；同一个判断只写在这里）——每行名字、id、一句话说明、带网页或没有网页、运行中 / 已停止 / 出错，不写运行了多久这类一直在变的东西，免得提示词缓存老失效；一个应用都没有时不出这一节，超过 20 个只列最近的 20 个，末尾写一句其余的用 `show_app` 看。任务的系统提示词（`buildWorkerPrompt`）也带同一份。任务那边另有一句 `APPS_WORKER_LINE`：交回结果以后还要接着跑的程序用 `start_app` 做成应用，只为这次任务服务的进程照常在命令里跑、交回前关掉，做成应用的自己试一遍并在 report 里写名字、做什么和地址。
 - **守护**：进程退出就重启，2 秒、10 秒、60 秒退避（每次退出后等的时间）；10 分钟内第 4 次退出就停在「出错」，并以 `[hob-event]` 送到应用所在的会话（带最后 20 行输出）。`AppRecord.running` 记着用户想要它跑；关机杀掉子进程但不改这个意图。
@@ -196,8 +218,8 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 - **应用清单与市场应用**（`app-manifest.ts`、`app-market.ts`、`plugin-sources.ts`）：
   - **清单 `app.json`**：放在应用代码目录根上，包含 `id`（规则同 `APP_ID_RE`）、`version`（semver）、`name`、`description`、`icon`（可选相对路径，防止越界与符号链接）、`run`（纯静态网页且有 `index.html` 时可省）、`setup`（可选，安装和每次更新切换前在代码目录运行）、`web`、`autostart`、`config`（复用 `plugin-config.ts` 的 schema 与校验，敏感项存进 `secrets.json` 的 `app:<应用 id>:config:<键>`）、`minHobVersion`、`license`、`homepage`。
   - **来源与市场**：插件源的 `index.json` 除 `plugins` 外可带 `apps` 数组（`{ id, path, files }`，Git 仓库放在 `apps/<id>/`；只有 `plugins` 的旧索引照样能读）。插件页「市场」同时列出插件和应用并带「全部 / 插件 / 应用」筛选；应用安装前详情页展示全部清单命令与配置表单、照实标出是否为官方仓库，并显示固定的系统权限提醒。
-  - **安装布局与隔离**：同一个应用 id 在同一个助手下只能装一份，不同助手可各装一份（通过 `uniqueId` 分开路由与密钥，各有独立的 `app-code` 与 `app-data`）。安装时代码复制到 `assistants/<助手>/app-code/<应用 id>/<版本>/`，先跑 `setup`（失败停在「出错」并把输出记入应用日志），再建 `app-data/<应用 id>/`、登记 `apps.json`（含 `source: { sourceId, appId, version, ... }`）并按 `autostart` 与用户选择启动；第一次启动时在所属助手主对话落应用卡并经 `router.remember` 写入一条 `[hob-event]`。
-  - **更新与回滚**：`AppUpdateChecker` 随来源刷新比对版本号，有更高版本时在列表和详情页提示并推送 `app-updates` 事件（并在 `bootstrap` 返回），同时标出新版本的 `run` / `setup` 是否变化。更新时先把新版本复制到 `app-code/<id>/<新版本>/` 并跑 `setup`，成功后再停旧进程、切换目录并启动；若 `setup` 或启动失败，自动切回旧版本并拉起旧进程，数据目录全程不动。更新成功后仅保留上一个版本的代码目录，更早的删掉；详情页提供「回到上一个版本」并提示数据不会回退。
+  - **安装布局与隔离**：同一个应用 id 在同一个助手下只能装一份，不同助手可各装一份（通过 `uniqueId` 分开路由与密钥键名，各有独立的 `app-code` 与 `app-data`）。安装时代码复制到 `assistants/<助手>/app-code/<应用 id>/<版本>/`，先建 `app-data/<应用 id>/`、写入密钥并登记 `apps.json`（任一步落盘失败时回退已写密钥并清理代码目录，不留孤儿密钥），再跑 `setup`（失败停在「出错」并把输出记入应用日志），按 `autostart` 与用户选择启动；第一次启动时在所属助手主对话落应用卡并经 `router.remember` 写入一条 `[hob-event]`。
+  - **更新与回滚**：`AppUpdateChecker` 随来源刷新比对版本号与快照摘要，有更高版本时在列表和详情页提示并推送 `app-updates` 事件（并在 `bootstrap` 返回），同时标出新版本的 `run` / `setup` 是否变化。更新时先把新版本复制到 `app-code/<id>/<新版本>/` 并跑 `setup`，成功后再停旧进程、切换目录并启动；若 `setup` 或启动失败，自动切回旧版本并拉起旧进程，数据目录全程不动。更新成功后仅保留上一个版本的代码目录，更早的删掉，并清理新版本不再声明的敏感项；详情页提供「回到上一个版本」并提示数据不会回退，旧版本被清理掉的敏感项回退后需重新填写。
   - **助手改动标记**：`show_app` 对市场应用列出其来源和版本；助手若通过 `start_app` 改动了该应用的 `dir` 或 `command`，记录上标 `modified: true`，后续市场更新需用户确认会覆盖本地改动。
 - **发布应用到市场**（`app-publish.ts`、`secret-scan.ts`）：
   - **触发与目标源**：打开的应用详情页支持点击「发布到市场」或「发布新版本」（原生应用，或被助手改过的市场应用即 `!source || source.modified`）。弹窗只列出支持发布的 Git 来源（`PluginSourceView.git`），区分官方仓库（`official`：提示准备 PR）和用户自己的仓库；`POST /api/apps/:id/publish` 派发带 `Job.appPublish` 的后台任务到所属助手（带用户备注与目标源信息），任务提示词引导助手按《贡献应用指南》准备 `app.json`、`HOB_APP_DATA` 数据分离、自测并用新版本重启应用，再调 `submit_app_release`（仅 `appPublish` 任务挂载）。
@@ -208,7 +230,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
   - `GET /api/apps/:id/stats`（`AppStats`）：今天、最近 7 天、最近 30 天的访问次数、访问人数（按访客哈希跨天去重）、请求数和出错数，最近一次访问，最近 14 天每天的访问次数，7 天重启次数。
   - `AppSummary.visitsToday` 只在今天有访问时带，列表每行写「今天 N 次访问」；`show_app` 的返回里有一行数据（访问、人数、今天、请求、出错、最近一次访问、7 天重启）。运行了多久用 `since` 算，不另算在线占比。
 - **工具**（助手和任务开着执行命令时有）：`start_app`（新建或按新参数重启，第一次启动在对话里落一张 `app` 卡片；重启不发，返回里如实写没发；可选参数 `icon` 设图标，填预设的名字或一张图片的路径）、`stop_app`、`show_app`（`card: true` 时把这个应用的卡片发到当前对话，用来在别的对话里给用户看已有的应用）、`set_app_icon`（换已有应用的图标，不重启；会换掉用户在界面上选的）、`delete_app`。`icon` 的图片可以是应用目录里的相对路径，也可以是 `generate_image` 刚生成的那张（它的绝对路径，落在 `assistants/<id>/files/images/` 里才认，按真实路径检查、跑出去的不认），后者复制进应用数据。`start_app` 重启时不覆盖用户在界面上设过的图标。目录按 `validateWorkspaceCwd` 检查（不能是数据目录或它的上级）。`access` 换成 `key` 或 `public` 不直接改，发一张选择卡（`Approval.app` 记着要换成的档位），卡上写清给谁看（有访问密钥的人 / 任何拿到地址的人），用户选了才改；换回 `private` 不用确认。工具返回写现在谁能打开，`key` 时说带密钥的链接在 Hob 的应用页复制。
-- **应用发来的消息**：应用里 `tools.$notify(text)` 落一行提醒（前面标上应用名），`tools.$handoff(text)` 作为 `[hob-event]` 交给助手。同一句 10 分钟内只送一次，每个应用每小时最多 20 条，超了落一行说明。
+- **应用发来的消息**：应用里 `tools.$notify(text)` 落一行提醒（前面标上应用名），`tools.$handoff(text)` 作为 `[hob-event]` 交给助手。转发前先用当前应用的敏感配置值脱敏（同日志脱敏规则），同一句 10 分钟内只送一次，每个应用每小时最多 20 条，超了落一行说明。
 - **地址**（`config.json` 的 `apps`，环境变量 `HOB_APPS_PORT`（数字或 `off`）、`HOB_APPS_URL`、`HOB_APPS_SAME_ORIGIN=1` 优先）：
   - 默认独立端口：Hob 端口 + 1（`sameOrigin` 时应用走 Hob 自己的地址，`port` 不写就不开），`http://<打开 Hob 的主机名>:<端口>/<id>/`；
   - `apps.url` 固定地址：应用在它下面按 `/<id>/` 分；带 `{app}` 的（如 `https://{app}-apps.example.com`）每个应用一个子域名，id 从主机名第一段按模板前后缀取出；
@@ -296,7 +318,8 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 - 事件消息（任务结束、定时结果、别的助手回复、审批答案）以用户角色进入 Router 上下文，但前缀固定的标记 `[hob-event]`，**不渲染成用户气泡**。
 - 事件那一轮可以不说话：模型回 `NO_REPLY`（`shared/no-reply.ts`）的那一段整段不给用户看，卡片、文件、提示行照常。其余文字和用户那一轮一样边写边推：事件那一轮常常一边汇报一边接着派任务、跑命令，攒到这一轮结束才出，用户就只能看着「正在思考」干等。流式开头还可能是 `NO_REPLY` 的几个字先不推，确定不是再连同攒的一起推，这个词不会闪一下。单聊/助手话题刷新后由 `walk` 按同样的分界（事件到下一条用户消息）推导，群里在 `GroupManager.settle` 里判断。什么时候回 `NO_REPLY` 由提示词讲、模型判断；这个词本身任何一轮都不显示。
 - 对话按“同一次回复”分组：组内条目贴着，组间拉开。事件之后的第一条带 `lead`（由会话条目推导，实时推送的条目算法相同）；任务提问和文件先交给助手，助手决定如何呈现。
-- 出卡片的工具（`start_job` / `ask_user` / `send_card` / `message_assistant` / `message_group`）的工具结果带 `terminate: true`：pi 在一批工具结果全部 terminate 时停止本批之后的模型请求，所以出了交互卡片这一轮就结构上结束，模型不会再补一句“卡在上面了”。展示卡片的 `send_card` 不结束本轮；同一批里混了别的工具（如 `set_rule`）就不提前结束，这是 pi 的规则。`create_assistant` 出的助手卡不结束本轮：建好之后还要说一句建了什么。
+- 回复正文里的卡片写坏了（`server/src/card-repair.ts`）：一段回复写完时，卡片包把坏到用户看得出来的卡片标成 `degraded`（半截标签把卡片截断、字段按钮降成只读、组件原文露成了字；结尾漏 `</card>` 这类照原意显示的不算）。有的话这条回复带 `holdCards` 推出去（不落盘），界面把这几张画成还在写的样子；后台用这个助手的对话模型单独调一次（不进会话，用量算「对话」），只重写这几张，按原文位置换回去，前后的文字不动。换好后单聊和话题追加条目更新（`hob.item.update` 带 `text`），群里同一个 id 再写一行，然后照常建记录、推「等待你的操作」。重写只做一次，没修成就照宽松解析显示原文，写法问题照旧记给模型下一轮。用户按停或出错收尾的那一轮不修。界面上不出现修复的状态。
+- 出卡片的工具（`start_job` / `ask_user` / `message_assistant` / `message_group`）的工具结果带 `terminate: true`：pi 在一批工具结果全部 terminate 时停止本批之后的模型请求，所以出了交互卡片这一轮就结构上结束，模型不会再补一句“卡在上面了”；同一批里混了别的工具（如 `set_rule`）就不提前结束，这是 pi 的规则。回复正文里写出的问题卡或快捷提问同样在执行路径挡住同一条消息里的工具调用并结束本轮（纯展示卡和活卡片不受影响）；历史会话里由旧工具 `send_card` 落下的卡片记录照旧兼容显示。`create_assistant` 出的助手卡不结束本轮：建好之后还要说一句建了什么。
 - 所有助手的单聊和助手话题都有建助手、建群、查看助手、查看群、overview、转交助手和交给群的工具；主助手能管理其他助手、群和话题，普通助手只能用 update_assistant 改自己的名字、职责和详细职责。群会话工具名单保持现状。每次成功修改资料或群，按原有规则在对话和群里落提示。
 - Router 正在回复时你又发消息 → `steer`；Router 空闲时来事件 → 直接开新一轮；忙时来事件 → 排在 Hob 自己的队列里，等这一轮结束再送（不交给引擎的 `followUp` 队列：那样正文在入队时就定死了）。
   - 事件的正文和「现在」那一块在真正送进会话时才生成。任务的事件（结果、提问、超时提醒）带任务的轮次：送的时候任务已经进了下一轮，就只说一句「第 N 轮的结果已经被第 N+1 轮取代，现在：……」；同一个任务排着好几条，只送最新一条。群会话同理，正文在那一轮开始时才取。
@@ -323,11 +346,9 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
   - 进行中的群话题支持置顶（`PATCH /api/groups/:id { pinned }` 写/清 `pinnedAt`，已关闭的话题拒绝置顶；关闭或重开时清除 `pinnedAt`）。二级页进行中话题按置顶时间降序排前，其余按最近活跃排。
   - 关了的话题不能再发消息，能重新打开；关闭时暂停名下定时任务（见下文「定时」），关闭说明在话题卡上。群归档时话题一起搬进 `archive/groups/<gid>-<时间>/topics/`。话题不用归档，用关闭。
   - **话题配置覆盖层（`server/src/topic-config.ts`，群话题和助手话题共用）**：
-    - 技能、长期记忆、补充提示词、群成员与群主（或助手的身份、能力开关与知识库绑定）由上级共用；规则、模型偏好、群话题的回应方式（`replyMode`）和定时任务归话题自己，以「上级默认值 + 话题覆盖层」叠加生效。上级修改时，未覆盖的话题自动跟随，覆盖过的不受影响。
+    - 各属性的继承、锁定、合并与固定归属规则统一见上文「核心对象 → 归属树」；本模块负责「合并」类的规则合成与覆盖层读写（`patchOverrides` / `layerOverrides`），工作目录和回应方式的生效解析走 `server/src/ownership.ts`，模型走 `server/src/models.ts`。
     - **规则层（`rule-overrides.json` + `effectiveRules`）**：`RuleOverrides` 记 `own`（本话题新增）、`changed`（覆盖上级某条规则的文字）和 `hidden`（本话题停用的上级规则）。合成顺序为未停用的上级规则（应用 `changed`）在前、`own` 在后；上级已删除规则在 `changed`/`hidden` 中的孤儿记录读取时忽略、写入时清理。支持单条恢复跟随（`resetTopicRule` 移除 `changed`/`hidden`）。话题内调 `set_rule` / `remove_rule` 须传 `scope`（`"topic"` 写或停用话题层，`"group"` 或 `"assistant"` 写回或删自上级）；提问卡（`ask_user`）带 `always` 的选项记成「直接执行：…」写进提卡的那一层（话题内写话题层，综合写群层，单聊/主对话写助手层），若该层已有「执行前确认：…」或同文字规则则原地替换。系统提示词和任务提示词均使用当前会话合成后的规则。
-    - **模型层（`overrides.models` / `overrides.memberModels` + `server/src/models.ts`）**：群和群话题中每位成员不再区分对话模型和任务模型，统一用同一个模型。`Store.saveGroup` 写入时清理老字段 `conversation` / `work`，只写 `models.default` 与 `memberModels[*].model`。生效优先级：
-      - 群/群话题成员模型（六层，对话与任务共用，`groupModelPick`）：话题内该成员模型（`overrides.memberModels[aid].model`，`topicMember`）→ 群内该成员模型（`group.memberModels[aid].model`，`member`）→ 话题成员默认模型（`overrides.models.default`，`topic`）→ 群成员默认模型（`group.models.default`，`group`）→ 助手对话模型（`assistant.models.conversation`，`assistant`）→ 全局对话模型（`config.models.conversation`，`global`）；读取老数据时 `memberModels` 依次兜底 `model` → `work`，`models` 依次兜底 `default` → `conversation` → `work`。
-      - 助手话题模型（三层）：话题覆盖（`overrides.models[conversation|work]`）→ 助手自身模型 → 全局模型（`assistantTopicModelPick`）。各层传 `null` 删除对应覆盖键以恢复跟随。
+    - **模型层与老数据兼容（`overrides.models` / `overrides.memberModels` + `server/src/models.ts`）**：生效优先级见上文「核心对象 → 归属树」（`groupModelPick`、`groupDefaultModelPick`、`assistantTopicModelPick`、`assistantForPlace`；各层传 `null` 删除对应覆盖键以恢复跟随）。群和群话题中每位成员不再区分对话模型和任务模型，`Store.saveGroup` 写入时清理老字段 `conversation` / `work`，只写 `models.default` 与 `memberModels[*].model`；读取老数据时 `memberModels` 依次兜底 `model` → `work`，`models` 依次兜底 `default` → `conversation` → `work`。
     - **不固化继承值与老数据迁移**：`Store.saveGroup` 存群话题时只写话题自身字段与 `overrides` 原值，绝不把读视图里叠出的继承 `replyMode`/`models`/`memberModels` 固化回文件，因此改话题名、置顶或开关话题不会产生多余覆盖。启动时 `Store.migrateTopicOverrides()` 为尚无 `overrides` 键的旧群话题做一次幂等迁移（顶层 `replyMode` 与父群不同才迁入 `overrides.replyMode`，相同或缺失写 `{}` 并移除顶层 `replyMode`）。
   - **助手或助手话题交来的话题**：任何助手用 `message_group` 在群里开话题交给群主，话题上记着 `handover`（谁交的、什么时候；若从助手话题发起还记 `fromTopicId`）。转进去的第一条是交接说明和附带文件，`forwardedFrom` 记着来源，界面上方标明转来出处；给群主的交接事件和空结论报错都写明实际交接助手的名字。话题进行中，若非群主成员在非全员回应、非用户单独点名该成员的波次里正常发言结束且话题无未结任务、待答提问或其他忙碌成员，代码向群主送一条写事实的事件（「群成员已结束这一轮发言。」），由群主自行判断继续处理、关闭话题或回 `NO_REPLY`（用户叫停、成员仅回 `NO_REPLY`、成员本轮报错或已触发 `MAX_WAVE_TURNS` 停下时不触发）。交来的话题关的时候要写结论（`close_topic` 没写报错），关了会把结论与当时本话题已交付的文件、已完成图片和已完成任务产物（经 `checkSensitivePath` 过滤并按路径去重，排除失败/已停止任务与关闭后新增文件）一起写入 `handover.result` / `resultFiles` 并送回发起方原会话（若原助手话题已关闭则先自动重开；视觉模型图片内联走 `safeImageFiles`）：写了结论的带结论，用户在界面上没写结论关的说明这一点。先记下要送的话与文件快照再送，结论落入目标会话后记下 `deliveredAt`，重启补送没送到的同一批结论和文件；同一次关闭按 `(handoverTopicId, handoverAt)` 去重只送一次，通过 `message_group` 填 `topic` 再次转入并关闭时因刷新 `handover.at` 会送回新一次结论。
 - **待办（所有会话通用）**：每个会话（单聊、群的综合、每个话题）一份待办，`TodoItem { text, status }`，`status` 只有 `todo`、`doing`、`done`。存在单聊的 `assistants/<id>/todos.json` 和群（综合、话题）的 `groups/<gid>/todos.json`。待办只归助手，任务没有：交给后台任务的一步就是助手那份里的一项。只有模型调 `update_todos` 改，每次传完整的一份整份替换，同一份谁后写以谁为准；不跟任务状态联动、不自动开任务。
@@ -337,7 +358,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
   - **界面只显示进度**：会话输入框上方一条（正在做的那项、`k/n`、细进度条，点开只读清单），左栏话题行一个 `k/n` 小标签。老数据里时间线那些 `kind: "todos"` 条目不再显示。以前的 `projects/` 老文件不读也不删，时间线里老的 `kind: "project"` 条目不显示。
 - **话题的接口**：`GET /api/groups` 返回群和话题（话题带 `parentId`、`overrides`、`pinnedAt` 和 `todos`）；`GET /api/groups/:id/profile` 返回合成规则、`hiddenRules`、`replyMode` 来源、群/话题默认模型与各成员生效模型；`POST /api/groups/:gid/topics {title, cwd?}` 开话题；`POST /api/groups/:tid/close {note?}` 关闭；`POST /api/groups/:tid/reopen` 重新打开；关闭后 `POST /api/groups/:tid/messages` 回 400。`POST /api/groups` 和 `PATCH /api/groups/:id` 忽略传入的旧 `workflow` 字段并保留文件原值；群话题支持改名、`pinned`、`replyMode`、`models` 和 `{ rule }`（写话题覆盖层），成员/群主/职责随父群不可单独改。
 - **每个成员一份群会话**：会话键是 `<assistantId>@<gid>`（话题是 `@<tid>`），单聊还是 `assistantId`。文件分别落在 `groups/<gid>/members/<aid>.jsonl` 和 `assistants/<aid>/router.jsonl`，上下文互不搅扰。群会话的工具包括做事和沟通用的工具，以及管理本群规则、定时和技能的工具；主助手在群里还可管理助手、群和话题，改其他助手的规则、定时和技能在单聊里做。展示页面按助手存，进群要另做，先不给（`show_page`）。系统提示词把「一对一」那段换成群里的规矩，群主在综合里能开话题、多一段开话题的说明。话题会话在群那段后面接一句「这里是群「…」的话题「…」」，群名写所属的群。云桌面一个助手只有一个屏幕，单聊和它的群会话共用一个。
-- **卡片和结果都留在群里**：`start_job`、`ask_user`、`send_card`、`send_file`、`generate_image` 的卡片进群的时间线（发言人是这个成员），任务卡、提问卡和助手卡带 `groupId`；插件卡也记录调起它的成员。任务结果、任务提问、超时提醒、沉淀结果作为事件送进派它的成员在这个群里的会话，由它在群里说，回复里 @ 了别人照常接力。审批答案和助手卡答案也回到群会话。群归档了、或者成员已经被移出，卡片和事件落回单聊，不报错。群里派的任务带的是这一轮的来由（见下面「交接」）。
+- **卡片和结果都留在群里**：`start_job`、`ask_user`、`send_file`、`generate_image` 以及回复正文里写出的交互卡片进群的时间线（发言人是这个成员），任务卡、提问卡和助手卡带 `groupId`（历史 `send_card` 记录照旧兼容）；插件卡也记录调起它的成员。任务结果、任务提问、超时提醒、沉淀结果作为事件送进派它的成员在这个群里的会话，由它在群里说，回复里 @ 了别人照常接力。审批答案和助手卡答案也回到群会话。群归档了、或者成员已经被移出，卡片和事件落回单聊，不报错。群里派的任务带的是这一轮的来由（见下面「交接」）。
 - **谁说话由代码定**：用户的消息 @ 了谁、引用谁的消息，就轮到谁；都没有就轮到群主（`replyMode === "all"` 时其余成员随后按顺序回应）。用户发新消息时，只把本次收件人（点名/引用的成员、默认群主，或全员模式无点名时的全部成员）在这个群里挂着的待答 Router 问题卡标为 `expired`，其他成员仍在等用户答复的问题卡不受影响。成员的回复里 @ 了别的成员，接着轮到他们（被 @ 的本人不算）。没轮到的成员不调模型。同一成员同时被叫两次就排队；排到时它上次之后已经没有新条目（前面那一轮已经带上了要给的），这一轮就不跑、不调模型。一条用户消息引出的助手回合超过 20 个就停，时间线里留一行「群里接力太多次，先停在这里」，并给群主发一个事件。事件送进群会话时也算新的一串回合。
 - **用户中途说话插进正在跑的那一轮**：轮到的成员在这个群里正说着（它的群会话在流式），新条目用 `steer` 插进那一轮，不另排一轮；会话刚好跑完（不在流式）就照原来的路子排队。事件那一轮的输入先列它还没见过的群条目、再写 `[hob-event]`，排队期间用户说的话这一轮就看得到。
 - **一轮的输入**：这个群时间线里它上次说完以后的条目，按「名字：内容」一行行列出，最后是叫到它的那条；卡片写成一句事实，其中成员发的 `file` 带文件路径，`image` 按状态写明路径、生成中或失败及错误原因，且与用户附件一并作为本轮附件传给后续成员（图片按模型视觉能力和文件安全边界内联）。给到哪一条记在 `state.json` 的 `seen`（只调了工具没说话的回合也不重复给）。单聊那套转交接管和「过期待答提问」不跑（那是单聊的）。
@@ -368,7 +389,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 
 - 每个 local Job 一个独立 pi 会话，cwd 默认 `HOB_HOME/assistants/<助手id>/jobs/<jobId>/work`（启动时建好；`start_job` 显式给了 cwd 才用给的）。产出文件约定放在这个目录，读可以读任何地方；工作目录是约定，不是强制边界，v1 不拦截命令和文件写入。要给用户看的文件用 `report` 的 files 交回（落盘后 `/api/files` 能读）。
-- 工具：任务没有展示页面工具，结果写成 report 的 Markdown，必要的产物文件放进 files，怎么展示给用户由助手决定；启用联网搜索时有 `web_search`、`web_fetch`；pi 内置 `read, bash, edit, write, grep, find, ls`（内置工具自带截断并把完整输出写进临时文件 = Spill），加 Hob 的 `report(outcome, result, files?)`、`ask_user(title, detail?, options[])`（阻塞等助手回复，助手自行回答或询问用户后用 `reply_job` 回复）；云桌面开启时还有整屏 `desktop_screenshot` 和 `desktop_action`；主助手的任务（定时就是它）另有只读的 `overview(sinceHours = 24)`，用来写早报/汇总；配了图像生成且该助手开着图像生成时再加 `generate_image(prompt, size?, refs?)`（见下文“图像生成”）。
+- 工具：任务没有展示页面工具，结果写成 report 的 Markdown，必要的产物文件放进 files，怎么展示给用户由助手决定；启用联网搜索时有 `web_search`、`web_fetch`；pi 内置 `read, bash, edit, write, grep, find, ls`（内置工具自带截断并把完整输出写进临时文件 = Spill），加 Hob 的 `report(outcome, result, files?)`、`ask_user(title, detail?, options[])`（阻塞等助手回复，助手自行回答或询问用户后用 `reply_job` 回复）；云桌面开启时提供 `desktop_files`、`desktop_screen`（回顾态除外）与登录交接工具，开启执行能力（`abilities.exec`）时另提供 `desktop_window`、`desktop_screenshot`、`desktop_action`、`desktop_exec`、`desktop_app`；主助手的任务（定时就是它）另有只读的 `overview(sinceHours = 24)`，用来写早报/汇总；配了图像生成且该助手开着图像生成时再加 `generate_image(prompt, size?, refs?)`（见下文“图像生成”）。
 - 系统提示词：任务身份和目录、交付与如实报告、用户信息、当前会话生效的规则（全局规则 + 所属群/群话题或助手/助手话题合成后的规则）、记忆；确认事项通过 `ask_user` 询问，结果通过 `report` 提交。
 - 模型：按任务所属 `Place` 经 `assistantForPlace` 解析生效的模型（群话题走六层统一解析、助手话题走三层任务模型，没选则退到默认模型，还没有就用模型列表里第一个可用的，思考 `high`）。群里的 `start_job` 能指派成员，各成员不填时用的模型不同，所以模型参数说明逐个列出每位成员在这里生效的模型和思考档（单聊只有自己，照旧在可选模型里标「（默认）」）；派给成员后的工具结果写明实际用的模型，以及它是指定的还是该成员的模型。
 - 并发：同时最多 `settings.work.maxJobs`（默认 2）个任务，多的排队（状态 `queued`），改设置立即生效。
@@ -439,11 +460,11 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 - **适配器架构（`MemoryProviderAdapter` + `MemoryRegistry` / `MemoryManager`）**：
   - 后端在 `server/src/memory/` 定义统一适配器接口（`types.ts`）、共享远程安全原语（`http-utils.ts`：公网禁明文 HTTP、禁 3xx 重定向跟随、防符号链接 0700/0600 原子写）、进程级注册表 `MemoryRegistry` 与运行时管理器 `MemoryManager`（`registry.ts`，挂载在 `runtime.memory`）。
-  - 内置 4 个适配器（`server/src/memory/providers/{off,local,kioku,lore}.ts`）：**本地记忆**（`pi-memory` 0.4.2）、**Kioku**（原生 HTTP/MCP 集成，零外部依赖）、**Lore**（捆绑 Lore 的 pi 插件正式版）、**关闭**。核心引擎（`boot.ts`、`pi.ts`、`prompt.ts`、`router.ts`、`groups.ts`、`jobs.ts`、`router-activity.ts`、`transcript.ts`、`skills.ts`、`http.ts`）零提供者字面量硬编码，全部经 `MemoryRegistry` / `MemoryManager` 调度：环境隔离、扩展加载、工具放行与分类（`JobStep.toolCategory: "memory"`）、提示词段落、会话生命周期钩子（`onSessionOpen` / `getCustomTools` / `onBeforeTurn` / `onTurnEnd` / `onSessionCompacted` / `close`）及自注册 HTTP 路由均由适配器自描述。
+  - 内置 4 个适配器（`server/src/memory/providers/{off,local,kioku,lore}.ts`）：**本地记忆**（`@tea-agent/pi-agent-memory`）、**Kioku**（原生 HTTP/MCP 集成，零外部依赖）、**Lore**（捆绑 Lore 的 pi 插件正式版）、**关闭**。核心引擎（`boot.ts`、`pi.ts`、`prompt.ts`、`router.ts`、`groups.ts`、`jobs.ts`、`router-activity.ts`、`transcript.ts`、`skills.ts`、`http.ts`）零提供者字面量硬编码，全部经 `MemoryRegistry` / `MemoryManager` 调度：环境隔离、扩展加载、工具放行与分类（`JobStep.toolCategory: "memory"`）、提示词段落、会话生命周期钩子（`onSessionOpen` / `getCustomTools` / `onBeforeTurn` / `onTurnEnd` / `onSessionCompacted` / `close`）及自注册 HTTP 路由均由适配器自描述。
   - 前端在 `web/src/components/memory/registry.ts` 维护对称的 `MEMORY_PROVIDER_PANELS` 注册表（`local` / `lore` / `kioku` / `off`，支持可选 `renderStatusExtra` 状态行扩展钩子），`Settings.tsx` 的 `MemorySection` 仅为 provider 无关薄外壳、`SkillsSection` 仅消费 `/api/skills` 返回的 `loreActive`/`loreError`；新增提供者时后端新增适配器、前端新增 Panel 并在注册表登记 1 行即可。
 - **插件隔离与加载**：
-  - `pi-memory` 在 `package.json` 钉死版本；Lore 插件放在 `vendor/lore-pi-extension/`（用 `npm run update-lore -- <版本号>` 升级）。本地记忆与 Lore 扩展**绝不同时加载**（加载时断言）；Kioku 不加载外部扩展，而是由 `KiokuMemoryAdapter.getCustomTools` 注入无状态 `kioku_*` 工具（直连 `POST /v1/mcp`，支持 JSON / SSE 载荷）。
-  - `PiHost` 通过 `DefaultResourceLoader` 只挂当前适配器的扩展入口（`noExtensions: true`）；本地记忆强制 `PI_MEMORY_EXIT_SUMMARY=0` 并过滤 `memory_search`，数据落在 `HOB_HOME/system/memory`。
+  - `@tea-agent/pi-agent-memory` 在 `package.json` 中按精确版本锁定（与其余捆绑 Pi 扩展一致，并显式声明其 peer 依赖 `@sinclair/typebox`）；Lore 插件放在 `vendor/lore-pi-extension/`（用 `npm run update-lore -- <版本号>` 升级）。本地记忆与 Lore 扩展**绝不同时加载**（加载时断言）；Kioku 不加载外部扩展，而是由 `KiokuMemoryAdapter.getCustomTools` 注入无状态 `kioku_*` 工具（直连 `POST /v1/mcp`，支持 JSON / SSE 载荷）。
+  - `PiHost` 通过 `DefaultResourceLoader` 只挂当前适配器的扩展入口（`noExtensions: true`）；本地记忆数据落在 `HOB_HOME/system/memory`（`PI_MEMORY_DIR`），并强制锁定为纯本地模式：`PI_MEMORY_BACKEND=local`、`PI_MEMORY_RECALL_INJECT=user`（仅将静态核心放入系统提示词，每轮动态召回与近期日志注入尾部用户上下文，保证多轮系统提示词字节稳定不破坏缓存）、`PI_MEMORY_WATCH=0`（避免长驻进程泄漏 `fs.watch` 与定时器）、`PI_MEMORY_AUTO_CAPTURE=0` 与 `PI_MEMORY_AUTO_DREAM=0`（关闭后台自动沉淀、预压缩拦截与 Dream 计划落盘，由助手按需显式调用工具写入）、`PI_MEMORY_IMPORT_LEGACY=1`（首次加载幂等迁移旧 `pi-memory` 格式并按原始字节备份 `MEMORY.pi-memory.bak`，失败不阻断）；同时显式清洗并中和 `PI_MEMORY_EMBEDDING_*`、`PI_MEMORY_CAPTURE_EXTRACTOR_*`、`MEM0_*` 环境变量及 `settings.json` 覆盖项，确保绝不触发外呼 HTTP。在未配置外部向量端点的纯本地模式下，`memory_search` 使用内置 **SQLite FTS5 关键词检索**（无 `node:sqlite` 时自动降级为文件扫描检索）。
 - **缺省解析与 fail-closed**：
   - 用户未显式选择提供者（`providerExplicit === false`）时按优先级自动解析：部署环境变量接管的 Kioku > 已配置的 Lore > 已配置的 Kioku > 本地记忆（避免隐式 Lore 老用户在试用配置 Kioku 时被静默切走）；选过就按 `settings.json` 顶层的 `memory.provider`。
   - 选 Kioku 或 Lore 但连接未配好 → 接口 400（fail-closed），**绝不静默回退到本地记忆**；连不上也不回退，测试连接原样返回原因。
@@ -451,7 +472,7 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
   - **配置来源与安全**：支持部署环境变量接管（同时设置 `HOB_KIOKU_URL` 与 `HOB_KIOKU_API_KEY` 或 `HOB_KIOKU_API_KEY_FILE`，此时前端设置卡呈只读态且写接口拒绝覆盖）与 UI 配置（`HOB_HOME/system/kioku/config.json`，0700/0600 原子写、禁符号链接、API Key 只写不读回，换地址清空旧 Key）。
   - **浏览器设备码授权**：Hob 服务端代理 `/v1/device/authorize` 与 `/v1/device/token`，`deviceCode` 与签发的明文 API Key 全程停留在服务端落盘并刷新 `/v1/whoami`，永不发给浏览器；前端复用共享组件 `DeviceCodeLoginCard`（`web/src/components/DeviceCodeCard.tsx`）。
   - **提示词缓存友好生命周期**：`onSessionOpen` 拉取 `/v1/boot` 后严格拆分稳态 `stablePrompt`（仅 `entries` + `omittedItems`，无动态时间戳）进系统提示词、近期 `episodes` 仅作为非 Worker 会话首轮 `initialContext` 注入；`onBeforeTurn` 调 `prompt.submit` 召回（短超时、失败静默降级、跳过无信号寒暄）；`onTurnEnd` 按 `sessionId` 串行上报，写操作或会话压缩后自动失效 Boot 缓存；按 `/v1/whoami` 返回的 `canWrite` / `canResolveCredentials` 裁剪工具与引导。
-  - **本地记忆迁入**：仅读取 `HOB_HOME/system/memory/MEMORY.md`，经 `kioku_create` 幂等迁入 Kioku，已迁条目哈希记录在 `system/kioku/migrated-local.json`，原本地目录永久只读保留，随时可切回。
+  - **本地记忆迁入**：仅读取 `HOB_HOME/system/memory/MEMORY.md`，经 `parseLocalMemoryEntries` 兼容旧时间戳格式与 `@tea-agent/pi-agent-memory` 新格式（按列表项拆条、剥离 `<!-- m:... -->` / `<!-- c:... -->` 元数据、排除 `status=superseded` 条目），再经 `kioku_create` 幂等迁入 Kioku；已迁条目 SHA-256 哈希记录在 `system/kioku/migrated-local.json`，原本地目录永久只读保留，随时可切回（单行旧条目经 legacy-import 转为列表项后剥离前缀与元数据可继续命中原哈希；多行旧条目若在 legacy-import 中被拆为多条列表项，其逐条哈希将不同于旧多行块哈希）。
 - **Lore 连接与远程技能**：
   - 只读写 `HOB_HOME/system/lore/config.json`（0600、原子写、保留不认识的键），Token 只写不读；Lore 适配器声明 `skillsCapability`，仅当其激活时 `/api/skills` 才发现并展示 Lore 远程技能。
 - **切换生效与界面展示**：
@@ -565,11 +586,12 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 用户主动点才导入；只读来源文件，绝不写回、不改它们的权限和时间戳。任何接口都不返回 Key / Token 明文。来源目录是启动时记下的 `HOB_LOCAL_PI_DIR` / `HOB_LOCAL_KIOKU_CONFIG_DIR` / `HOB_LOCAL_LORE_HOME`。
 
-- **服务商**（`server/src/imports.ts`）：读 `HOB_LOCAL_PI_DIR/models.json` 和 `auth.json`。
-  - `models.json` 的 `providers.<id>` → 兼容接口：回显示名用 id；模型里 `id / name / input / reasoning / contextWindow / maxTokens` 映射成设置的字段，`thinkingLevelMap` 进 Hob 的自定义思考档（`settings.models.thinking[<ref>]`），其它字段（`compat`、`cost`、模型级 `api`…）原样进模型的 `extra`；服务商级的 `compat`、`headers`、`authHeader` 等进 `CustomProviderSettings.extra`，注册进引擎时原样透传（模型级同名字段优先，和引擎的规则一致）。界面不编辑 extra。
-  - Key：字面值直接用；值是环境变量引用（`$NAME` / `${NAME}`）时取变量值，变量不存在就不带 Key；`!` 开头的是命令，**不执行**，导入时不带 Key。
-  - `auth.json` 里 `type: "api_key"` 的条目 → 内置服务商（引擎认识这个 id 才列出）；`oauth` 的列出来但不可选。
-  - 同一 id 只列一次（models.json 先）；导入同 id 覆盖，Key 写进 `secrets.json` 的 `provider:<id>`，然后套进引擎。
+- **服务商**（`server/src/imports.ts`）：仅在用户主动预览或提交时只读扫描 `HOB_LOCAL_PI_DIR/models.json` 和 `auth.json`（按非阻塞文件句柄 + 祖先链核验限量 256 KiB 读取，拒绝符号链接、非普通文件、不可信可写目录及与 `HOB_HOME` 备份/恢复范围重叠的路径），**在 Hob 保存一份独立副本，不持续同步，也不写回本机 pi**。预览生成短期一次性 `previewId`（绑定设置版本、两份来源文件指纹、目标地址、凭据类别、环境变量与覆盖范围）；提交时若来源变化、损坏或授权变量缺失则整批拒绝并提示重新扫描。
+  - **严格分区与目标绑定**：内置、插件（静态保留 `plugin-` 前缀与 `claude-bridge`）与自定义服务商 ID 严格隔离；`models.json` 中与内置/插件同名的条目禁止作为兼容接口导入或覆盖内置凭据。已存秘密（API Key、请求头、OAuth）要求与 `providerId`、类别、凭据类型（`credKind`）、持久代际（`generation`）、规范化目标源及租户路径、主协议与完整模型级路由精确绑定；无论该 ID 是否仍在设置中，未携带新授权的 PUT 绝不给无有效绑定的孤儿秘密补签；通过 `update_settings` 修改当前默认对话服务商的目标、协议、任一模型路由或清密且未提供新授权时，在任何网络探测前直接拒绝，真实请求边界同时按模型目标、协议与代际二次复核。
+  - `models.json` 的 `providers.<id>` → 兼容接口：公开配置按 SDK 支持的字段白名单投影（`compat`、`authHeader`、采样参数、模型级 `api` / `cost` 等），**所有请求头（服务商级与模型级）默认按秘密写入 `secrets.json`**，不落入 `settings.json` 与前端 DTO；模型级 `apiKey` 不落公开配置；`baseUrl` 仅放行明确白名单查询参数，拒绝凭据/未知查询参数及跨源模型级 `baseUrl`，非本地 HTTP 携密导入须显式确认；按适配器传输能力分流（受控内置 Bedrock 显式 Bearer 走原生 AWS handler、Vertex 拒绝占位 ADC 回退、Azure 固定明确端点，不支持安全自定义端点的协议在配置/探测/导入前拒绝），其余支持 `fetch` 的适配器与发现请求逐跳复核首跳与重定向目标（严格按 Fetch 规范处理 301/302/303/307/308 与 304，拒绝跨域、租户漂移与 HTTPS 降级）；注册进引擎时字面量值与读取/转义词法一致（合法前导 `!` 字面量如 `$!x` 正常保留，拒绝 `!command` 输入）。
+  - **Key 与环境变量**：字面值直接用；`!` 开头的命令型配置在导入、PUT、设置工具与无绑定恢复路径统一禁用；`$NAME` / `${NAME}` 预览阶段仅返回引用类型与变量名，**默认不读取宿主 `process.env`**；启动时被 `boot.ts` 隔离清理的 10 个常用服务商环境变量不纳入导入白名单并提示手动填写，仅其余白名单内变量且经用户逐项明确同意时才在提交阶段取值（若授权变量缺失则整批报错，不静默降级或改用其他凭据）。
+  - **OAuth 准入、生命周期与风险**：`auth.json` 里 `type: "api_key"` 正常导入（内置 OAuth-only 服务商如 `google-ai-ultra`、`openai-codex` 拒绝 API Key，且拦截 SDK 可识别的伪装成 API Key 的订阅 OAuth 令牌如 `sk-ant-oat*`，启动时清理受管服务商的隐式订阅 OAuth/ADC/Azure/Bedrock 环境变量回退，保留正规 `anthropic` API Key 与自定义 Key）；`type: "oauth"` 受统一准入策略约束——硬阻断 `google-ai-ultra` 与 `anthropic` 订阅 OAuth，其余 6 家订阅 OAuth（`openai`、`openai-codex`、`github-copilot`、`kimi-coding`、`meta`、`xai`）默认关闭、须白名单逐家开放；`openrouter`（静态凭据，单列哨兵有效期）与 `radius`（企业网关）独立管理。纯自定义 OAuth 无法在 Hob 自动刷新，仅保存必要字段并清空 `refresh`，在距到期 5 分钟起即停止可用并从模型目录隐藏；可刷新内置 OAuth 使用时**会尝试刷新**（校验适配器必要字段，如 `openai` 的 `clientId`，缺失时按内置缺字段提示而不误标自定义），Hob 与本机 `pi` 同时使用同一登录时一方刷新令牌可能使另一方失效，失效后需在本机 `pi` 重新登录并重新导入。
+  - **串行提交、统一上限与恢复校验**：`put`、`remove`、导入及外部 `apply()` 纳入同一 `mutationChain` 串行队列并受关机闸门约束，引擎顶层 `runtime.refresh` 与底层 `models.refresh` 各自独立串行；`system/engine` 目录强制 `0700`，`auth.json` 与 `secrets.json` 均采用 `0600` 独占随机临时文件 + `fchmod`/`fsync` 先于 `rename` 的原子写，`auth.json` 全路径统一 256 KiB 写前/写后 UTF-8 上限并采用 CAS 版本保护（写前登记受影响项、回滚异常或 CAS 未命中时保留并发轮换令牌并隔离旧绑定、绝不吞异常）。未加密备份默认排除 `system/engine/auth.json`、`system/secrets.json` 及恢复临时文件，全部备份均排除派生 `system/engine/models.json` 与临时残留（加密备份包含设置时可能含凭据，旧快照中令牌可能已失效）；恢复在暂存与应用前均校验排除标志（缺可信加密标记按保守排除）、目录与普通文件类型、权限、最终序列化上限、schema、分区、准入与绑定一致性：违反排除规则、符号链接/非目录、损坏/超限或未知/冲突服务商整批拒绝且保证本机原文件字节不变，通过校验后清洗未准入 OAuth、伪装令牌与无绑定命令型条目（保留已有效绑定的解码前导 `!` 字面量），并收紧 `system/engine` `0700` 与 `auth.json`/`secrets.json` `0600`；仅恢复设置时保留本机凭据但移除已删除或不匹配服务商的旧绑定。
 - **Kioku 配置**：读 `HOB_LOCAL_KIOKU_CONFIG_DIR`（默认 `~/.config/kioku`）中的 profile 配置（接口仅列 profile 名、地址与 `keyPresent`，不带明文 Key），导入所选 profile 写入 `HOB_HOME/system/kioku/config.json`，来源文件不动。
 - **Lore 连接**：读 `HOB_LOCAL_LORE_HOME/config.json` 的 `base_url` / `api_token`，写进 `HOB_HOME/system/lore/config.json`（和保存 Lore 连接同一条路径），来源文件不动。
 
@@ -666,11 +688,17 @@ Hob 是常驻助手。你只跟助手说话；几步就能完成的事助手自�
 
 ## 填写登录
 
-Hob 首次启动会安装自带的「密码库」插件，默认对所有助手开启，不需要账号。密码库把登录记录写入 `HOB_HOME/plugin-data/vault/vault.json`，用同目录随机生成的 32 字节 `vault.key` 以 AES-256-GCM 加密，两个文件都是 0600 并原子写入；条目里的备注和密码一起加密存着。`system/seeded.json` 记下只安装一次，用户停用或卸载后不会自动补回。Bitwarden 等外部插件可以同时启用，Hob 按同一凭据协议分别查找。密码库的 `save_login` 卡片有「备注」（多行，选填，助手可以预填这个账号用来做什么），`list_logins` 只把登录概况交给助手、不出卡片，也不返回备注，`credentials_secret` 返回 `notes`。
+Hob 首次启动会安装自带的「密码库」插件，默认对所有助手开启，不需要账号。密码库把登录记录写入 `HOB_HOME/plugin-data/vault/vault.json`，用同目录随机生成的 32 字节 `vault.key` 以 AES-256-GCM 加密，两个文件都是 0600 并原子写入；条目里的备注、两步验证密钥和密码一起加密存着，通行密钥也存在登录条目的 `fido2Credentials` 里、和密码一起加密。`system/seeded.json` 记下只安装一次，用户停用或卸载后不会自动补回。Bitwarden 等外部插件可以同时启用，Hob 按同一凭据协议分别查找。密码库的 `save_login` 卡片有「备注」（多行，选填，助手可以预填这个账号用来做什么），`list_logins` 只把登录概况交给助手、不出卡片，也不返回备注，`credentials_secret` 返回 `notes`。
 
 所有声明 `list` 角色的凭据提供者都会在插件详情页显示登录列表。列表只通过 app-only 的 `list` 角色读取概况；密码显示、复制、编辑、删除和 CSV 导入分别调用 `secret`、`save`、`delete`，密码只在这一次请求和界面内存中经过，不写入 Hob 文件、事件、日志或会话。详情页支持 Bitwarden、Chrome 和 1Password 的 CSV 表头（备注列认 `notes`、`Notes`、`note`），文件只在浏览器内存里解析，重复的名称、用户名和网址会跳过。编辑登录时备注从 `secret` 取，和密码一样只在这一次请求和界面内存里经过。
 
-密码管理插件可以在 MCP 工具的 `_meta["hob/credentials"]` 上声明 `list`、`secret`、`generate`、`save` 四个角色；这些工具同时带 `_meta.ui.visibility: ["app"]`，不进入助手和任务的模型工具列表。Hob 按角色调用它们，`list` 只拿登录概况，`secret` 只在一次填写操作中拿账号、密码、备注和可选的当前两步验证码，`delete` 是只给界面用的 app-only 角色；模型只看到插件提供的 `list_logins` 和 `save_login`。凭据协议里 `save` 接受可选的 `notes`（不传就保留原来的），`secret` 可以返回 `notes`，`list` **不返回备注**：用户常把恢复码、密保答案写在备注里，模型和列表都看不到。`list` 返回的每条登录的 `uris` 既可以是纯字符串（兼容老插件和自带密码库），也可以是 `{ uri, match }`，其中 `match` 沿用 Bitwarden 取值：`0` 基础域名、`1` 主机（主机名加端口）、`2` 开始于、`3` 精确、`4` 正则、`5` 从不；不带 `match` 或为 `null` 时按基础域名（`0`）判断。默认匹配方式由凭据服务商插件自己决定并在返回每条网址时填进 `match`（例如 Bitwarden 插件在自身配置里提供「默认匹配方式」）。
+密码管理插件可以在 MCP 工具的 `_meta["hob/credentials"]` 上声明 `list`、`secret`、`generate`、`save` 四个角色（字符串，或带通行密钥声明的对象 `{ role, passkeys: true }`，见下文）；这些工具同时带 `_meta.ui.visibility: ["app"]`，不进入助手和任务的模型工具列表。Hob 按角色调用它们，`list` 只拿登录概况（含 `hasTotp`：这条登录存没存两步验证密钥；`hasPasskey` / `rpIds`：存没存通行密钥、属于哪些网站，没有私钥），`secret` 只在一次填写操作中拿账号、密码、备注、可选的两步验证密钥（`totp`）和可选的通行密钥列表（`passkeys`，见下文「通行密钥」），`delete` 是只给界面用的 app-only 角色；模型只看到插件提供的 `list_logins` 和 `save_login`。凭据协议里 `save` 接受可选的 `notes`（不传就保留原来的），`secret` 可以返回 `notes`，`list` **不返回备注**：用户常把恢复码、密保答案写在备注里，模型和列表都看不到。`list` 返回的每条登录的 `uris` 既可以是纯字符串（兼容老插件和自带密码库），也可以是 `{ uri, match }`，其中 `match` 沿用 Bitwarden 取值：`0` 基础域名、`1` 主机（主机名加端口）、`2` 开始于、`3` 精确、`4` 正则、`5` 从不；不带 `match` 或为 `null` 时按基础域名（`0`）判断。默认匹配方式由凭据服务商插件自己决定并在返回每条网址时填进 `match`（例如 Bitwarden 插件在自身配置里提供「默认匹配方式」）。
+
+每个凭据插件（声明了 `hob/credentials` 角色的插件，含自带密码库）的详情页有一个开关「代填两步验证码」，默认关：存在 `plugins.json` 里这个插件自己的记录上（`fillTotp`，和运行方式 `runMode` 一样的存法，只在打开时写），接口是 `PATCH /api/plugins/:id { fillTotp }`，界面只对凭据插件显示。打开以后 Hob 才会用密码管理器里存的两步验证密钥算出验证码填进页面、在网站上开启两步验证时把密钥存进密码管理器（见下文「两步验证码」）；密码和第二个验证因素都由 Hob 拿着是用户自己的取舍，所以默认关。
+
+声明了能存取通行密钥的凭据插件详情页另有一个开关「使用通行密钥」，同样默认关、同样存在插件自己的记录上（`usePasskeys`，接口 `PATCH /api/plugins/:id { usePasskeys }`）。能力声明写在凭据工具的 `_meta["hob/credentials"]` 上：角色是字符串（`"list"`），带通行密钥的插件写成对象 `{ "role": "secret", "passkeys": true }`；`list`、`secret`、`save` 三个角色都写了 `passkeys: true` 的插件，`PluginView.supportsPasskeys` 才为真、界面才显示这个开关（`generate`、`delete` 不涉及）。打开以后 Hob 才会在用户批准时用存着的通行密钥代为登录、给网站注册新的通行密钥并把它存进密码管理器（见下文「通行密钥」）；这样登录的钥匙也由 Hob 拿着，所以默认关。
+
+通行密钥在凭据协议里的形状（契约 `PasskeyCredential`，字段名对齐 Bitwarden 登录条目的 `fido2Credentials`，外部插件可以直接映射）：`credentialId`、`rpId`（这把钥匙属于哪个网站）、`userHandle`（base64，可空）、`keyValue`（PKCS#8 的 ECDSA P-256 私钥，base64）、`counter`（签名计数，每次验证加一）、`discoverable`（是不是可发现 / 驻留密钥）、`userName`（注册时网站记的用户名，可选）。`save` 接受可选的 `passkeys` 数组并按 `credentialId` 合并：同一把钥匙用给出的字段更新（出示以后 Hob 只改 `counter`），新的加到这条登录上，没提到的保留；不给就保留原来的。通行密钥的私钥和密码一样只在 Hob 出示、注册的那一次调用的内存里经过：界面用的读密码接口（`POST /api/plugins/:id/logins/secret`）把它去掉，保存登录的卡片也不让用户填。
 
 网址匹配逻辑统一收口在 `server/src/uri-match.ts`，供候选查找、页面核对、填写前复查和 `fill_new_password` 共用：
 
@@ -681,21 +709,18 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 - **正则（`4`）**：把保存的网址作为正则表达式去匹配页面完整网址；正则语法无效时仅视为该条不匹配，不报错也不中断登录。
 - **从不（`5`）**：该条网址不参与匹配。
 
-登录只有一个工具 `login(site, reason, account?, self?)`，单聊、群和任务里都有；该出哪张卡由 Hob 看过页面和密码管理器以后决定（这两件事只有 Hob 知道），助手只管「登录这个网站」。没有云桌面或助手没有凭据提供者时，`login` 直接出一张自己登录卡（标题「需要登录：网站」、助手写的 reason、「去登录」打开云桌面并启动、聚焦这个助手的浏览器（`POST /api/desktop/browser`）、用户点「完成」后回助手；右上角关闭只是关掉，卡还挂着，不算登完、不回助手 `用户已在「{site}」完成登录。`），没有 `account` 参数。
+单聊、群和后台任务共用 `login`。site 与 reason 指明网站与用途，account 可指定账号。启用凭据功能时，action 缺省 inspect，返回脱敏的来源、窗口、frame、表单、字段、提交按钮与 FedCM 状态。每次只做一个动作，不额外调用模型。
 
-有凭据提供者时，`login` 先读取当前显示的云桌面页面（`login.ts` 的 `pageInfo`，看页面的所有 frame，含跨域的进程外 iframe：最外层有账号或密码框就用最外层，没有就用第一个有可见密码框的 frame，再没有就用第一个有可见用户名框的 frame；网址、主机名和端口都按装着登录框的那个 frame 算，填写时在同一个 frame 里按同样的下标找回输入框），再按顺序决定：
-
-0. `self` 是 true（用户说要自己登录）→ 不读页面、不找候选，直接出自己登录卡。没有凭据提供者时也走这条。出卡前 Hob 把 `site`（是网址时）在助手的浏览器里打开并提到最前：当前页面已经在这个网站上（同一主机、子域名或最后两段相同）就不动，空白页直接用，否则开新标签页，不冲掉助手正在看的页面；打不开时卡照出，原因写进回模型的那句。
-1. 页面上有验证码框（`autocomplete="one-time-code"`，或页面上没有密码框且某个输入框的 name/id 含 otp、totp、2fa、mfa、verification、code）→ 自己登录卡，reason 显示在卡上。验证码框、两步登录的先后两步、`fill_new_password` 的密码框识别和填写都按选中的那个 frame 来。
-2. 从助手启用的凭据提供者里按网站名称、保存的网址（用统一匹配函数，全设为「从不」的条目不参与匹配）和可选用户名找候选，主机名/端口完全一致的排在前面。有候选但当前页面对不上：页面上没有账号密码框（起始页、别的网站的普通页面，骗不走密码）→ 回「当前页面（网址）不是 {site} 的登录页…先打开登录页再调 login」，不出卡；有框 → 不填，出「没有填写密码」卡（当前页面、保存的网址、「可能是仿冒的页面」），不去密码库取密码。
-3. 候选和网址对得上：页面上没有可见的用户名框也没有密码框 → 回「没有账号密码框」那句（见下）；设了这个网站以后都允许、或 10 分钟内批准过 → 直接填，不出卡；其余 → 批准卡。
-4. 没有候选：页面上有用户名框或密码框且有提供者带 `save` 角色 → 录入卡；没有能存的提供者 → 自己登录卡；页面上没有账号密码框 → 同一个助手 10 分钟内对同一主机第一次回「当前页面（网址）上没有账号密码框。先打开登录表单再调 login；…再调一次 login，Hob 会请用户自己登录。」，第二次就出自己登录卡（助手看过页面，确认只能用别的方式登录才会再调）。
+1. 当前助手看页面，选择 password（含仅用户名）、totp（验证器）、password_totp（同页）、passkey 或 self。多表单用 form，多提交按钮用 submitter。无标记的唯一账号或码框可用 usernameField 或 codeField 引用。密码只进 type=password。login-flow.ts 在取密、填写和提交前复查文档和节点，限定同源 POST，按批准范围调用 requestSubmit。submit=false 只填。收到提交事件后报告 HTTP 状态，助手再核对身份提供方、原站和账号。
+2. 助手能读取收件邮箱就自己取邮件码。第三方授权说明网站与权限，FedCM 用 desktop_browser_ui，普通网页用 ask_user 出卡请用户批准后代点。手机收码、扫码、确认或没有安全可行的下一步才交本人。
+3. 只查询当前助手获准访问的提供者，各自设超时。账号与实际网址按上述匹配规则过滤，再检查密码、动态口令及通行密钥是否可用。相同用户名仍保留来源和条目 ID。指定来源不可用时说明原因，查询不完整时不能推断为没有账号。只有能确认缺少记录且能够保存时才出录入卡。网址不匹配时不取密码。
+4. 用户选择的条目、批准的方法与是否允许提交共同限定本次操作。`system/login-auto.json` 按提供者、条目、网址作用域、用户名和时间保存长期授权。旧记录只允许填密码。观察到提交后，同会话同屏同源的下一步按条目与新文档绑定短期授权，保留 10 分钟。独立登录屏跳过长期授权。插件详情页可改回每次询问。
 
 三种卡都用提问卡外壳和同一套样式（`web/src/components/Items.tsx` 的 `FillLoginCard` / `LoginEntryCard` / `LoginCard`）：
 
-- 批准卡：标题「在 {主机名} 登录」，白底行组里「网站」带绿色「和保存的网址一致」、「账号」带提供者和文件夹（几个候选时是单选）；按钮左边文字按钮「我自己登录」，右边「不允许」「这次允许」「这个网站以后都允许」。用户允许后，Hob 再次核对页面，通过 CDP 在装着登录框的那个 frame 里填可见的用户名和密码输入框（密码优先 `autocomplete="current-password"` 的那个）；密码只在这次内存调用和页面填写之间经过，报错原因里出现了密码也换成「[已隐藏]」。只有用户名框时先填用户名，十分钟内同一匹配作用域、同一账号再次调用不重复询问，等用户进入密码步骤后再填密码。自动填写设置（`system/login-auto.json`）和 10 分钟内批准记录只保存提供者、条目 id、匹配作用域（基础域名记主机名，主机匹配带端口如 `host:port`，开始于/精确记对应前缀或完整网址）、用户名和时间，插件详情页可以改回每次询问。
-- 录入卡（`login.entry`）：密码管理器里没有这个网站的账号时用。标题「在 {主机名} 登录」，白底行组里「网站」、用户名输入框（预填 `account`）、密码输入框（`type=password`，可显示隐藏）、选填的「备注」（多行）；有两个以上带 `save` 的提供者时多一行「存到」下拉，自带密码库排第一当默认。按钮左边「我自己登录」，右边「不登录」「保存并登录」（用户名和密码都填了才能点）。提交后密码只在这一次请求里经过：Hob 调提供者 `save`（`name` 用助手写的网站名、`uris: ["https://{主机名}"]`、`notes` 是用户写的备注），再照批准卡的办法核对并填进当前页面（两步登录只填用户名并记 10 分钟）；审批记录只留提供者、用户名和结果，备注不写进审批。没存上：接口回原因，卡上 toast 显示，表单保持可填，不回模型；存上了没填上：卡片和回助手的话都写明已存进哪个提供者、为什么没填。
-- 批准卡、录入卡上点「我自己登录」（`POST /api/approvals/:id { self: true }`）：同一张卡换成自己登录卡的样子（标题改成「需要登录：网站」），还挂着等用户登完，不另发卡、不回模型；用户点「完成」后照自己登录卡回答。卡片收起后保留网站、账号两行，下面写「已登录 · 这次允许」/「已拒绝」/「已存进{提供者}并填好」/「没有登录」/「已选择自己登录」等结果。
+- 批准卡显示实际网站、登录用途、屏幕和账号来源。选择账号后，卡片列出会自动提交的内容。Hob 再次确认表单所在页面、文档、frame 与账号上下文，只按所选条目与已批准的登录方式操作；当跨源原站仅因内嵌同域 IdP iframe 且以真实 `openerId` / `openerFrameId` 打开顶层 IdP 弹窗时，不将其误判为无关同域标签，同时把原站与入口 frame 的文档摘要纳入绑定校验（父窗口本身同域、无 opener、`noopener`、原站关闭/导航、入口 frame 变化或出现多余同域标签时仍严格拦截）。只有本次允许、拒绝、自己登录等选项的独立屏不会接受永久允许。
+- 录入卡（`login.entry`）可以填写用户名、密码和可选的备注。有多个能保存的库时用户可选择存到哪里。密码只经本次请求交给选定提供者和受信任的填写流程。保存失败时留在卡上重试。已存但未完成登录时，说明保存结果和停在哪一步。审批记录不保存密码或备注。
+- 点「我自己登录」会在原卡上切换到交接状态，不另发卡。点「在浏览器打开」进入指定桌面。关闭窗口继续保留待答状态，点「完成」交还桌面。原站确认账号和目标内容后才能继续依赖登录身份的业务操作。填好、已提交、浏览器签名、用户交还分别记录，不能单凭其中任一信号判定成功。
 
 自己登录卡挂着的时候（直接出的，或用户在批准卡、录入卡上点了「我自己登录」），如果助手有带 `save` 角色的凭据提供者，Hob 用自己的 CDP 会话盯着这个助手的浏览器（`server/src/login-capture.ts`）：`Target.setAutoAttach`（含 `flatten`，标签页那一层再挂一次才能拿到进程外的 iframe）挂上所有 frame，在每个 frame 的隔离世界（`Page.addScriptToEvaluateOnNewDocument` 带 `worldName`；当前已经加载的文档用 `Page.createIsolatedWorld` 再跑一遍）里装一段只读脚本，`Runtime.addBinding` 也只加在这个隔离世界里；页面自己的脚本和助手的 `playwright-cli eval`（主世界）都碰不到这个绑定。脚本在表单提交、在密码框里按回车、点提交按钮（`type=submit` 或文字像登录的按钮）时，把这个 frame 里可见密码框和用户名框的值交给绑定；两步登录先提交只有用户名的那一页时按主机名记住，密码那一页没有用户名框也能配对。Hob 只把最近一次的 {frame 网址、用户名、密码} 存在进程内存里，按审批 id 放，10 分钟过期；不写审批、事件、日志、会话、`HOB_HOME`。抓到的密码也进 `rememberFilledSecret` 那份清单，助手浏览器命令的输出照样抹成「••••」。卡结束（用户点「完成」、卡收起、过期）就断开这个 CDP 会话、丢掉内存里的密码。
 
@@ -703,16 +728,26 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 
 回给模型的文字都在 `login.ts` 的 `loginCard` / `prepareLogin` 里：出卡的三种情况都结束这一轮（`terminate`），用户在卡上作答后作为 `[hob-event]` 回到助手（任务里回到任务）。
 
+**两步验证码**（`server/src/totp.ts`）：`secret` 返回的 `totp` 是密钥（纯 base32，可带空格或短横线）或 `otpauth://totp/...` 地址（`digits`、`period`、`algorithm` 照地址里写的，缺省 6 位、30 秒、SHA1），当前验证码由 Hob 用 node 的 `crypto` 按 RFC 6238 算；按老文档写成 6–8 位纯数字的直接当作当前验证码用。离 30 秒周期结束不到 3 秒时等下一个周期再算再填。已识别的验证器动态口令可以和密码同页，也可以在下一步。只有所选条目具备密钥、插件开启代填并获准使用该方式时才代填。短信、邮件和来源不明的验证码不能用这个密钥代替。验证码和密钥不经过模型。`rememberFilledSecret` 用于过滤命令输出和快照。
+
+**开启两步验证时存密钥**（`server/src/totp-setup.ts`，工具 `save_2fa_secret(site?, account?)`，单聊、群和任务里都有，只在有带 `save` 角色且开了「代填两步验证码」的凭据插件时提供）：用户让助手在网站上开两步验证时，助手打开设置页后调用它，Hob 自己从当前页面读出网站显示的密钥（各 frame 里找 `otpauth://` 链接、输入框的值、文字里像 base32 的那串；文字候选要带数字 2–7，免得把大写的长单词当密钥；链接最可信，周围文字像在讲密钥的排前面），存进这个网站匹配的那条登录的 `totp`（走凭据协议的 `save`，`name`、`uris`、`username`、`password`、`folder`、`notes` 先用 `secret` 和 `list` 取回来原样带回去；缺省参数的 `otpauth://` 地址只存 base32 密钥本身），再把算出的当前验证码填进页面上的验证码框（同上）。几条登录对不上时 `account` 写明是哪一条；没开开关、没有这个网站的登录、页面上只有二维码（解二维码不加依赖做不了）都回一句原因和下一步。密钥不进模型上下文：工具返回和报错里不带，页面上显示它的几种原样都登记进 `rememberFilledSecret`，助手后面的 `playwright-cli` 快照里抹掉；读之前拍的那张快照里那串字模型已经看到了，这一点挡不住，工具说明里写明让助手用这个动作而不是自己读出来抄。详细用法在自带技能「Hob 使用手册」的「云桌面与填写登录」一篇。
+
+**通行密钥**（`server/src/passkey.ts`）：网站把两步验证换成通行密钥 / 安全密钥（WebAuthn）时，云桌面里 Chrome 弹的是原生窗口，助手看不到、点不到，Linux 容器里也没有指纹、人脸这类平台认证器。所以通行密钥由 Hob 用 Chrome 调试协议的 WebAuthn 虚拟认证器出示：批准以后 Hob 用自己的 CDP 连接给这个助手的浏览器当前页面挂上认证器（ctap2、internal、驻留密钥、用户验证已通过、自动模拟用户在场），只装 rpId 等于页面主机名或是它上级域名的钥匙（和网址匹配的基础域名规则一样），网站的 `navigator.credentials.get()` 由它回应。挂载前 Hob 会把凭据插件返回的 Bitwarden 原生 UUID、`b64.` 前缀、无填充 base64url 或 PEM 编码的 `credentialId` / `keyValue` / `userHandle` 统一规范为 Chrome CDP 要求的标准 RFC 4648 base64（并校验 P-256 PKCS#8 私钥、≤64 字节 `userHandle`、uint32 `signCount` 以及按原始字节去重）；收到 `credentialAsserted` 回写计数时先重查列表与私钥，基于原挂载凭据与实际出示凭据双重核对（条目唯一、网址未换站、账号未变、RP/私钥/userHandle/discoverable 一致、精确 ID 无冲突且归属唯一），校验通过才保留原条目编码与实时元数据仅更新计数，否则安全跳过写回并报告计数未存回，不影响网站结果的独立判断。虚拟认证器的生命周期（Chrome 158 实测）：它跟着挂在页面上的 CDP 会话走，会话一断就没了，新会话是空的，`WebAuthn.disable` 也会清掉；只要会话不断，页面在同一标签页里怎么跳（同源刷新、同站跨源、跨站往返换了渲染进程）它都在；它只回应这个标签页。Hob 平时连页面用的 `withCurrentPage` 一返回就断，所以出示走 `openCurrentPage`：连上以后一直握到网站回应或者超时（默认 2 分钟，`HOB_PASSKEY_WAIT_MS` 可改），收到 `credentialAsserted` 就把新的计数通过凭据协议的 `save` 存回密码管理器、摘掉认证器；等到超时也摘掉，并如实告诉模型；连接断了（用户接管云桌面时转发入口会断开它、云桌面重启、标签页关了）认证器跟着没了，也告诉模型。断开连接本身就是摘掉的第二道保险。其余时间不挂，用户接管时 Chrome 照常弹原生窗口，手机或硬件密钥还需要浏览器支持相应的设备通道。私钥只在 `secret`、挂认证器和 `save` 这几次调用的内存里经过，不进审批、事件、日志、会话和模型上下文。
+
+`decideLogin` 按 `action=passkey` 准备通行密钥。按批准的条目及 rpId 选钥匙，站内用户名可不同。浏览器没提供请求 ID 时只报告签名或超时。先核对站点、条目和使用权限，在网站发起验证前准备认证器。已在等待设备的请求可能无法接续。`credentialAsserted` 只说明浏览器完成了签名，计数写回和网站接受登录分别确认。超时、连接断开和网站拒绝应保留各自的结果。注册新钥匙需要单独批准。
+
+**给网站添加通行密钥**（工具 `add_passkey(site?, account?)`，单聊、群和任务里都有，只要云桌面开着、助手有一个声明了能存取通行密钥的凭据插件就提供，开关开不开都提供）：用户让助手在网站上添加通行密钥 / 安全密钥时，助手打开网站的添加页面后调用。插件没开「使用通行密钥」、密码管理器里没有这个网站的登录（或保存的网址和当前页面对不上）都直接回一句原因和下一步（开关在「插件 → 名称」里；没存账号先用 `login` 登一次），不编造。都齐了出批准卡（标题「在 {主机名} 添加通行密钥」，`fillLogin.passkey.register`；只有「不允许」「允许」两个按钮，不给「以后都允许」，也没有「我自己登录」）。用户允许后 Hob 挂上空的认证器，告诉模型去点页面上的添加按钮、名字填「Hob」；收到 `credentialAdded` 就用事件里带的私钥按凭据协议的 `save` 存进这条登录（新加一把，其余字段不变），摘掉认证器，并告诉模型存好了；等到超时也摘掉，并告诉模型网站可能要先验证身份（密码或已有的通行密钥，那一步先用 `login`）。网站创建的私钥只在事件、内存和 `save` 这一次调用里经过。
+
 填进页面以后密码就在网页里了，助手自己的浏览器命令会把它带出来：`playwright-cli snapshot` 的无障碍快照里有密码框的值，`eval` 读输入框也能读到。所以 Hob 填过的密码同时记在这个进程的内存里（`rememberFilledSecret`，按助手的屏幕分，最多 20 个）；助手、任务的 `playwright-cli` 启动器把每条命令的输出和它写进 `.playwright-cli/` 的快照文件先 POST 回这个会话的浏览器转发入口（`BrowserRelay`，令牌只在命令的环境里），由 Hob 抹掉这些密码再还给命令行，模型和会话文件里看到的都是「••••」。转发入口不在了（会话已结束）就照原样输出。Hob 自己报错时也用同一份清单脱敏。这是正常流程里的保护；助手真要存心去翻页面（截图、读内存、用别的工具）挡不住，和票 254 的边界一致。
 
 `fill_new_password` 只在同时有 `list`、`secret`、`generate` 和 `save` 四种角色时提供。它先检查当前页面的可见密码框和主机名，再判断凭据列表里同一主机名、同一用户名是否已有条目：有则更新原条目（修改密码），没有则新建（注册）。用户批准后按给出的长度和字符种类调用 `generate`，先用 `save` 写入密码管理器，再重新核对页面，通过 CDP 填 `autocomplete="new-password"` 的全部输入框；没有这类标记时注册页填全部可见密码框，修改密码页有三个密码框时保留第一个旧密码框（填原来的密码）并填其余新密码框，只有两个框就都填新密码。用户名框为空时一并填入。批准卡只保存生成规则、网站、用户名、条目和文件夹等元数据；生成的密码不进审批、会话、事件、日志或 `HOB_HOME`。注册后 30 分钟内同一网站同一用户名再次调用（网站不接受密码后的重试）仍是注册，批准卡照样出，但更新刚存的那一条，不多存；列表里那条不是这次流程存的才算修改密码。失败若已保存会明确告诉助手已存进哪一条。
 
-端到端测试（`server/test/fill-login-e2e.test.ts`）不需要真的云桌面：云桌面的地址和令牌本来就来自部署环境变量 `HOB_DESKTOP_URL` / `HOB_DESKTOP_TOKEN`（见 `DesktopService`），测试把它们指向 `server/test/fixtures/fake-desktopd.mjs`——一个只实现 desktopd 的 `/api/health`、`/api/events`、`/api/screens/:id/browser/start` 和 `/cdp/:id` WebSocket 转发的小服务，`/cdp/:id` 原样转给本机 Chrome 的 `--remote-debugging-port`。假网站在 `fake-sites.mjs`（一步登录、两步登录、注册、改密码、仿冒页、几个没存账号的站、只有第三方登录按钮的页、登录后出验证码的页、登录框在另一个主机的跨域 iframe 里的门户页、表单用 XHR 提交不跳页的日志站），Chrome 用 `--host-resolver-rules` 把这几个主机名指到它；假密码管理插件在 `credentials-fixture.mjs`（密码库是一个 JSON 文件，`HOB_FAKE_FAIL_FILE` 指向的文件内容决定哪一步报错，跑着的时候能切换）。自己登录的抓取在真 Chrome 里用 CDP（主世界）模拟用户输入和提交，断言卡上出现那一块、存进假密码管理器的密码对、审批和事件里没有密码、助手命令输出里是「••••」。本机找不到 Chrome（也没设 `HOB_TEST_CHROME`）时整组跳过。
+端到端测试（`server/test/fill-login-e2e.test.ts`）不需要真的云桌面：云桌面的地址和令牌本来就来自部署环境变量 `HOB_DESKTOP_URL` / `HOB_DESKTOP_TOKEN`（见 `DesktopService`），测试把它们指向 `server/test/fixtures/fake-desktopd.mjs`——一个只实现 desktopd 的 `/api/health`、`/api/events`、`/api/screens/:id/browser/start` 和 `/cdp/:id` WebSocket 转发的小服务，`/cdp/:id` 原样转给本机 Chrome 的 `--remote-debugging-port`。假网站在 `fake-sites.mjs`（一步登录、两步登录、注册、改密码、仿冒页、几个没存账号的站、只有第三方登录按钮的页、登录后出验证码的页和账号、密码、验证码同一页的登录、开启两步验证的页（文字密钥、otpauth:// 链接和确认框；`?qr=1` 时只有二维码）、登录框在另一个主机的跨域 iframe 里的门户页、表单用 XHR 提交不跳页的日志站；银行站按 `BANK_TOTP` 自己算码核对；钥匙站只用通行密钥登录，登录页就一个按钮，另有第一次登录用的密码页和添加通行密钥的页，服务端用 node 的 `crypto` 验 ES256 签名、核计数，`attestationObject` 用自写的最小 CBOR 读法解），Chrome 用 `--host-resolver-rules` 把这几个主机名指到它，通行密钥要安全上下文，所以 Chrome 加 `--unsafely-treat-insecure-origin-as-secure=http://passkey.example.org`；假密码管理插件在 `credentials-fixture.mjs`（密码库是一个 JSON 文件，`list` 带 `hasTotp`，`secret` 和 `save` 带 `totp`，`HOB_FAKE_FAIL_FILE` 指向的文件内容决定哪一步报错，跑着的时候能切换）。自己登录的抓取在真 Chrome 里用 CDP（主世界）模拟用户输入和提交，断言卡上出现那一块、存进假密码管理器的密码对、审批和事件里没有密码、助手命令输出里是「••••」。本机找不到 Chrome（也没设 `HOB_TEST_CHROME`）时整组跳过。
 
 
 ## 云桌面
 
-可选的 desktopd v2 是独立容器，通过地址和 Bearer 令牌连接。每个助手按 `desktopProfile(assistantId)` 使用独立屏幕、窗口和 Chromium profile。屏幕按需启动，空闲回收后保留浏览器数据；有观看者或 CDP 连接时不回收。助手和任务用 `playwright-cli` 操作所属屏幕的浏览器；Hob 在引擎的 `bin` 写入启动器，并在每次 bash 执行时注入会话独立的本机转发地址和短期凭据。每个会话有独立的 CLI 缓存，即使命令显式指定相同的 `-s` 名称也不会串；会话结束时关闭其 CLI 守护进程。转发入口只监听 127.0.0.1，云桌面令牌留在 Hob 内；用户接管时拒绝新连接并断开已有连接，同一屏幕同时只给一个任务使用，助手遇到任务占用时提示任务名。任务结束或助手会话释放时断开。CLI 的官方技能从 `playwright-core` 原样加载。Hob 自己连当前页面（填写登录、新密码）时，「当前显示的标签页」按 `document.hasFocus()` 的那个、再按 `visibilityState` 是 `visible` 的那个、最后才是列表里的最后一个来取（`currentPage`）：Playwright 列出页面的顺序和 Chrome `Target.getTargets` 的顺序都不可靠，标签页一多就不能拿位置当当前页面。headless Chrome 里所有标签页都报 `visible`、`hasFocus` 也不稳定，所以端到端测试的浏览器里始终只留一个标签页。
+可选的 desktopd v2 是独立容器，通过地址和 Bearer 令牌连接。每个助手按 `desktopProfile(assistantId)` 使用独立屏幕、窗口和 Chromium profile。屏幕按需启动，空闲回收后保留浏览器数据；有观看者或 CDP 连接时不回收。助手和任务用 `playwright-cli` 操作所属屏幕的浏览器；Hob 在引擎的 `bin` 写入启动器，并在每次 bash 执行时注入会话独立的本机转发地址和短期凭据。`DesktopToolSession` 跟着 Hob 会话走：对话的随 Router 会话打开时建、释放时关（空闲 30 分钟、设置或插件工具变了、归档、重启），任务的随任务会话，Hob 自己连页面（填写登录、新密码、两步验证码）每次另建一个用完就关。每个会话有独立的 CLI 缓存，即使命令显式指定相同的 `-s` 名称也不会串；会话结束时关闭其 CLI 守护进程，云桌面里的浏览器和标签页不动。新一轮的会话换了会话名，第一条 `playwright-cli` 命令找不到守护进程时，启动器先 `attach` 到这块屏幕的浏览器（接上当前的标签页，不新开也不导航，和 `open` 走同一个转发入口，占用、接管、密码抹除的规矩不变），再执行原来的命令，并在 stderr 说一句；`open`、`attach`、`close`、`list` 这些自己处理没开的情况，不接。接不上（云桌面连不上、屏幕在休眠）就说原因，原来的命令不跑。转发入口只监听 127.0.0.1，云桌面令牌留在 Hob 内；用户接管时拒绝新连接并断开已有连接，同一屏幕同时只给一个任务使用，助手遇到任务占用时提示任务名。任务结束或助手会话释放时断开。CLI 的官方技能从 `playwright-core` 原样加载。Hob 自己连当前页面（填写登录、新密码）时，「当前显示的标签页」按 `document.hasFocus()` 的那个、再按 `visibilityState` 是 `visible` 的那个、最后才是列表里的最后一个来取（`currentPage`）：Playwright 列出页面的顺序和 Chrome `Target.getTargets` 的顺序都不可靠，标签页一多就不能拿位置当当前页面。headless Chrome 里所有标签页都报 `visible`、`hasFocus` 也不稳定，所以端到端测试的浏览器里始终只留一个标签页。
 
 登录态是跨屏幕共享的。desktopd 在 `/data/shared-login/cookies.json` 保存公共 cookie 快照，在 `/data/shared-login/state.json` 记每个 profile 是否完成首次迁移；每个 profile 启动时通过 CDP 合并旧 profile 的 cookie 并导入公共快照。每个带调试口的浏览器每 5 秒检查 cookie 变化，只把新增、变更和退出登录的 cookie 合进公共快照，再推给其他开着的浏览器；推送后刷新同一网站的页面，同一浏览器同一网站 60 秒最多刷新 3 次，浏览器正被任务或助手使用时延后到空闲再刷。localStorage、IndexedDB 和已保存密码不复制；依赖这些状态的网站由用户在桌面上完成登录。多个助手仍可同时操作各自屏幕，同一网站是否因新登录使旧会话失效由网站决定。
 
@@ -720,9 +755,17 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 
 右栏由 `panelDesk`（`web/src/panel-stack.ts`）按当前会话（`Place`）决定云桌面呈现状态（`active` / `elsewhere` / `idle` / `asleep` / `off`）与自动展开列表（`activeWatch`）：屏幕没休眠就内嵌小屏，不管是当前会话在用（`active`，角上标「实时」）、别处在用（`elsewhere`，由 `desktopUserWhere` 标「「…」正在用」）还是没人用（`idle`，标「空闲」）；小屏用预览连接，不算在看。自动展开只看 `active`：仅当屏幕正在运行且当前使用者匹配本会话时才把右栏展开（群综合汇总本群及全部话题，多话题助手主对话汇总主对话及全部助手话题，群话题与助手话题仅匹配自身 `Place`）。屏幕休眠了或从没开过（`asleep`，仅连着云桌面时）收成一行「云桌面 · 已休眠」，点开照旧是全屏入口；连不上或没配置（`off`）不显示。点「在侧栏展开」、全屏、接管换成普通连接，算在看。登录卡的「去登录」在电脑上把右栏展开成这个助手的屏幕、就地接管（`panelLogin`，`DesktopView` 的 `embedded`），左边对话不动；手机上仍是全屏。普通接管和登录卡接管都只改变输入互斥状态，浏览器和原有页面继续运行，用户直接在助手的浏览器里登录；用户点“好了”或交还时，Hob 同步一次 cookie 并推给其他开着的浏览器。浏览器启动参数关闭自动化标记、统一系统信息和 WebGL 信息，并禁止 WebRTC 使用非代理 UDP；不改 `navigator`、不伪造指纹。
 
-网页截图由 `playwright-cli screenshot` 保存为文件，助手用 `read` 查看、用 `send_file` 发送，任务通过 `report.files` 交回。任务的整屏 `desktop_screenshot` 仍保存到任务工作目录的 `screenshots/`，最多保留最近 20 张；旧助手截图随数据迁移保留。官方 CLI 的 `kill-all` 会按进程名终止其他会话的守护进程，Hob 启动器拒绝该命令并提示使用 `close` / `close-all`。
+网页截图由 `playwright-cli screenshot` 保存为文件，助手用 `read` 查看、用 `send_file` 发送，任务通过 `report.files` 交回。非浏览器图形界面窗口通过 `desktopd/windows.mjs`（仅管理令牌鉴权，能力标记 `"windows"`）提供 `GET /api/screens/:id/windows`（过滤桌面与 dock，返回稳定窗口 ID、标题、类别、真实几何、聚焦与最小化状态）、`POST /api/screens/:id/windows/:wid/(focus|geometry|close)`、带窗口/区域裁剪与 `maxWidth` 等比缩小及 `X-Hob-Screenshot-Meta` 坐标换算头的 `/screenshot`（未传新参数时兼容返回原始全屏 PNG），以及支持目标窗口、`coordSpace: "screen" | "window"`、显式 `paste` 动作与非 ASCII `type` 自动串行剪贴板粘贴的 `/input`（ASCII 仍走 `xdotool type`）。Hob 侧 `server/src/desktop-windows.ts` 与 `DesktopToolSession` 暴露 `desktop_window`（`list`/`focus`/`geometry`/`close`）、扩展后的 `desktop_screenshot` 与 `desktop_action`（彻底移除非浏览器动作前强制 `browser/focus` 的行为，仅保留显式的浏览器打开/聚焦接口），在云桌面开启且 `abilities.exec` 允许时统一挂进 Router（单聊、话题、群聊）与 Worker；截图落盘到助手或任务工作目录的 `screenshots/`（最多保留最近 20 张），视觉能力动态跟随当前实际会话模型（无视觉能力时返回路径与坐标换算说明）；连接缺少 `"windows"` 能力的旧镜像时，原有整屏截图与屏幕绝对坐标操作照常工作，调用窗口操作或新参数则明确提示升级，不会误操作其他窗口。官方 CLI 的 `kill-all` 会按进程名终止其他会话的守护进程，Hob 启动器拒绝该命令并提示使用 `close` / `close-all`。
 
 桌面文字输入：接管者的输入法提交和粘贴走 `POST /api/desktop/paste`，Hob 校验当前屏幕的接管者后转给 desktopd；desktopd 用 xclip 写入并读回确认 X 剪贴板，再发送 Ctrl+V，同屏提交串行。单次文本上限 512KB，提交会改变远端剪贴板；普通短 ASCII 和控制键仍走 RFB。
+
+多屏幕分配与管理（`server/src/desktop-screen-tools.ts`、`server/src/desktop-screens.ts`）：云桌面启用时，`start_job` 支持可选 `desktop` 选项（`primary` / `ephemeral` / `named`，省略沿用主屏；默认共享登录，独立屏幕隔离属性创建后不可变），`jobs.start` 按实际执行成员校验归属、状态与多屏能力（旧镜像主屏照常，非主屏明确报错不静默降级）并在立即启动的临时屏任务上预分配以复用 `JobManager` 的启动/销毁/续做链路不重复分配；助手（单聊、话题、群聊 via `GROUP_TOOL_NAMES`）与后台任务按权限注册统一 `desktop_screen(list/create/use/update/close)`（不进入 `sediment` 回顾与 `scriptToolList`/`check.script`），Worker 可切换到同助手已有的长期屏，只能创建和关闭自己名下的临时屏。助手可通过 `update` 修改长期屏的环境。助手删除长期屏通过 `Approval.desktopScreenDelete` 确认卡经用户明确确认后在 `actions.ts` 复检占用并执行删除，普通切屏经 `DesktopToolSession.switchScreen` 切换（递增代次并断旧 CDP relay、清旧代次 `playwright-cli` 缓存）且不删数据。独立登录屏（`loginIsolation: "isolated"`）跳过双向 Cookie 同步且关闭共享「以后都允许」（`allowAuto = false`，登录卡隐藏选项 C、服务端拒收永久允许），仅保留同屏同账号同站点 10 分钟短时两步复用；同容器内进程仍共享 `/data` 与容器权限，不构成容器内进程或磁盘安全隔离。
+
+屏幕环境和闲置回收互相独立。用户在「设置 → 云桌面」展开「出口代理预设」和「屏幕区域与网络」后，可更改空闲长期屏的时区、语言和代理。代理只允许独立登录屏使用。凭据单独保存，预设或所需凭据缺失时拒绝启动。代理适用于浏览器和遵循代理环境变量的程序。
+
+主屏和长期屏可在「更多」切换「保持运行」。Hob 经 `PUT /api/desktop/screens/:id/keep-running` 验证归属并转交桌面服务。镜像声明 `screen-keep-running` 时才显示开关。`keepRunning` 随屏幕保存，保护运行中的屏幕免于空闲回收和满额让位。关闭时重新计时，托管程序的保活规则仍生效。切换开关不启动已停的屏幕，也不改变程序的重启策略。
+
+每屏文件交换、容器命令执行与非浏览器桌面软件托管（`server/src/desktop-files.ts`、`server/src/desktop-tools.ts`）：每块屏幕拥有独立的 `/data/files/<屏幕 id>/{inbox,downloads}`（`0700`），浏览器下载默认进 `downloads/`、文件选择框与 dock「文件」默认打开 `inbox/` / 本屏目录；单文件默认上限 100 MiB、单屏配额 1 GiB，同名默认追加 `-2`/`-3`，严拒路径穿越与符号链接。工具 `desktop_files(list/push/pull/delete)` 在云桌面开启时挂进 Router 与 Worker（`pull` 受 `abilities.write` 与写保护根目录约束），并在 Router/Worker 的 `bash` Node 脚本通过 `scriptToolList` 开放；界面精简顶部栏提供屏幕下拉、文件抽屉（「下载」「收件」页签、复制桌面路径/下载/删除、拖入上传 `inbox/`）与「更多」菜单（删非主屏/关临时屏），临时屏文件随任务或会话结束一并清理。开启 `abilities.exec` 时，Router 与 Worker 另挂载 `desktop_exec`（容器内按屏幕 `DISPLAY` 执行 bash，默认 `/data/home`、1–600s 超时、单流 128 KiB 截断，受部署 `DESKTOP_ALLOW_SUDO` 与 `/data/system-packages/`、`hob-pkg` 持久化约束）与 `desktop_app`（托管持续运行的非浏览器 GUI 程序，支持退避重启与 10 分钟 4 次熔断、500 行环形日志、长期屏 `autostart` 与运行期保活防空闲/429 回收，临时屏禁止 `autostart=true`；未托管程序不自动重启，与本机服务型应用 `start_app` 区分）。关闭 `abilities.exec` 时统一隐藏 `bash`、`desktop_window`、`desktop_screenshot`、`desktop_action`、`desktop_exec`、`desktop_app` 与 `start_app`，并由 `prompt.ts` 的 `desktopPromptLines` 按真实能力开关同步提示词，不暗示未开放权限。定时检查脚本（`routines.ts`）与 Hob 应用脚本（`apps-tools.ts`）均基于 `buildRouterTools` 构造，不注册任何云桌面工具或浏览器环境变量。
 
 ## 设置（settings.json / secrets.json）
 
@@ -860,7 +903,7 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 
 ## 定期备份与恢复（`server/src/backup*.ts`）
 
-- **备份内容与排除**：打包 `HOB_HOME` 下按 `settings.backup.categories`（默认包含全部六类：对话和任务记录、知识库、头像和形象、技能、应用、设置和密钥）勾选的数据、`assistants/*/apps.json`（含已归档助手）登记的应用目录（位于 `HOB_HOME` 之外的也会分别打进 `apps/<assistantId>/<appId>/`），以及不属于六类且不在排除规则里的「其他」文件（一类都没选时仅打「其他」），并附带一份记录版本、创建时间、实际包含的数据类别、文件数、原始大小与应用映射的 `manifest.json`。一律排除 `cache/`、`backup-*`、`.restore-pending/`、任意位置的 `node_modules/`、`.venv/`、`__pycache__/` 以及本地备份目标目录自身；`assistants/*/work/` 由 `includeAssistantWork` 控制、`assistants/*/jobs/*/work/` 由 `includeJobWork` 控制（默认均关闭，后者开启后仍排除 `node_modules/`、`.venv/`、`__pycache__/`；任务 `files` 里位于工作目录内的交付文件在备份对话和任务记录或开启 `includeJobWork` 时始终备份；应用目录不受 `includeAssistantWork` 影响单独备份）。
+- **备份内容与排除**：打包 `HOB_HOME` 下按 `settings.backup.categories`（默认包含全部六类：对话和任务记录、知识库、头像和形象、技能、应用、设置和密钥）勾选的数据、`assistants/*/apps.json`（含已归档助手）登记的应用目录（位于 `HOB_HOME` 之外的也会分别打进 `apps/<assistantId>/<appId>/`），以及不属于六类且不在排除规则里的「其他」文件（一类都没选时仅打「其他」），并附带一份记录版本、创建时间、实际包含的数据类别、文件数、原始大小与应用映射的 `manifest.json`。一律排除 `cache/`、`local/`（及位于 `HOB_HOME` 内的自定义 `HOB_USER_TOOLS_DIR`）、`backup-*`、`.restore-pending/`、任意位置的 `node_modules/`、`.venv/`、`__pycache__/` 以及本地备份目标目录自身；`assistants/*/work/` 由 `includeAssistantWork` 控制、`assistants/*/jobs/*/work/` 由 `includeJobWork` 控制（默认均关闭，后者开启后仍排除 `node_modules/`、`.venv/`、`__pycache__/`；任务 `files` 里位于工作目录内的交付文件在备份对话和任务记录或开启 `includeJobWork` 时始终备份；应用目录不受 `includeAssistantWork` 影响单独备份）。
 - **打包与加密格式**：使用纯 Node 流式 USTAR + PAX 写入器（`server/src/backup-tar.ts`）直接流式打入 gzip 与加密管道（无需外部 GNU `tar` 或在 `os.tmpdir()` 写中间临时包，兼容 Linux 与 macOS）。定时备份默认关闭（`settings.backup.enabled = false`，已存在配置照旧保留不迁移），加密默认开启（口令存 `secrets.json` 或由 `HOB_BACKUP_PASSWORD` 覆盖，不回显，设置页可下载包含口令、目标与恢复命令的恢复说明 `hob-recovery-kit.txt`）；启用定时备份时服务端校验必填目标项与加密口令，缺失则拒绝保存并说明缺项。加密包命名 `hob-backup-<时间>.tar.gz.enc`（不加密为 `.tar.gz`），文件结构为 `[8B magic "HOBBAK01"][1B version=1][16B salt][12B nonce][AES-256-GCM 密文][16B authTag]`，由 `scrypt`（N=16384, r=8, p=1）派生密钥，37 字节文件头作为 GCM AAD 参与认证。
 - **备份目标**：支持四种目标（一次只配一个，写入均先写临时名再改名 / S3 流式分片上传，不写本地临时副本；WebDAV 不支持分块时才临时落盘）：
   - **本地目录**（含挂载的 SMB/NFS）：校验禁止设为 `HOB_HOME` 本身、内部或上级目录；可通过 `HOB_BACKUP_DIR` 环境变量覆盖目标类型和路径。
@@ -868,7 +911,7 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
   - **S3 兼容存储**：使用 `fetch` + 手写 AWS SigV4 签名，支持 `PutObject`（大文件流式分片上传）、`ListObjectsV2`、`GetObject` 与 `DeleteObject`。
   - **WebDAV**：使用 Node 原生 `node:http` / `node:https` 与 HTTP Basic 认证（密码存 `secrets.json` 键 `backup:webdavPassword`）。上传先 `PUT` 到 `<名字>.part` 再 `MOVE` 改名，目录不存在时 `MKCOL` 逐级创建；每次备份/测试先以小文件探测 `Transfer-Encoding: chunked` 流式上传并 `PROPFIND` 核对大小，不支持（411/501 或落盘空文件）时写到 `HOB_HOME/cache` 临时文件再带 `Content-Length` 上传并在传完删除；跟随最多 5 次同主机重定向并拒绝跨主机与 HTTPS 降级重定向；自签名 HTTPS 证书首次测试连接取出 SHA-256 指纹供界面确认并固定在 `webdav.certFingerprint`，之后每次握手校验指纹一致性。
 - **计划、保留与通知**：按 `settings.backup.time`（默认每日本地时间 `04:00`）用 `croner` 调度；并发互斥（运行中再触发提示「正在备份」）。每次新备份成功上传后按 Borg 思路清理超出份数的旧备份（默认保留最近 7 天每日、4 周每周、6 个月每月），`hob-backup-pre-restore-*` 单独保留最近 3 份，其他非 Hob 文件一律不删。失败时经推送与主助手提醒一次（同一原因每天最多一次），恢复后提醒一次。各处 `.jsonl` 读取均容忍末尾半行截断。
-- **恢复**：运行中的 Hob 不直接覆盖在线文件。界面「设置 → 存储与备份 → 恢复」先为当前数据生成 `hob-backup-pre-restore-<时间>` 快照（保留最近 3 份），再按用户勾选的类别（从 `manifest.json` 实际含有的类别中选择；备份版本更新时需二次确认）流式解包暂存到 `HOB_HOME/.restore-pending/`（可在重启前取消）。`boot.ts` 与 `startHob` 在加载数据与布局迁移之前执行 `applyPendingRestore`，共用打包时的同一套排除规则（`server/src/backup-scope.ts`）与 manifest 记录的 `includeAssistantWork`，只清理与替换属于备份覆盖范围的条目，绝不删掉 `cache/`、`backup-*`、`assistants/*/jobs/*/work/`、未备份的 `assistants/*/work/`、`node_modules/`、`.venv/`、`__pycache__/` 或未选中的应用目录；勾选「应用」时先将原应用目录挪开再恢复并记入 `system/last-restore.json`；中途失败则保留 `.restore-pending` 并阻止启动。无界面或新机器恢复走命令行 `hob restore <备份文件或 URL> [--only <类别>] [--cert-fingerprint <sha256>] [--yes]`（URL 带用户名时从 `HOB_WEBDAV_PASSWORD` 或交互输入读取 Basic 认证密码），启动前校验 `system/hob.lock` 确认 Hob 未在运行。
+- **恢复**：运行中的 Hob 不直接覆盖在线文件。界面「设置 → 存储与备份 → 恢复」先为当前数据生成 `hob-backup-pre-restore-<时间>` 快照（保留最近 3 份），再按用户勾选的类别（从 `manifest.json` 实际含有的类别中选择；备份版本更新时需二次确认）流式解包暂存到 `HOB_HOME/.restore-pending/`（可在重启前取消）。`boot.ts` 与 `startHob` 在加载数据与布局迁移之前执行 `applyPendingRestore`，共用打包时的同一套排除规则（`server/src/backup-scope.ts`）与 manifest 记录的 `includeAssistantWork`，只清理与替换属于备份覆盖范围的条目，绝不删掉 `cache/`、`local/`（及位于 `HOB_HOME` 内的自定义 `HOB_USER_TOOLS_DIR`）、`backup-*`、`assistants/*/jobs/*/work/`、未备份的 `assistants/*/work/`、`node_modules/`、`.venv/`、`__pycache__/` 或未选中的应用目录；勾选「应用」时先将原应用目录挪开再恢复并记入 `system/last-restore.json`；中途失败则保留 `.restore-pending` 并阻止启动。无界面或新机器恢复走命令行 `hob restore <备份文件或 URL> [--only <类别>] [--cert-fingerprint <sha256>] [--yes]`（URL 带用户名时从 `HOB_WEBDAV_PASSWORD` 或交互输入读取 Basic 认证密码），启动前校验 `system/hob.lock` 确认 Hob 未在运行。
 ## 清理（`server/src/cleanup.ts`）
 
 定期清理与存储空间统计在后台运行，由 `CleanupService` 统一负责：定期清理总开关（`settings.cleanup.enabled`）默认关闭（已存过的照旧不迁移），三类按类别开关（`jobWork`、`cache`、`migrationBackups`）默认开启；Hob 启动后 5 分钟运行一次，之后每小时按 `croner` 触发（`0 * * * *`）；一次只运行一趟，每次清理结束在日志里记录删了哪些任务工作目录、各自释放的大小和原因。删除操作逐个执行并在间隙让出事件循环，不在任务结束那一刻同步删目录。
@@ -901,19 +944,16 @@ Hob 首次启动会安装自带的「密码库」插件，默认对所有助手�
 
 ## 部署与上线
 
-- **判断「只改了前端」的规则**：对比本次上线与上次上线之间的文件变更。只改了 `web/`、`docs/`、`.scratch/` 时算「只改了前端」，无需重启服务；改了 `shared/`（前后端共用契约）、`server/`、`bin/`、`scripts/`、`package.json` 或依赖锁文件等任何一项时，都算前后端改动，需要走排空重启。
+- **判断「只改了前端」的规则**：对比本次上线与上次上线之间的文件变更。只改了 `web/`、`docs/`、`.scratch/` 时算「只改了前端」，无需重启服务；改了 `shared/`（前后端共用契约）、`server/`、`bin/`、`scripts/`、`package.json` 或依赖锁文件等任何一项时，都算动了服务端，需要重启服务。
 - **只改前端（不重启直接切换，`scripts/build-web-release.mjs`）**：
   - 执行 `npm run build:web-release`：先把前端编进 `dist/web-releases/<构建号>/` 的临时目录，确认生成 `index.html` 后，通过软链接 + `rename` 原子切换 `dist/web` 指向它（构建失败时 `dist/web` 保持不变）。首次从真实目录切换为软链接时，会先把旧目录内容备份进 `dist/web-releases/` 再切换。
   - 默认保留最近 3 个版本目录，更早的自动清理；服务端静态中间件（`server/src/http.ts`、`server/src/web-release.ts`）在当前 `dist/web` 找不到 `/assets/*` 时回退到最近保留的 `dist/web-releases/`，确保已经打开的旧页面按需加载旧 chunk 不会 404。
   - `npm run build`（以及 `prepack` / npm 打包）会在构建前清理软链接，照旧输出普通目录 `dist/web`，不影响命令行安装与正式打包。
   - 服务端监听 `dist/web` 指向变化并通过实时通道广播 `web-update`（重连时也由 `GET /api/bootstrap` 返回 `webVersion` 比对）；前端在竖栏底部（桌面）或右下角（手机）展示紧凑的「刷新」控件，用户正在输入时不自动刷新。
-- **需要重启（排空后退出，`server/src/drain.ts`）**：
-  - 向运行中的 Hob 进程发送 `SIGUSR2`（进程 PID 可从 `HOB_HOME/system/hob.lock` 读取）：
-    1. 停止启动新的后台活：定时任务、动态巡查、主动联系、闲置整理、技能沉淀（以及首页推荐、自动清理、定时备份、后台头像写特征）不再触发；排空期间到点的定时任务写入 `HOB_HOME/system/proactive.json` 的推迟队列，重启后（或排空超时恢复后）照常补跑不丢；
-    2. 用户新发来的消息仍照常处理；
-    3. 等所有进行中的对话轮次、后台任务、沉淀与收尾完成后，以退出码 `0` 正常退出，由外部进程管理器拉起新版本；
-    4. 超时（默认 30 分钟，可通过 `HOB_HOME/system/config.json` 的 `drainTimeoutMinutes`、环境变量 `HOB_DRAIN_TIMEOUT_MINUTES` 或 `HOB_DRAIN_TIMEOUT_MS` 配置）仍未空下来时，放弃排空并恢复正常调度与被推迟的定时，同时在日志写明正在忙的助手回合与任务，不强行打断。
-- **立即停止（`SIGINT` / `SIGTERM`）**：保持原行为不变，立即停止调度与任务、将进行中的对话回合写入 `HOB_HOME/system/interrupted-turns.json`，重启后自动恢复或标出中断。
+- **动了服务端（部署脚本在外部等空闲再重启）**：
+  - 部署属于开发流程，不侵入应用本身：应用内不改变收到消息或后台调度的行为。
+  - 部署脚本在应用外面等线上空闲（没有进行中的对话轮和任务），再向进程发 `SIGTERM`（进程 PID 可从 `HOB_HOME/system/hob.lock` 读取），由 pm2 拉起新代码。
+- **正常关机（`SIGINT` / `SIGTERM`）**：立即停止调度与任务、将进行中的对话回合写入 `HOB_HOME/system/interrupted-turns.json`、正在跑的任务标成失败，重启后自动续上被打断的对话轮（悬空工具调用补失败结果）或标出中断。
 
 ## 不做（v1）
 

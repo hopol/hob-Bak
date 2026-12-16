@@ -11,6 +11,7 @@ import { applyPendingRestore, checkHobRunning, formatHobRunningStartupError } fr
 import { prepareHome } from "./layout.ts";
 import { memoryRegistry } from "./memory/registry.ts";
 import { ensurePlaywrightCli } from "./playwright-cli.ts";
+import { ensureUserToolsDirs } from "./user-tools.ts";
 
 /** 从本机导入时要读的目录（只记路径，不记密钥）。 */
 export interface LocalConfigDirs {
@@ -31,9 +32,30 @@ const INHERITED_MODEL_ENV = [
   "OPENAI_BASE_URL",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN",
   "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_FEDERATION_RULE_ID",
+  "ANTHROPIC_ORGANIZATION_ID",
+  "ANTHROPIC_SERVICE_ACCOUNT_ID",
+  "ANTHROPIC_IDENTITY_TOKEN_FILE",
+  "ANTHROPIC_WORKSPACE_ID",
+  "COPILOT_GITHUB_TOKEN",
+  "KIMI_API_KEY",
+  "META_API_KEY",
+  "RADIUS_API_KEY",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_PROJECT",
+  "GCLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "AZURE_OPENAI_BASE_URL",
+  "AZURE_OPENAI_RESOURCE_NAME",
+  "AZURE_OPENAI_API_VERSION",
+  "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_BEDROCK_SKIP_AUTH",
+  "AWS_BEDROCK_FORCE_HTTP1",
   "DEEPSEEK_API_KEY",
   "OPENROUTER_API_KEY",
   "XAI_API_KEY",
@@ -91,6 +113,12 @@ export function boot(): void {
   // 迁移要在设置引擎目录之前：engine / lore / memory 都在这次搬迁里换位置
   try {
     prepareHome(home);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  }
+  try {
+    ensureUserToolsDirs(home, process.env);
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);

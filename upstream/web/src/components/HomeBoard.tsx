@@ -2,21 +2,22 @@
 // 点「编辑首页」以后可以拖着换位置（两栏之间也能拖）、收起不要的、把收起的加回来；排布存在这台浏览器里。
 // 平时没内容的模块不出现；编辑时都摆出来，空的写一句它放什么。数据都是现有状态里的。
 // 模块标题在卡片外面，内容放在和手机首页同一套的浅灰分组卡片里（HomeBits 和 styles.css 的 .hs-*）。
-import { useEffect, useRef, useState, type CSSProperties, type DragEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type DragEvent, type FocusEvent, type ReactNode, type RefObject } from "react";
 import { currentLocale, t, tIn } from "../../../shared/i18n.ts";
-import type { AppSummary, Approval, Job } from "../../../shared/types.ts";
+import type { AppSummary, Approval, AssistantSummary, Job } from "../../../shared/types.ts";
 import type { FeedPost } from "../api.ts";
-import { addModule, hiddenModules, homeFeed, moveModule, removeModule, type HomeColumn, type HomeFeed, type HomeLayout, type HomeModuleId, type HomeUpcoming } from "../home.ts";
+import { addModule, hiddenModules, homeFeed, idleSlotPosition, moveModule, removeModule, type HomeColumn, type HomeFeed, type HomeFeedPreviewItem, type HomeLayout, type HomeModuleId, type HomeResumeItem, type HomeStarter, type HomeUpcoming } from "../home.ts";
 import { Icon } from "../icons.tsx";
+import { appUrl } from "../base-url.ts";
+import { prefersReducedMotion } from "../motion.ts";
 import { AppIcon } from "./AppIcon.tsx";
 import { Avatar } from "../sprites.tsx";
-import { chatFeed, closeFeedWatch, goHome, loadFeed, loadFeedWatch, loadHomeLayout, openApp, openApps, openFeedWatch, openJob, openRoutine, reactFeed, saveHomeLayout, seenFeed, select, shallow, starFeed, useApp, useAppSelect, type State } from "../store.ts";
+import { chatFeed, clearFeedFocus, closeFeedWatch, goHome, loadFeed, loadFeedWatch, loadHomeLayout, openApp, openApps, openFeedWatch, openJob, openRoutine, reactFeed, saveHomeLayout, seenFeed, select, shallow, starFeed, useApp, useAppSelect, type State } from "../store.ts";
 import { clock, fmtWhen } from "../util.ts";
-import { AppShot } from "./Apps.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { ErrorState } from "./ErrorState.tsx";
 import { FeedWatchList } from "./FeedWatchList.tsx";
-import { AskCard, HomeSec, LiveRow } from "./HomeBits.tsx";
+import { AskCard, HomeFeedSection, HomeSec, LiveRow, ResumeSection, StarterSection } from "./HomeBits.tsx";
 import { Masonry } from "./Masonry.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
 
@@ -53,10 +54,13 @@ function Live({ jobs, now }: { jobs: Job[]; now: number }) {
   const shown = all ? jobs : jobs.slice(0, LIVE_SHOWN);
   return (
     <HomeSec title={t("进行中")} count={jobs.length}>
-      <div className="hs-group">
+      <div className="hs-live-list">
         {shown.map((job) => <LiveRow key={job.id} job={job} now={now} />)}
         {shown.length < jobs.length ? (
-          <button className="hs-row hs-more" onClick={() => setAll(true)}>{t("还有 {n} 件", { n: jobs.length - shown.length })}</button>
+          <button className="hs-row hs-more" onClick={() => setAll(true)}>
+            <span>{t("还有 {n} 件", { n: jobs.length - shown.length })}</span>
+            <Icon name="down" size={13} />
+          </button>
         ) : null}
       </div>
     </HomeSec>
@@ -79,7 +83,7 @@ function Today({ done, upcoming, now }: { done: Job[]; upcoming: HomeUpcoming[];
   const date = new Date(now).toLocaleDateString(currentLocale() === "en" ? "en-US" : "zh-CN", { month: "long", day: "numeric", weekday: "short" });
   return (
     <HomeSec title={t("今天")} aside={<span className="hd-date">{date}</span>}>
-      <div className="hs-group">
+      <div className="hs-group hs-today-g">
         <div className="hm-tl">
           <div className="hd-line" style={{ "--now": x(now) } as CSSProperties}>
             {done.map((job) => (
@@ -92,34 +96,41 @@ function Today({ done, upcoming, now }: { done: Job[]; upcoming: HomeUpcoming[];
           </div>
           <div className="hd-ticks"><span>{`${String(first).padStart(2, "0")}:00`}</span><span>{`${String(last).padStart(2, "0")}:00`}</span></div>
         </div>
-        {upcoming.map((item) => (
-          <button key={item.routine.id} className="hs-row" onClick={() => openRoutine(item.routine.id)}>
-            <span className="hs-ic next"><Icon name="clock" size={16} /></span>
+        {upcoming.map((item, idx) => (
+          <button key={item.routine.id} className={`hs-row${idx === 0 ? " hs-next-up" : " hs-upcoming"}`} onClick={() => openRoutine(item.routine.id)}>
+            <span className={`hs-ic${idx === 0 ? " next" : " soon"}`}><Icon name="clock" size={idx === 0 ? 15 : 14} /></span>
             <span className="hs-main"><span className="hs-t">{item.routine.name}</span></span>
             <span className="hs-time">{clock(new Date(item.at))}</span>
           </button>
         ))}
-        {done.slice(0, 5).map((job) => (
-          <button key={job.id} className="hs-row" onClick={() => openJob(job.id)}>
-            <span className="hs-ic done"><Icon name="check" size={16} /></span>
-            <span className="hs-main"><span className="hs-t">{job.title}</span></span>
-            <span className="hs-time">{clock(new Date(doneAt(job)))}</span>
-          </button>
-        ))}
+        {done.length ? (
+          <div className={`hs-done-list${upcoming.length ? " has-up" : ""}`}>
+            {done.slice(0, 5).map((job) => (
+              <button key={job.id} className="hs-row hs-done" onClick={() => openJob(job.id)}>
+                <span className="hs-ic done"><Icon name="check" size={14} /></span>
+                <span className="hs-main"><span className="hs-t">{job.title}</span></span>
+                <span className="hs-time">{clock(new Date(doneAt(job)))}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
     </HomeSec>
   );
 }
 
 /** 动态：助手发的一条条，头像、名字、时间、正文，带链接块或图；先放三条，点了再看全部。
- * 「聊聊」「收藏」「不感兴趣」在卡片底下；不感兴趣收成一行，可以撤销；划进画面一半算看过。 */
-function FeedRow({ post, page }: { post: FeedPost; page?: boolean }) {
+ * 「聊聊」「收藏」「不感兴趣」在卡片底下；不感兴趣收成一行，可以撤销；划进画面一半算看过（仅当页面处于前台可见状态时才标记）。 */
+function FeedRow({ post, page, active = true }: { post: FeedPost; page?: boolean; active?: boolean }) {
   const s = useApp();
   const ref = useRef<HTMLElement>(null);
   // 打开时没看过的，这一趟一直标着：划进画面就记成看过（左栏的数马上减），点不能跟着就没了，不然一打开就分不出哪些是新的
-  const [fresh] = useState(post.unread === true);
+  const [fresh, setFresh] = useState(post.unread === true);
   useEffect(() => {
-    if (!post.unread) return;
+    if (active && post.unread) setFresh(true);
+  }, [active, post.unread]);
+  useEffect(() => {
+    if (!active || !post.unread) return;
     const el = ref.current;
     if (!el || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(([entry]) => {
@@ -130,7 +141,7 @@ function FeedRow({ post, page }: { post: FeedPost; page?: boolean }) {
     }, { threshold: 0.5 });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [post.id, post.unread]);
+  }, [active, post.id, post.unread]);
 
   if (post.reaction === "less") {
     return (
@@ -161,7 +172,7 @@ function FeedRow({ post, page }: { post: FeedPost; page?: boolean }) {
           {page ? null : <span className="hf-actions">{actions}</span>}
         </div>
         <p className="hf-text">{post.text}</p>
-        {post.image ? <img className="hf-img" src={post.image} alt="" loading="lazy" /> : null}
+        {post.image ? <img className="hf-img" src={appUrl(post.image)} alt="" loading="lazy" /> : null}
         {post.link ? (
           <a className="hf-link" href={post.link.url} target="_blank" rel="noreferrer">
             {post.link.image ? <img className="hf-link-img" src={post.link.image} alt="" loading="lazy" /> : null}
@@ -179,17 +190,40 @@ function FeedRow({ post, page }: { post: FeedPost; page?: boolean }) {
  * 「动态」：电脑上是竖栏「动态」那一整页（full：竖栏固定在最左，内容占满右边），手机上是底部「动态」标签。
  * 一条一张卡片，操作常驻在每张卡片底下，不用悬停；电脑的宽屏上两列错落排（一列到底会空出一大片），从左到右按时间先后。
  */
-export function FeedPage({ full = false, standalone = false }: { full?: boolean; standalone?: boolean }) {
+export function FeedPage({ full = false, standalone = false, active = true }: { full?: boolean; standalone?: boolean; active?: boolean }) {
   const s = useApp();
+  const pageRef = useRef<HTMLElement>(null);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
   // 和卡片上的点一样：这一趟打开时是新的，看过了也还算在「n 条新的」里
   const freshIds = useRef(new Set<string>());
-  for (const post of s.feed) if (post.unread) freshIds.current.add(post.id);
+  if (active) {
+    for (const post of s.feed) if (post.unread) freshIds.current.add(post.id);
+  }
   const fresh = s.feed.filter((post) => freshIds.current.has(post.id)).length;
+  useEffect(() => {
+    if (!active || !s.feedFocusId || s.feedLoaded === false) return;
+    const targetId = s.feedFocusId;
+    let clearTimer: number | undefined;
+    const raf = window.requestAnimationFrame(() => {
+      const root = pageRef.current;
+      const card = root ? [...root.querySelectorAll<HTMLElement>(".feed-card[data-feed-id]")].find((el) => el.dataset.feedId === targetId) : undefined;
+      if (card) {
+        card.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+        setFocusedId(targetId);
+        clearTimer = window.setTimeout(() => setFocusedId((current) => (current === targetId ? null : current)), 1800);
+      }
+      clearFeedFocus();
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (clearTimer !== undefined) window.clearTimeout(clearTimer);
+    };
+  }, [active, s.feedFocusId, s.feedLoaded, s.feed.length]);
   const watchItems = (s.feedWatch?.groups ?? []).flatMap((group) => group.items);
   const watchTotal = watchItems.length;
   const watchFailing = watchItems.filter((item) => Boolean(item.error)).length;
   return (
-    <main className={`feedpage${full ? " setpage" : ""}${standalone && !full ? " setpage narrow" : ""}`}>
+    <main ref={pageRef} className={`feedpage${full ? " setpage" : ""}${standalone && !full ? " setpage narrow" : ""}`}>
       {standalone && !full ? (
         <div className="sethead">
           <button type="button" className="hob-icon-btn" title={t("返回")} aria-label={t("返回")} onClick={() => goHome()}>
@@ -220,7 +254,11 @@ export function FeedPage({ full = false, standalone = false }: { full?: boolean;
           <DelayedSkeleton kind="cards" count={4} />
         ) : s.feed.length ? (
           <Masonry className="feed-list" gap={16}>
-            {s.feed.map((post) => <div className="feed-card" key={post.id}><FeedRow post={post} page /></div>)}
+            {s.feed.map((post) => (
+              <div className={`feed-card${focusedId === post.id ? " focus" : ""}`} data-feed-id={post.id} key={post.id}>
+                <FeedRow post={post} page active={active} />
+              </div>
+            ))}
           </Masonry>
         ) : (
           <EmptyState
@@ -234,7 +272,7 @@ export function FeedPage({ full = false, standalone = false }: { full?: boolean;
   );
 }
 
-/** 动态页下面的一层：完整的只读关注清单，按助手分组；桌面可点上方「动态」返回，手机有顶栏返回。 */
+/** 动态页下面的一层：完整的关注清单，按助手分组、支持取消关注；桌面可点上方「动态」返回，手机有顶栏返回。 */
 export function FeedWatchPage({ narrow = false }: { narrow?: boolean }) {
   const s = useApp();
   useEffect(() => {
@@ -247,7 +285,7 @@ export function FeedWatchPage({ narrow = false }: { narrow?: boolean }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  const note = t("助手列出来、代码定时去查的东西。只读；想改就在对话里跟助手说。");
+  const note = t("助手列出来、代码定时去查的东西。不需要的可以直接取消关注；想新增或修改，在对话里跟助手说。");
   return (
     <main className={`feedpage setpage feed-watch-page${narrow ? " narrow" : ""}`}>
       {narrow ? (
@@ -282,21 +320,124 @@ export function FeedWatchPage({ narrow = false }: { narrow?: boolean }) {
   );
 }
 
-/** 应用：有网页的放缩略图，没网页的一个终端图标；下面名字和今天的访问。最多四个，其余去应用页看。 */
-const APPS_SHOWN = 4;
-function Apps({ apps }: { apps: AppSummary[] }) {
+/** 首页应用快捷入口：紧凑双列，以真实 AppIcon 为统一主角，只展示名称和必要的弱化副信息；超过 4 个按页轮播。 */
+export const APPS_SHOWN = 4;
+export const APPS_CAROUSEL_MS = 7000;
+
+function AppTile({ app }: { app: AppSummary }) {
+  const sub = app.unavailable
+    ? t("地址打不开")
+    : app.visitsToday
+      ? t("今天 {n} 次访问", { n: app.visitsToday })
+      : null;
+  return (
+    <button type="button" className="ha" onClick={() => openApp(app.id)} title={app.summary}>
+      <AppIcon app={app} size={38} className="ha-ic" />
+      <span className="ha-body">
+        <span className="ha-name">{app.name}</span>
+        {sub ? <span className={`ha-sub${app.unavailable ? " warn" : ""}`}>{sub}</span> : null}
+      </span>
+    </button>
+  );
+}
+
+export function Apps({ apps }: { apps: AppSummary[] }) {
+  const pageCount = Math.ceil(apps.length / APPS_SHOWN);
+  const [page, setPage] = useState(0);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [hidden, setHidden] = useState(() => typeof document !== "undefined" && document.visibilityState === "hidden");
+  const [reduced, setReduced] = useState(prefersReducedMotion);
+  const pointerDown = useRef(false);
+
+  const currentPage = pageCount > 0 ? Math.min(page, pageCount - 1) : 0;
+
+  useEffect(() => {
+    if (page !== currentPage) setPage(currentPage);
+  }, [page, currentPage]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibility = () => setHidden(document.visibilityState === "hidden");
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = () => setReduced(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (pageCount <= 1 || hovered || focused || hidden || reduced) return;
+    const timer = window.setInterval(() => {
+      setPage((current) => (current + 1) % pageCount);
+    }, APPS_CAROUSEL_MS);
+    return () => window.clearInterval(timer);
+  }, [pageCount, hovered, focused, hidden, reduced, currentPage]);
+
+  const onBlur = (event: FocusEvent<HTMLDivElement>) => {
+    pointerDown.current = false;
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false);
+  };
+
+  if (pageCount <= 1) {
+    return (
+      <HomeSec title={t("应用")} aside={<button className="hs-link" onClick={openApps}>{t("全部")}</button>} className="hm-apps">
+        <div className="hm-apps-g">
+          <div className="ha-grid">
+            {apps.map((app) => <AppTile key={app.id} app={app} />)}
+          </div>
+        </div>
+      </HomeSec>
+    );
+  }
+
+  const pages = Array.from({ length: pageCount }, (_, index) => apps.slice(index * APPS_SHOWN, (index + 1) * APPS_SHOWN));
+
   return (
     <HomeSec title={t("应用")} aside={<button className="hs-link" onClick={openApps}>{t("全部")}</button>} className="hm-apps">
-      <div className="hs-group hm-apps-g">
-        <div className="ha-grid">
-          {apps.slice(0, APPS_SHOWN).map((app) => (
-            <button key={app.id} className="ha" onClick={() => openApp(app.id)} title={app.summary}>
-              <span className="ha-frame">
-                <AppShot app={app} className="ha-shot" />
-                <AppIcon app={app} size={46} />
-              </span>
-              <span className="ha-name"><span className={`ha-dot ${app.status}`} aria-hidden="true" />{app.name}</span>
-              {app.visitsToday ? <span className="ha-sub">{t("今天 {n} 次访问", { n: app.visitsToday })}</span> : null}
+      <div
+        className="hm-apps-g"
+        onPointerEnter={(event) => { if (event.pointerType !== "touch") setHovered(true); }}
+        onPointerLeave={(event) => { if (event.pointerType !== "touch") setHovered(false); }}
+        onPointerDown={() => { pointerDown.current = true; }}
+        onPointerUp={() => { pointerDown.current = false; }}
+        onFocus={() => {
+          if (pointerDown.current) {
+            pointerDown.current = false;
+            return;
+          }
+          setFocused(true);
+        }}
+        onBlur={onBlur}
+      >
+        <div className="ha-viewport">
+          <div className="ha-track" style={{ ["--ha-page" as string]: currentPage } as CSSProperties}>
+            {pages.map((items, index) => (
+              <div key={index} className="ha-page" aria-hidden={index !== currentPage || undefined} inert={index !== currentPage}>
+                <div className="ha-grid">
+                  {items.map((app) => <AppTile key={app.id} app={app} />)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="ha-dots" role="group" aria-label={t("应用分页")}>
+          {pages.map((_, index) => (
+            <button
+              key={index}
+              type="button"
+              className={`ha-dot-btn${index === currentPage ? " on" : ""}`}
+              aria-label={t("第 {n} 页", { n: index + 1 })}
+              aria-current={index === currentPage ? "true" : undefined}
+              onClick={() => setPage(index)}
+            >
+              <span className="ha-dot-pill" aria-hidden="true" />
             </button>
           ))}
         </div>
@@ -307,6 +448,7 @@ function Apps({ apps }: { apps: AppSummary[] }) {
 
 type BoardSource = {
   assistants: State["assistants"];
+  assistantTopics: State["assistantTopics"];
   groups: State["groups"];
   jobs: State["jobs"];
   approvals: State["approvals"];
@@ -317,6 +459,7 @@ type BoardSource = {
 };
 const NOOP_BOARD: BoardSource = {
   assistants: [],
+  assistantTopics: [],
   groups: [],
   jobs: {},
   approvals: {},
@@ -328,6 +471,7 @@ const NOOP_BOARD: BoardSource = {
 const pickNoopBoard = (): BoardSource => NOOP_BOARD;
 const pickBoardSource = (s: State): BoardSource => ({
   assistants: s.assistants,
+  assistantTopics: s.assistantTopics,
   groups: s.groups,
   jobs: s.jobs,
   approvals: s.approvals,
@@ -339,11 +483,17 @@ const pickBoardSource = (s: State): BoardSource => ({
 
 /**
  * 输入框下面的两栏。平时只摆有内容的模块，一栏都空了另一栏就居中独占；
+ * 闲时（无待处理、无进行中）把「继续上次」或首次上手建议落在用户保留的首个 asks/live 槽位，尊重排序与隐藏；
  * 编辑时每个模块都摆出来，可以拖、可以收起，底下列着收起的模块，点一下加回来。
  */
 export function HomeBoard({
   editing,
   feed,
+  assistants: assistantsProp,
+  resume,
+  feedPreview,
+  starters,
+  onPickStarter,
   now: nowProp,
   layout: layoutProp,
   onChangeLayout,
@@ -351,6 +501,11 @@ export function HomeBoard({
 }: {
   editing: boolean;
   feed?: HomeFeed;
+  assistants?: AssistantSummary[];
+  resume?: HomeResumeItem[];
+  feedPreview?: HomeFeedPreviewItem[];
+  starters?: HomeStarter[];
+  onPickStarter?: (starter: HomeStarter) => void;
   now?: number;
   layout?: HomeLayout;
   onChangeLayout?: (next: (current: HomeLayout) => HomeLayout) => void;
@@ -375,12 +530,17 @@ export function HomeBoard({
   };
   const now = nowProp ?? Date.now();
   const data = feed ?? homeFeed(storeSource, now);
+  const assistants = assistantsProp ?? storeSource.assistants;
   const has: Record<HomeModuleId, boolean> = {
     asks: data.asks.length > 0,
     live: data.live.length > 0,
     today: data.done.length > 0 || data.routines.length > 0,
     apps: data.apps.length > 0,
   };
+  const idleSlot = !editing && !has.asks && !has.live ? idleSlotPosition(layout) : null;
+  const hasResume = Boolean(resume?.length);
+  const hasFeedPreview = Boolean(feedPreview?.length);
+  const hasStarters = !hasResume && !hasFeedPreview && Boolean(starters?.length && onPickStarter);
   const body = (id: HomeModuleId): ReactNode => {
     if (!has[id]) return <HomeSec title={NAMES[id]()}><div className="hs-group hm-empty"><p className="hm-note">{NOTES[id]()}</p></div></HomeSec>;
     switch (id) {
@@ -403,37 +563,65 @@ export function HomeBoard({
     }
     change((current) => moveModule(current, dragging, column, before));
   };
-  const columns = (["main", "side"] as const).map((column) => ({ column, ids: editing ? layout[column] : layout[column].filter((id) => has[id]) }));
-  const shown = editing ? columns : columns.filter((c) => c.ids.length);
+  type Slot = { kind: "module"; id: HomeModuleId } | { kind: "idle"; idleKind: "resume" | "feed" | "starters" };
+  const columns = (["main", "side"] as const).map((column) => {
+    if (editing) return { column, slots: layout[column].map((id): Slot => ({ kind: "module", id })) };
+    const slots: Slot[] = [];
+    for (const id of layout[column]) {
+      if (has[id]) slots.push({ kind: "module", id });
+      else if (idleSlot?.column === column && idleSlot.anchor === id) {
+        if (hasResume) slots.push({ kind: "idle", idleKind: "resume" });
+        if (hasFeedPreview) slots.push({ kind: "idle", idleKind: "feed" });
+        if (hasStarters) slots.push({ kind: "idle", idleKind: "starters" });
+      }
+    }
+    return { column, slots };
+  });
+  const shown = editing ? columns : columns.filter((c) => c.slots.length);
   if (!shown.length) return null;
   const hidden = hiddenModules(layout);
   return (
     <div className={`hboard${animateIn ? " hboard-in" : ""}${editing ? " editing" : ""}${shown.length === 1 ? " single" : ""}`}>
-      {shown.map(({ column, ids }) => (
+      {shown.map(({ column, slots }) => (
         <div key={column} className={`hcol hcol-${column}`}>
-          {ids.map((id) => editing ? (
-            <div
-              key={id}
-              className={`hm-slot${dragging === id ? " dragging" : ""}`}
-              data-module={id}
-              draggable
-              onDragStart={(event) => {
-                event.dataTransfer.effectAllowed = "move";
-                event.dataTransfer.setData("text/plain", id);
-                setDragging(id);
-              }}
-              onDragEnd={() => setDragging(null)}
-              onDragOver={over(column, id)}
-              onDrop={(event) => event.preventDefault()}
-            >
-              {body(id)}
-              <button className="hm-remove" aria-label={t("从首页收起「{name}」", { name: NAMES[id]() })} onClick={() => change((current) => removeModule(current, id))}>
-                <Icon name="minus" size={14} />
-              </button>
-            </div>
-          ) : (
-            <div key={id} className="hm-slot" data-module={id}>{body(id)}</div>
-          ))}
+          {slots.map((slot) => {
+            if (slot.kind === "idle") {
+              const content = slot.idleKind === "resume"
+                ? <ResumeSection items={resume!} assistants={assistants} now={now} />
+                : slot.idleKind === "feed"
+                  ? <HomeFeedSection items={feedPreview!} now={now} />
+                  : <StarterSection starters={starters!} onPick={onPickStarter!} />;
+              return (
+                <div key={`idle-${slot.idleKind}`} className="hm-slot hm-idle-slot" data-home-idle={slot.idleKind}>
+                  {content}
+                </div>
+              );
+            }
+            const id = slot.id;
+            return editing ? (
+              <div
+                key={id}
+                className={`hm-slot${dragging === id ? " dragging" : ""}`}
+                data-module={id}
+                draggable
+                onDragStart={(event) => {
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("text/plain", id);
+                  setDragging(id);
+                }}
+                onDragEnd={() => setDragging(null)}
+                onDragOver={over(column, id)}
+                onDrop={(event) => event.preventDefault()}
+              >
+                {body(id)}
+                <button className="hm-remove" aria-label={t("从首页收起「{name}」", { name: NAMES[id]() })} onClick={() => change((current) => removeModule(current, id))}>
+                  <Icon name="minus" size={14} />
+                </button>
+              </div>
+            ) : (
+              <div key={id} className="hm-slot" data-module={id}>{body(id)}</div>
+            );
+          })}
           {editing ? <div className="hcol-drop" onDragOver={over(column, null)} onDrop={(event) => event.preventDefault()}>{t("拖到这里")}</div> : null}
         </div>
       ))}

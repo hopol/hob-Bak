@@ -4,13 +4,14 @@ import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { engineDir, loadConfig, resolveHome } from "./config.ts";
-import { DrainController } from "./drain.ts";
 import { createApp, crossOrigin } from "./http.ts";
 import { watchWebRelease } from "./web-release.ts";
 import { appsResponse } from "./apps-serve.ts";
 import { applyPendingRestore, checkHobRunning, claimHobLock, formatHobRunningStartupError } from "./backup-restore.ts";
 import { prepareHome } from "./layout.ts";
 import { createDesktopUpgrade } from "./desktop-control.ts";
+import { stopPasskeySessions } from "./passkey.ts";
+import { stopBrowserUiMonitors } from "./desktop-browser-ui.ts";
 import { createEventsUpgrade } from "./events-ws.ts";
 import { PiHost } from "./pi.ts";
 import { createRuntime, type HobRuntime } from "./runtime.ts";
@@ -27,8 +28,6 @@ export interface StartOptions {
   port?: number;
   pi?: PiHost;
   webDir?: string;
-  drainTimeoutMs?: number;
-  onDrainExit?: () => void;
   /** 关闭 HTTP 服务器时等待活动连接自然结束的宽限毫秒数，超时后强制断开残余连接。 */
   closeGraceMs?: number;
 }
@@ -37,7 +36,6 @@ export interface HobServer {
   runtime: HobRuntime;
   port: number;
   close: () => Promise<void>;
-  requestDrain: (onExit?: () => void) => boolean;
 }
 
 const DEFAULT_CLOSE_GRACE_MS = 1_500;
@@ -163,13 +161,11 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
   let detachWebSockets: (() => void) | undefined;
   let shutdownPromise: Promise<void> | undefined;
   let stopWebWatch: (() => void) | undefined;
-  const drain = new DrainController(runtime, env);
 
   const shutdown = (recordInterrupted: boolean): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
       shutdownController.abort();
-      drain.stop();
       stopWebWatch?.();
       detachWebSockets?.();
       try {
@@ -179,6 +175,8 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
         runtime.cleanup.stop();
         runtime.desktopEvents.stop();
         runtime.desktopControl.dispose();
+        stopPasskeySessions(runtime);
+        stopBrowserUiMonitors(runtime);
         runtime.routines.stop();
         runtime.proactive.stop();
         runtime.homeSuggestions.stop();
@@ -193,6 +191,8 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
         await runtime.plugins.close();
         await closeHttpServer(server, closeGraceMs);
         await closeHttpServer(appsServer, closeGraceMs);
+        await runtime.providers.beginShutdownAndDrain();
+        await runtime.pi.settleCredentialWrites();
       } finally {
         hobLock.release();
       }
@@ -207,6 +207,7 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
     // 通用技能目录里可能放着从别处来的技能：启动时给没登记的补上索引，之后改、删、回退都按索引走
     syncGeneralIndex(generalSkillsDir(home));
     runtime.jobs.recover();
+    runtime.desktopScreens.recover();
     runtime.delegations.recover();
     // 重启后插件那边挂着的请求没了：开着的表单卡作废（回调卡不靠它，照常能点）
     const restarted = t("服务已重启，这项确认已失效，请让助手重新发起。");
@@ -256,10 +257,6 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
       runtime,
       port: actualPort,
       close: () => shutdown(true),
-      requestDrain: (onExit) => drain.requestDrain(
-        onExit ?? options.onDrainExit ?? (() => void shutdown(true).finally(() => process.exit(0))),
-        options.drainTimeoutMs ? { timeoutMs: options.drainTimeoutMs } : undefined,
-      ),
     };
   } catch (error) {
     await shutdown(false).catch(() => undefined);
@@ -273,7 +270,7 @@ export function formatStartupMessage(server: HobServer): string {
   return `Hob 在 http://${server.runtime.config.host}:${server.port}${appsPart}（数据目录 ${server.runtime.home}）`;
 }
 
-/** 收到退出信号时执行优雅关机（SIGINT/SIGTERM 立即停并记下被打断回合；SIGUSR2 先排空再正常退出）。 */
+/** 收到退出信号时执行优雅关机，记录仍在运行的对话回合并退出。 */
 export function attachShutdownSignals(server: HobServer): () => void {
   let closing = false;
   const onSignal = () => {
@@ -281,21 +278,11 @@ export function attachShutdownSignals(server: HobServer): () => void {
     closing = true;
     void server.close().finally(() => process.exit(0));
   };
-  const onDrain = () => {
-    if (closing) return;
-    server.requestDrain(() => {
-      if (closing) return;
-      closing = true;
-      void server.close().finally(() => process.exit(0));
-    });
-  };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
-  process.on("SIGUSR2", onDrain);
   return () => {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
-    process.off("SIGUSR2", onDrain);
   };
 }
 

@@ -1,19 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createServer, type ViteDevServer } from "vite";
 import type { Browser, Page } from "playwright-core";
-import { launchTestBrowser } from "./chrome.ts";
+import { launchTestBrowser, startTestVite, type TestViteServer } from "./chrome.ts";
 
-let server: ViteDevServer;
+let server: TestViteServer;
 let browser: Browser;
 let page: Page;
 let baseUrl: string;
 
 beforeAll(async () => {
-  server = await createServer({ server: { port: 0, host: "127.0.0.1" } });
-  await server.listen();
-  const address = server.httpServer!.address();
-  if (!address || typeof address === "string") throw new Error("测试服务器没有端口");
-  baseUrl = `http://127.0.0.1:${address.port}`;
+  server = await startTestVite("hob-workspace-cwd-vite-");
+  baseUrl = server.url;
   browser = await launchTestBrowser();
   page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
   page.setDefaultTimeout(30_000);
@@ -85,7 +81,7 @@ describe("工作目录前端交互与只读展示", () => {
     expect(await inheritedDialog.getByLabel("工作目录（可选）").count()).toBe(0);
     await inheritedDialog.getByRole("button", { name: "取消" }).click();
 
-    // 2. 切到未绑定目录的「家里机器」，打开新建话题对话框
+    // 2. 切到未绑定目录的「运维」，打开新建话题对话框
     await page.getByRole("button", { name: "返回首页" }).click();
     await page.locator('.home-row[data-row="g-home"]').click();
     await page.getByRole("button", { name: "创建新话题" }).click();

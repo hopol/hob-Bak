@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import type {
   ClaudeCodeSettings,
+  DesktopProxyPreset,
   MemoryConfig,
   MemoryProvider,
   ModelPick,
@@ -29,6 +30,7 @@ import { checkTimezone } from "./time.ts";
 import { systemDir } from "./config.ts";
 import { checkPrice } from "./usage-prices.ts";
 import { checkProxy, DEFAULT_NO_PROXY, normalizeNoProxy, normalizeProxy } from "./network-proxy.ts";
+import { normalizeDesktopProxyPreset, normalizeDesktopProxyPresets, normalizeStoredDesktopProxyPresets } from "./desktop-proxy.ts";
 import { DEFAULT_PROACTIVE, isClockTime, isProactiveDailyLimit, isProactiveInterval, proactiveSettings } from "../../shared/proactive.ts";
 import { DEFAULT_FEED, feedSettings, isFeedDailyLimit, isFeedSearchBudget } from "../../shared/feed.ts";
 import { backgroundSettings, BACKGROUND_SWITCHES, DEFAULT_BACKGROUND } from "../../shared/background.ts";
@@ -207,7 +209,7 @@ function normalizeModels(raw: unknown, base: ModelSettings): ModelSettings {
   };
 }
 
-/** 服务商：不合法的一项丢掉（比如手改坏了文件），不影响其他项；Key 不在这里。 */
+/** 服务商：不合法的一项丢掉（比如手改坏了文件）并输出脱敏告警，不影响其他项；Key 不在这里。 */
 function normalizeProviders(raw: unknown): ProviderSettings[] {
   if (!Array.isArray(raw)) return [];
   const providers: ProviderSettings[] = [];
@@ -221,7 +223,8 @@ function normalizeProviders(raw: unknown): ProviderSettings[] {
       seen.add(provider.id);
       providers.push(provider);
     } catch {
-      // 这一项坏了：跳过
+      const safeId = id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
+      console.warn(`[hob] 已跳过无效的服务商配置项「${safeId}」，请检查设置文件并在设置页重新配置。`);
     }
   }
   return providers;
@@ -330,10 +333,16 @@ function normalize(raw: unknown, base: Settings): Settings {
     image: normalizeImageSettings(input.image, base.image),
     knowledge: { embedding: normalizeEmbeddingSettings(input.knowledge?.embedding, base.knowledge?.embedding ?? { source: "off" }) },
     search: normalizeSearch(input.search ?? base.search),
-    desktop: {
-      url: typeof input.desktop?.url === "string" ? input.desktop.url : (base.desktop?.url ?? ""),
-      enabled: typeof input.desktop?.enabled === "boolean" ? input.desktop.enabled : (base.desktop?.enabled ?? false),
-    },
+    desktop: (() => {
+      const proxyPresets = normalizeStoredDesktopProxyPresets(
+        input.desktop?.proxyPresets !== undefined ? input.desktop.proxyPresets : base.desktop?.proxyPresets,
+      );
+      return {
+        url: typeof input.desktop?.url === "string" ? input.desktop.url : (base.desktop?.url ?? ""),
+        enabled: typeof input.desktop?.enabled === "boolean" ? input.desktop.enabled : (base.desktop?.enabled ?? false),
+        ...(proxyPresets.length ? { proxyPresets } : {}),
+      };
+    })(),
     claude: {
       enabled: input.claude?.enabled === true,
       plan: input.claude?.plan === "max" ? "max" : "pro",
@@ -446,12 +455,24 @@ export class SettingsStore {
     if (!stored.settings?.models || legacyLocale || migratedSuggestOff) this.write();
   }
 
-  private write(): void {
+  private writeCandidate(candidate: SettingsFile, memoryProvider = this.memoryProvider): void {
     // 记忆提供者单独一个顶层键：没写过就不写，别把“没选过”写成“选了本地记忆”
     writeJsonAtomic(join(systemDir(this.home), FILE), {
-      ...this.file,
-      ...(this.memoryProvider ? { memory: { provider: this.memoryProvider } } : {}),
+      ...candidate,
+      ...(memoryProvider ? { memory: { provider: memoryProvider } } : {}),
     });
+  }
+
+  private write(): void {
+    this.writeCandidate(this.file, this.memoryProvider);
+  }
+
+  /** 先原子落盘，成功后再发布到内存，避免落盘失败留下脏状态。 */
+  private commit(nextFile: SettingsFile, nextMemoryProvider = this.memoryProvider): SettingsFile {
+    this.writeCandidate(nextFile, nextMemoryProvider);
+    this.file = nextFile;
+    this.memoryProvider = nextMemoryProvider;
+    return this.get();
   }
 
   get(): SettingsFile {
@@ -482,9 +503,8 @@ export class SettingsStore {
     if (!adapter?.isConfigured(this.home)) {
       throw new Error(adapter?.notConfiguredError?.() ?? "记忆来源尚未配置完成。");
     }
-    this.memoryProvider = provider;
-    this.file = { ...this.file, revision: this.file.revision + 1 };
-    this.write();
+    const nextFile: SettingsFile = { ...this.file, revision: this.file.revision + 1 };
+    this.commit(nextFile, provider);
     return this.memory();
   }
 
@@ -591,9 +611,7 @@ export class SettingsStore {
       },
       current,
     );
-    this.file = { revision: this.file.revision + 1, settings: merged };
-    this.write();
-    return this.get();
+    return this.commit({ revision: this.file.revision + 1, settings: merged });
   }
 
   /**
@@ -602,40 +620,95 @@ export class SettingsStore {
   setImage(revision: number, image: unknown): SettingsFile | undefined {
     if (revision !== this.file.revision) return undefined;
     const next = checkImageSettings(image);
-    this.file = { revision: this.file.revision + 1, settings: { ...this.get().settings, image: next } };
-    this.write();
-    return this.get();
+    return this.commit({ revision: this.file.revision + 1, settings: { ...this.get().settings, image: next } });
   }
 
   setEmbedding(revision: number, embedding: unknown): SettingsFile | undefined {
     if (revision !== this.file.revision) return undefined;
     const next = checkEmbeddingSettings(embedding);
-    this.file = { revision: this.file.revision + 1, settings: { ...this.get().settings, knowledge: { embedding: next } } };
-    this.write();
-    return this.get();
+    return this.commit({ revision: this.file.revision + 1, settings: { ...this.get().settings, knowledge: { embedding: next } } });
   }
 
   setClaude(revision: number, claude: ClaudeCodeSettings): SettingsFile | undefined {
     if (revision !== this.file.revision) return undefined;
     if (typeof claude.enabled !== "boolean" || (claude.plan !== "pro" && claude.plan !== "max") || typeof claude.executable !== "string") throw new Error("Claude Code 设置无效。");
-    this.file = { revision: this.file.revision + 1, settings: { ...this.get().settings, claude: { ...claude, executable: claude.executable.trim() } } };
-    this.write();
-    return this.get();
+    return this.commit({ revision: this.file.revision + 1, settings: { ...this.get().settings, claude: { ...claude, executable: claude.executable.trim() } } });
   }
 
-  setDesktop(revision: number, desktop: { url: string; enabled: boolean }): SettingsFile | undefined {
+  setDesktop(revision: number, desktop: { url: string; enabled: boolean; proxyPresets?: DesktopProxyPreset[] }): SettingsFile | undefined {
     if (revision !== this.file.revision) return undefined;
-    this.file = { revision: this.file.revision + 1, settings: { ...this.get().settings, desktop: { ...this.get().settings.desktop, ...desktop } } };
-    this.write();
-    return this.get();
+    const prev = this.get().settings.desktop ?? { url: "", enabled: false };
+    const nextPresets = desktop.proxyPresets !== undefined
+      ? normalizeDesktopProxyPresets(desktop.proxyPresets)
+      : (prev.proxyPresets ? normalizeStoredDesktopProxyPresets(prev.proxyPresets) : []);
+    const nextDesktop: NonNullable<Settings["desktop"]> = {
+      url: desktop.url,
+      enabled: desktop.enabled,
+      ...(nextPresets.length ? { proxyPresets: nextPresets } : {}),
+    };
+    return this.commit({ revision: this.file.revision + 1, settings: { ...this.get().settings, desktop: nextDesktop } });
+  }
+
+  /** 批量替换云桌面出口代理预设（仅非敏感字段，凭据在 secrets.json）。 */
+  setDesktopProxyPresets(revision: number, presets: unknown): SettingsFile | undefined {
+    if (revision !== this.file.revision) return undefined;
+    const normalized = normalizeDesktopProxyPresets(presets);
+    const prev = this.get().settings.desktop ?? { url: "", enabled: false };
+    const nextDesktop: NonNullable<Settings["desktop"]> = {
+      url: prev.url,
+      enabled: prev.enabled,
+      ...(normalized.length ? { proxyPresets: normalized } : {}),
+    };
+    return this.commit({ revision: this.file.revision + 1, settings: { ...this.get().settings, desktop: nextDesktop } });
+  }
+
+  /** 新建或更新单个云桌面出口代理预设（同 id 原地替换，新的排到末尾；可选 revision 做 CAS）。 */
+  setDesktopProxyPreset(presetInput: DesktopProxyPreset, revision?: number): SettingsFile | undefined {
+    if (revision !== undefined && revision !== this.file.revision) return undefined;
+    const preset = normalizeDesktopProxyPreset(presetInput);
+    const prev = this.get().settings.desktop ?? { url: "", enabled: false };
+    const existing = normalizeStoredDesktopProxyPresets(prev.proxyPresets);
+    const nextPresets = existing.some((item) => item.id === preset.id)
+      ? existing.map((item) => (item.id === preset.id ? preset : item))
+      : [...existing, preset];
+    const normalized = normalizeDesktopProxyPresets(nextPresets);
+    return this.commit({
+      revision: this.file.revision + 1,
+      settings: {
+        ...this.get().settings,
+        desktop: {
+          url: prev.url,
+          enabled: prev.enabled,
+          ...(normalized.length ? { proxyPresets: normalized } : {}),
+        },
+      },
+    });
+  }
+
+  /** 删除指定 id 的出口代理预设；不存在返回 false。 */
+  removeDesktopProxyPreset(id: string): boolean {
+    const prev = this.get().settings.desktop ?? { url: "", enabled: false };
+    const existing = normalizeStoredDesktopProxyPresets(prev.proxyPresets);
+    if (!existing.some((item) => item.id === id)) return false;
+    const remaining = existing.filter((item) => item.id !== id);
+    this.commit({
+      revision: this.file.revision + 1,
+      settings: {
+        ...this.get().settings,
+        desktop: {
+          url: prev.url,
+          enabled: prev.enabled,
+          ...(remaining.length ? { proxyPresets: remaining } : {}),
+        },
+      },
+    });
+    return true;
   }
 
   setSearch(revision: number, search: unknown): SettingsFile | undefined {
     if (revision !== this.file.revision) return undefined;
     if (!Array.isArray(search)) throw new Error("联网搜索配置无效。");
-    this.file = { revision: this.file.revision + 1, settings: { ...this.get().settings, search: normalizeSearch(search) } };
-    this.write();
-    return this.get();
+    return this.commit({ revision: this.file.revision + 1, settings: { ...this.get().settings, search: normalizeSearch(search) } });
   }
 
   setBackup(revision: number, backup: unknown): SettingsFile | undefined {
@@ -660,9 +733,7 @@ export class SettingsStore {
       throw new Error("SSH 端口须为 1–65535 的整数。");
     }
     const next = normalizeBackupSettings(raw, this.settings.backup ?? DEFAULT_BACKUP_SETTINGS);
-    this.file = { revision: this.file.revision + 1, settings: { ...this.get().settings, backup: next } };
-    this.write();
-    return this.get();
+    return this.commit({ revision: this.file.revision + 1, settings: { ...this.get().settings, backup: next } });
   }
 
   /**
@@ -681,12 +752,10 @@ export class SettingsStore {
     } else {
       models.thinking = { ...(models.thinking ?? {}), [key]: checkThinkingMap(levels) };
     }
-    this.file = {
+    return this.commit({
       revision: this.file.revision + 1,
       settings: { ...this.get().settings, models },
-    };
-    this.write();
-    return this.get();
+    });
   }
 
   /** 存一个模型的自定单价（price 为 null = 恢复默认）。不合法直接抛错，界面显示原因。 */
@@ -700,35 +769,63 @@ export class SettingsStore {
     const settings = { ...this.settings };
     if (Object.keys(prices).length) settings.usage = { prices };
     else delete settings.usage;
-    this.file = { revision: this.file.revision + 1, settings };
-    this.write();
-    return this.get();
+    return this.commit({ revision: this.file.revision + 1, settings });
   }
 
-  /** 新建或改一个服务商（Key 不在这里，见 secrets.json）。 */
+  /** 新建或改一个服务商（Key 不在这里，见 secrets.json）。先落盘成功再发布内存状态。 */
   setProvider(provider: ProviderSettings): SettingsFile {
     // 改已有的原地替换（列表顺序不跳），新的排到最后
     const providers = this.settings.providers;
     const next = providers.some((item) => item.id === provider.id)
       ? providers.map((item) => (item.id === provider.id ? provider : item))
       : [...providers, provider];
-    this.file = {
+    return this.commit({
       revision: this.file.revision + 1,
       settings: { ...this.get().settings, providers: next },
-    };
-    this.write();
-    return this.get();
+    });
   }
 
-  /** 删服务商；不在里面就返回 false。 */
+  /** 删服务商；不在里面就返回 false。先落盘成功再发布内存状态。 */
   removeProvider(id: string): boolean {
     const providers = this.settings.providers;
     if (!providers.some((provider) => provider.id === id)) return false;
-    this.file = {
+    this.commit({
       revision: this.file.revision + 1,
       settings: { ...this.get().settings, providers: providers.filter((provider) => provider.id !== id) },
-    };
-    this.write();
+    });
     return true;
+  }
+
+  /** 原子更新受影响的服务商条目与思考档映射（供批量导入与精准回滚复用，先落盘再发布内存）。 */
+  updateProvidersAndThinking(options: {
+    upsertProviders?: ProviderSettings[];
+    removeProviderIds?: readonly string[];
+    thinkingPatch?: Record<string, ThinkingLevelMapSetting | undefined>;
+  }): SettingsFile {
+    const currentSettings = this.get().settings;
+    let providers = [...currentSettings.providers];
+    if (options.removeProviderIds?.length) {
+      const removeSet = new Set(options.removeProviderIds);
+      providers = providers.filter((p) => !removeSet.has(p.id));
+    }
+    for (const provider of options.upsertProviders ?? []) {
+      const idx = providers.findIndex((p) => p.id === provider.id);
+      if (idx >= 0) providers[idx] = provider;
+      else providers.push(provider);
+    }
+    const models = { ...currentSettings.models };
+    if (options.thinkingPatch) {
+      const nextThinking = { ...(models.thinking ?? {}) };
+      for (const [ref, value] of Object.entries(options.thinkingPatch)) {
+        if (value === undefined) delete nextThinking[ref];
+        else nextThinking[ref] = value;
+      }
+      if (Object.keys(nextThinking).length) models.thinking = nextThinking;
+      else delete models.thinking;
+    }
+    return this.commit({
+      revision: this.file.revision + 1,
+      settings: { ...currentSettings, providers, models },
+    });
   }
 }

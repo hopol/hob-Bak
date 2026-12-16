@@ -75,8 +75,13 @@ function checkTree(root: string): void {
 export class PluginSources {
   private pending = new Map<string, Promise<void>>();
   private attempted = new Map<string, number>();
+  private refreshSeq = new Map<string, number>();
   onChanged?: () => void;
   isRefreshing(id: string): boolean { return this.pending.has(id); }
+  sourceRefreshKey(id: string, source?: PluginSource): string {
+    const meta = source ?? this.list().find((s) => s.id === id);
+    return `${meta?.updatedAt ?? ""}\0${meta?.url ?? ""}\0${this.refreshSeq.get(id) ?? 0}`;
+  }
   constructor(readonly home: string, private readonly proxy: () => ProxyEnvironmentSettings = () => ({ proxy: "", noProxy: "" }), private readonly officialUrl = OFFICIAL_SOURCE_URL) {}
   private get root() { return join(this.home, "cache", "plugin-sources"); }
   private get statePath() { return join(this.home, "system", "plugin-sources.json"); }
@@ -115,6 +120,7 @@ export class PluginSources {
     if (this.pending.has(id)) throw new Error("插件源正在更新，请稍后再试");
     this.save(this.list().filter(s => s.id !== id));
     rmSync(this.dir(id), { recursive: true, force: true });
+    this.refreshSeq.set(id, (this.refreshSeq.get(id) ?? 0) + 1);
     this.onChanged?.();
   }
   async open(): Promise<void> {
@@ -148,7 +154,7 @@ export class PluginSources {
         const branch = hash < 0 ? "" : source.url.slice(hash + 1);
         if (!url || url.startsWith("-") || (hash >= 0 && (!branch || branch.startsWith("-")))) throw new Error("仓库地址或分支无效");
         try {
-          await exec("git", ["-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "clone", "--depth", "1", ...(branch ? ["--branch", branch] : []), "--", url, temp], { timeout: 30_000, maxBuffer: 1024 * 1024, env: { ...proxyEnvironment(scrubSubprocessEnv(process.env), this.proxy()), GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
+          await exec("git", ["-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "clone", "--depth", "1", ...(branch ? ["--branch", branch] : []), "--", url, temp], { timeout: 30_000, maxBuffer: 1024 * 1024, env: { ...proxyEnvironment(scrubSubprocessEnv(process.env, undefined, { home: this.home, userTools: false }), this.proxy()), GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("这台机器没有装 git，可以改填索引 JSON 的地址");
           throw new Error(`git 拉取失败：${reason(error)}`);
@@ -176,6 +182,7 @@ export class PluginSources {
           error: undefined,
         };
       }));
+      this.refreshSeq.set(id, (this.refreshSeq.get(id) ?? 0) + 1);
       this.onChanged?.();
     } catch (error) {
       this.save(this.list().map(s => s.id === id ? { ...s, error: reason(error) } : s));

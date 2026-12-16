@@ -3,7 +3,11 @@ name: hob-routine-check
 description: 给定时任务写检查脚本（create_routine、update_routine 的 check）之前读：输出怎么处理、怎么记住上次看到哪里、脚本里怎么调你的工具、存之前怎么验。
 metadata:
   title: 写检查脚本
-  checked: 2026-12-10
+  # 2026-12-14 核过：routines.ts 仅基于 buildRouterTools 过滤 scriptToolList，检查脚本不含任何云桌面工具（含 desktop_browser_ui 及 browserHandoff）或浏览器环境，不为定时检查开云桌面权限
+  # 434 核过：登录仍只供对话和任务使用，例行检查脚本不提供云桌面工具。
+  # 441 核过：router-tools.ts 只把建话题时的工作目录锁换成归属树判断，和检查脚本无关。
+  # 2026-12-16 核过：router-tools.ts 挂载 search_market_apps，不进入 scriptToolList，检查脚本工具集合无变化。
+  checked: 2026-12-16
   sources: server/src/router-tools.ts server/src/routines.ts server/src/script-tools.ts
 ---
 
@@ -32,7 +36,7 @@ metadata:
 node --input-type=module -e 'console.log(await tools.find_knowledge({ days: 1 }))'
 ```
 
-脚本里只提供可脚本化工具（联网、知识库、生图与插件工具），不含 Webhook 管理这类仅限对话的工具；不确定有哪些，用 `tools.$list()` 看。
+脚本里只提供可脚本化工具（联网、知识库、生图与插件工具），不含 Webhook 管理这类仅限对话的工具，也不含任何云桌面工具（如 `desktop_files`、`desktop_screen`、`desktop_exec`、`desktop_app`、窗口或浏览器命令）；不确定有哪些，用 `tools.$list()` 看。
 
 ## 存之前先跑一遍
 

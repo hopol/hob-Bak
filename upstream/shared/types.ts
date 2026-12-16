@@ -1,5 +1,6 @@
 // Hob 前后端共用的契约。改这里 = 两边一起改。说明见 docs/architecture.md。
 import type { SearchSettings } from "./search.ts";
+import type { LocalMemoryIssueInfo } from "./local-memory.ts";
 import type { Locale } from "./i18n.ts";
 import type { CardRecord } from "./cards.ts";
 import type { AvatarSeries, GeneratedAvatarCharacter } from "./avatar-series.ts";
@@ -8,12 +9,25 @@ import type { AppIconPresetName, AppIconTint } from "./app-icons.ts";
 import type { Face } from "./faces.ts";
 export type { Face };
 export type {
+  AppCardOutcome,
+  AppEnvCardField,
+  AppEnvCardSpec,
+  AppEnvFrozenField,
+  AppInstallCardSpec,
+  AppInstallFrozenField,
+  AppInstallSnapshot,
   Card,
+  CardActionDescriptor,
   CardActionRequest,
   CardActionResult,
+  CardBadge,
+  CardBadgeTone,
+  CardBadgeValue,
   CardBehavior,
   CardButton,
   CardButtonType,
+  CardCallout,
+  CardCalloutTone,
   CardChecker,
   CardCollapsiblePanel,
   CardColumn,
@@ -26,9 +40,11 @@ export type {
   CardForm,
   CardHeader,
   CardImg,
+  CardInlineSource,
   CardInput,
   CardInputType,
   CardInteractiveContainer,
+  CardItem,
   CardMarkdown,
   CardMultiSelectStatic,
   CardOwner,
@@ -36,9 +52,18 @@ export type {
   CardOwnerPlugin,
   CardOverflow,
   CardOverflowOption,
+  CardPendingDelivery,
+  CardProgress,
+  CardProgressStep,
+  CardProgressStepStatus,
   CardRecord,
   CardSelectOption,
   CardSelectStatic,
+  CardShare,
+  CardShareItem,
+  CardShareStyle,
+  CardStat,
+  CardStatTone,
   CardTable,
   CardTableColumn,
   CardText,
@@ -46,6 +71,7 @@ export type {
   CardValidationError,
   CardValidationMode,
   CardValidationResult,
+  CardValuesRequest,
   ValidatedCard,
 } from "./cards.ts";
 
@@ -318,13 +344,16 @@ export interface PluginInstallProgress {
 export type PluginRunMode = "resident" | "idle";
 
 export interface PluginView {
-  plugin: { id: string; version: string; source: string; sourceName?: string; enabled: boolean; runMode?: PluginRunMode; assistants?: string[]; tools: Record<string, { enabled?: boolean }>; config: Record<string, unknown>; profiles?: { id: string; name: string; config: Record<string, unknown> }[]; needsApproval?: boolean; capabilityChanges?: string[]; updateError?: string };
+  /** fillTotp：凭据插件的「代填两步验证码」开关（默认关）；usePasskeys：凭据插件的「使用通行密钥」开关（默认关）；supportsPasskeys：插件按凭据协议声明了能存取通行密钥（有这一项的凭据插件才显示那个开关） */
+  plugin: { id: string; version: string; source: string; sourceName?: string; enabled: boolean; runMode?: PluginRunMode; fillTotp?: boolean; usePasskeys?: boolean; assistants?: string[]; tools: Record<string, { enabled?: boolean }>; config: Record<string, unknown>; profiles?: { id: string; name: string; config: Record<string, unknown> }[]; needsApproval?: boolean; capabilityChanges?: string[]; updateError?: string };
   canSleep?: boolean;
   manifest: Record<string, unknown>;
   config: Record<string, Record<string, unknown>>;
   profiles?: PluginProfileView[];
   missing: string[];
   credentialRoles?: PluginCredentialRole[];
+  /** 这个凭据插件的 list / secret / save 都声明了 passkeys: true：能存取通行密钥 */
+  supportsPasskeys?: boolean;
   /** 工具插件通过 _meta["hob/login"] 声明的登录能力与状态 */
   login?: PluginToolLoginView;
   skills?: string[];
@@ -340,17 +369,68 @@ export interface PluginView {
 export interface PluginAvatarSeriesView { id: string; name: string; errors: string[] }
 export interface PluginsView { plugins: PluginView[]; migrationErrors: string[]; providerHost?: ProviderHostStatusView }
 export interface PluginSourceView { id: string; name: string; subtitle?: string; url: string; updatedAt?: string; error?: string; refreshing?: boolean; git?: boolean; official?: boolean }
+export type AppConfigValue = string | number | boolean | (string | number | boolean)[];
 export interface AppConfigFieldView {
   type: "string" | "number" | "boolean" | "file" | "directory";
   title?: string;
   description?: string;
   required?: boolean;
-  default?: string | number | boolean | (string | number | boolean)[];
+  default?: AppConfigValue;
   options?: (string | number | boolean)[];
   multiple?: boolean;
   sensitive?: boolean;
   min?: number;
   max?: number;
+}
+export interface AppConfigFieldState extends AppConfigFieldView {
+  /** 对应环境变量名（app.json config 的键） */
+  key: string;
+  /** 非敏感项已存值；未设置或 sensitive: true 时恒省略 */
+  value?: AppConfigValue;
+  /** 敏感项是否已设置（仅 sensitive: true 时存在，绝不返回明文） */
+  configured?: boolean;
+}
+export interface AppCustomEnvItem {
+  key: string;
+  sensitive: boolean;
+  /** 非敏感项值；sensitive: true 时恒省略 */
+  value?: string;
+  /** 敏感项是否已在 secrets.json 中设置 */
+  configured?: boolean;
+  /** 若 app.json 后续新增了同名键，标记此历史自定义项已被配置项覆盖 */
+  conflictWithConfig?: boolean;
+}
+export interface AppConfigView {
+  appId: string;
+  /** app.json 声明的结构化配置项（按声明顺序） */
+  fields: AppConfigFieldState[];
+  /** 当前缺失的必填配置项 key */
+  missing: string[];
+  /** 自定义环境变量（按 key 排序） */
+  customEnv: AppCustomEnvItem[];
+  /** app.json 存在但解析/校验失败时的可读提示 */
+  schemaError?: string;
+}
+export interface AppCustomEnvInput {
+  key: string;
+  sensitive?: boolean;
+  /** 敏感项省略表示保留 secrets.json 现值；普通项升级为敏感项且省略表示迁移现值 */
+  value?: string;
+}
+export interface AppConfigUpdateRequest {
+  /** 声明配置增量更新：省略=不变，null=清空，具体值=校验后写入 */
+  config?: Record<string, AppConfigValue | null>;
+  /** 自定义环境变量目标全量列表（省略表示不修改自定义 env） */
+  customEnv?: AppCustomEnvInput[];
+  /** 运行中应用保存后是否自动重启（默认 true；未运行时忽略，不会自动启动） */
+  restart?: boolean;
+}
+export interface AppConfigUpdateResponse {
+  app: AppSummary;
+  config: AppConfigView;
+  restarted: boolean;
+  /** 配置已落盘，但重启未就绪/失败时的脱敏报错（不回滚已保存配置） */
+  restartError?: string;
 }
 export interface AppManifestView {
   id: string;
@@ -376,6 +456,8 @@ export interface CatalogAppItem {
   sourceSubtitle?: string;
   official: boolean;
   installedAssistants: string[];
+  /** 目录与清单的防 TOCTOU 快照摘要（与 install_market_app 确认卡复用同一快照函数） */
+  snapshot?: string;
   error?: string;
 }
 export interface PluginCatalogView {
@@ -391,12 +473,32 @@ export interface PluginLoginView {
   folder?: string;
   hasPassword: boolean;
   hasTotp: boolean;
+  /** 这条登录存了通行密钥（只是有没有）和它们所属的网站（rpId）；私钥不进列表 */
+  hasPasskey?: boolean;
+  rpIds?: string[];
 }
 export interface PluginLoginsView { service: string; logins: PluginLoginView[]; folders: string[] }
 
-export interface PluginPatch { enabled?: boolean; runMode?: PluginRunMode; assistants?: string[] | null; tools?: Record<string, { enabled?: boolean }> }
+/**
+ * 凭据协议里的一条通行密钥（字段名对齐 Bitwarden 登录条目的 fido2Credentials，方便外部插件直接映射）：
+ * credentialId、userHandle 是 base64，keyValue 是 PKCS#8 的 ECDSA P-256 私钥（base64），counter 是签名计数（每次验证加一，存回密码管理器），
+ * rpId 是这把钥匙属于哪个网站，discoverable 是不是可发现（驻留）密钥，userName 是注册时网站记的用户名。
+ */
+export interface PasskeyCredential {
+  credentialId: string;
+  rpId: string;
+  userHandle: string;
+  keyValue: string;
+  counter: number;
+  discoverable: boolean;
+  userName?: string;
+}
+
+export interface PluginPatch { enabled?: boolean; runMode?: PluginRunMode; fillTotp?: boolean; usePasskeys?: boolean; assistants?: string[] | null; tools?: Record<string, { enabled?: boolean }> }
 
 export interface LoginAutoEntry {
+  /** 旧记录不含提交许可。 */
+  scope?: LoginApprovalScope;
   provider: string;
   itemId: string;
   host: string;
@@ -482,8 +584,9 @@ export interface ModelsView {
   roster: (RosterEntry & { unavailable?: boolean })[]; // 名单（unavailable 表示服务商删了或者没有 Key）
 }
 
-/** 兼容接口的协议。 */
-export type ProviderApi = "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
+/** 兼容接口的常用协议（界面预设选项）；完整协议由 pi 引擎决定，允许透传任意字符串。 */
+export type KnownProviderApi = "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
+export type ProviderApi = KnownProviderApi | (string & {});
 
 /** 兼容接口里的一个模型；extra 原样透传给引擎的模型配置（compat、thinkingLevelMap 之类）。 */
 export interface ProviderModelSetting {
@@ -516,8 +619,43 @@ export interface CustomProviderSettings {
 
 export type ProviderSettings = BuiltinProviderSettings | CustomProviderSettings;
 
-/** 已配的服务商（Key 只报配没配，永不回显）。 */
-export type ProviderView = ProviderSettings & { keyConfigured: boolean };
+/** OAuth 状态错误码（供前端按语言本地化展示）。 */
+export type ProviderOAuthErrorCode =
+  | "refresh_failed"
+  | "refresh_revoked"
+  | "refresh_network"
+  | "refresh_missing_fields"
+  | "expired_no_refresh"
+  | "expiring_soon_no_refresh"
+  | "blocked_provider"
+  | "binding_mismatch";
+
+/** 服务商的 OAuth 凭据状态（不含令牌明文，只展示登录状态与过期时间）。 */
+export interface ProviderOAuthStatus {
+  loggedIn: boolean;
+  /** 过期时间（ISO 8601）；无固定过期时间时省略 */
+  expiresAt?: Iso;
+  /** 最早不可用时间（ISO 8601）：不可自动刷新凭据对齐 SDK 5 分钟刷新阈值 */
+  usableUntil?: Iso;
+  /** 当前是否已过期 / 进入不可刷新失效窗口 */
+  expired: boolean;
+  /** 服务端判定的真实自动刷新能力（纯自定义、静态凭据或缺少刷新必要字段为 false） */
+  canRefresh?: boolean;
+  /** 最近一次尝试刷新失败（需要重新登录并重新导入或检查网络） */
+  refreshFailed?: boolean;
+  /** 结构化错误码（不含令牌明文） */
+  errorCode?: ProviderOAuthErrorCode;
+  /** 最近一次刷新失败的提示（不含令牌明文） */
+  error?: string;
+}
+
+/** 已配的服务商（Key 只报配没配，OAuth 只报登录状态与过期时间，永不回显明文）。 */
+export type ProviderView = ProviderSettings & {
+  keyConfigured: boolean;
+  /** 已存凭据与当前目标/协议/类型绑定不符或缺失，旧凭据已禁用，需重新填写或重新导入 */
+  credentialReconfirmRequired?: boolean;
+  oauth?: ProviderOAuthStatus;
+};
 
 /** 一个模型现在的思考档：档位 + 发给服务商的字符（自定义或默认，Hob 算出来的）。 */
 export interface ModelThinkingView {
@@ -572,10 +710,12 @@ export interface ProvidersView {
   providers: ProviderView[];
   /** 来自插件的模型服务商（不在 settings.providers 中编辑） */
   pluginProviders?: PluginProviderSummary[];
-  builtin: { id: string; name: string }[];
+  builtin: { id: string; name: string; supportsApiKey?: boolean; supportsOAuth?: boolean }[];
   settings: SettingsFile;
   /** 每个已配置服务商的模型和思考档，键是服务商 id；服务商详情里列模型、编辑思考档 */
   models: Record<string, ModelThinkingView[]>;
+  /** 本次批量导入的逐项结果（仅 POST /api/providers/import 返回） */
+  importResults?: ProviderImportResultItem[];
 }
 
 /** PUT /api/models/thinking：存一个模型的自定义思考档。 */
@@ -596,26 +736,106 @@ export interface DiscoveredModels {
   models: { id: string; name?: string }[];
 }
 
-/** 导入时 Key 怎么来：字面值 / 环境变量 / 命令（不执行）/ 没有。 */
-export type ProviderImportKey = "literal" | "env" | "command" | "none";
+/** 导入时 Key / 凭据怎么来：字面值 / 环境变量 / 命令（不执行）/ OAuth 登录 / 没有。 */
+export type ProviderImportKey = "literal" | "env" | "command" | "oauth" | "none";
 
-/** GET /api/providers/import：本机配置里能导入的一个服务商（不带 Key 明文）。 */
+/** 导入条目的结构化说明码（前端可按语言渲染）。 */
+export type ProviderImportNoteCode =
+  | "command_key"
+  | "env_consent_required"
+  | "env_not_allowed"
+  | "env_stripped_on_boot"
+  | "env_missing"
+  | "oauth_blocked_subscription"
+  | "oauth_subscription_disabled"
+  | "oauth_unsupported_builtin"
+  | "oauth_only_builtin_key"
+  | "oauth_invalid"
+  | "oauth_expired_no_refresh"
+  | "oauth_custom_no_refresh"
+  | "oauth_builtin_missing_refresh"
+  | "oauth_rotation"
+  | "oauth_expired_rotation"
+  | "oauth_static_copy"
+  | "id_conflict_builtin"
+  | "id_conflict_plugin"
+  | "invalid_id"
+  | "missing_api"
+  | "unsupported_custom_api"
+  | "missing_base_url"
+  | "invalid_base_url"
+  | "cross_origin_model_url"
+  | "missing_models"
+  | "unsupported_credential_type";
+
+/** 导入条目的附加结构化告警（例如多条被跳过的请求头原因，避免互相覆盖或被主 noteCode 吞掉）。 */
+export type ProviderImportWarningCode =
+  | "header_command_skipped"
+  | "header_env_consent_required"
+  | "header_env_not_allowed"
+  | "header_env_stripped_on_boot"
+  | "header_env_missing"
+  | "model_api_key_ignored"
+  | "insecure_http_credentials"
+  | "config_only_overwrite";
+
+export interface ProviderImportWarning {
+  code: ProviderImportWarningCode;
+  /** 涉及的请求头名或模型 ID（不含任何秘密值） */
+  name?: string;
+  /** 涉及的环境变量名列表（不含任何值） */
+  vars?: string[];
+}
+
+/** GET /api/providers/import：本机配置里能导入的一个服务商（不带 Key/令牌明文）。 */
 export interface ProviderImportItem {
   id: string;
   kind: "custom" | "builtin";
   api?: ProviderApi;
   baseUrl?: string;
+  /** 规范化目标源（scheme + host + port），用于覆盖前核对接收方 */
+  targetOrigin?: string;
+  /** 现有同 id 服务商的安全目标地址（仅 exists=true 且为 custom 时存在，便于覆盖前比对变化） */
+  existingBaseUrl?: string;
+  /** 现有同 id 服务商的规范化目标源 */
+  existingTargetOrigin?: string;
   models: number;
   key: ProviderImportKey;
+  /** 引用的环境变量名（预览仅返回引用名，不读取宿主 process.env） */
+  envVars?: string[];
+  /** 在独立白名单内、允许逐项同意读取的环境变量名 */
+  allowedEnvVars?: string[];
+  /** OAuth 条目的登录状态与过期时间（不含令牌明文） */
+  oauth?: ProviderOAuthStatus;
+  /** 非本地 HTTP 目标且将携带凭据：需用户显式告警确认 */
+  insecureHttpWarning?: boolean;
+  /** 覆盖已有已认证服务商但导入项不含可用凭据（或需显式选择仅配置覆盖） */
+  configOnlyOverwrite?: boolean;
   exists: boolean; // 已经配置过，导入会覆盖
   selectable: boolean; // 不可选时 note 写原因
+  noteCode?: ProviderImportNoteCode;
   note?: string;
+  /** 多条附加告警（请求头跳过、模型 apiKey 忽略、非本地 HTTP 等） */
+  warnings?: ProviderImportWarning[];
 }
 
-/** GET /api/providers/import：本机能导入的服务商 + 来源目录（界面显示用）。 */
+/** POST /api/providers/import：逐项导入结果。 */
+export interface ProviderImportResultItem {
+  id: string;
+  ok: boolean;
+  status: "imported" | "skipped" | "failed";
+  targetOrigin?: string;
+  error?: string;
+}
+
+/** GET /api/providers/import：本机能导入的服务商 + 来源目录 + 短期一次性预览 ID（界面显示用）。 */
 export interface ProviderImportView {
+  previewId: string;
+  expiresAt: Iso;
   source: string;
   items: ProviderImportItem[];
+  /** 来源文件存在损坏、超限、不可读或路径冲突时的安全告警摘要（不含绝对路径和秘密） */
+  sourceErrors?: string[];
 }
 
 /** GET /api/memory/lore/import：本机的 Lore 连接（不带 Token 明文）。 */
@@ -773,7 +993,16 @@ export interface AvatarGenView {
   notice?: string;
 }
 
-export type RouterActivity = { state: "thinking" | "tool"; label: string };
+export type RouterActivity = {
+  state: "thinking" | "tool";
+  label: string;
+  /** 这一轮开始的时间 */
+  startedAt?: Iso;
+  /** 当前做到第几步 */
+  step?: number;
+  /** 最近一步推进的时间 */
+  lastStepAt?: Iso;
+};
 
 export interface AssistantSummary extends Assistant {
   last?: { text: string; at: Iso }; // 对话最后一条（列表第二行）
@@ -1085,6 +1314,32 @@ export interface JobTranscript {
   steps: JobStep[];
 }
 
+/** 这一轮对话在回复气泡上附带的轻量过程摘要（只在用过工具的最后一回复上带） */
+export interface TurnSummary {
+  tools: number;
+  durationMs?: number;
+  /** 群聊里对应成员会话中的助手消息 id（如 "a-6"），用于按轮切步骤时精确定位 */
+  sessionItemId?: string;
+}
+
+/** GET /api/assistants/:id/turns/:itemId（含 topic、群聊与正在跑的 current） */
+export interface TurnTranscript {
+  assistantId: string;
+  groupId?: string;
+  topicId?: string;
+  /** 这一轮最后一条助手消息的 item id；正在跑时为空 */
+  itemId?: string;
+  running: boolean;
+  startedAt: Iso;
+  endedAt?: Iso;
+  durationMs?: number;
+  toolCount: number;
+  /** 最近一步推进的时间（正在跑时显示「上一步 x 分钟前」） */
+  lastStepAt?: Iso;
+  cwd?: string;
+  steps: JobStep[];
+}
+
 /** GET /api/jobs?assistantId&status&before&limit（工作记录） */
 export interface JobsPage {
   jobs: Job[]; // 新的在前
@@ -1150,6 +1405,8 @@ export interface Job {
   workCleaned?: { at: Iso; reason: "age" | "disk"; bytes: number };
   /** 发布应用到市场任务的参数与已导出信息 */
   appPublish?: JobAppPublish;
+  /** 本任务使用的云桌面屏幕配置（缺省使用助手主屏） */
+  desktop?: JobDesktopConfig;
   activity: ActivityLine[]; // 最近 200 行
 }
 
@@ -1200,14 +1457,84 @@ export type UriMatchMode = 0 | 1 | 2 | 3 | 4 | 5;
 /** 凭据服务商返回的网址条目：可以是字符串（老插件），也可以带按条匹配方式。 */
 export type CredentialUri = string | { uri: string; match?: UriMatchMode | null };
 
+export interface FillLoginCandidateCapabilities {
+  canSecret: boolean;
+  canSave: boolean;
+  fillTotp: boolean;
+  usePasskeys: boolean;
+  supportsPasskeys: boolean;
+}
+
 export interface FillLoginCandidate {
   provider: string;
   providerName: string;
+  /** 来源服务名（插件含多个服务时区分具体来源） */
+  service?: string;
   id: string;
   name: string;
   username: string;
   folder?: string;
+  /** 账号用途标签（仅接受非敏感元数据，绝不读取备注 notes） */
+  purpose?: string;
   uris: CredentialUri[];
+  /**
+   * 这条登录是否存了密码（凭据插件 list 返回的 hasPassword）：
+   * true 明确有密码，false 明确无密码（如仅通行密钥/仅动态口令），undefined 表示老插件未声明（未知）。
+   */
+  hasPassword?: boolean;
+  /** 这条登录存了两步验证密钥（凭据插件 list 返回的 hasTotp） */
+  hasTotp?: boolean;
+  /** 这条登录存了通行密钥（凭据插件 list 返回的 hasPasskey）和它们属于哪些网站（rpIds） */
+  hasPasskey?: boolean;
+  rpIds?: string[];
+  /** 按当前真实页面匹配到的网址作用域与匹配模式（用于排序、去重和后续 UI 展示） */
+  matchScope?: string;
+  matchMode?: UriMatchMode;
+  /** 所属凭据提供者的公开能力开关快照（不含任何凭据或私钥） */
+  capabilities?: FillLoginCandidateCapabilities;
+}
+
+/** 单个凭据提供者在本次查询中的状态分类（仅含脱敏状态，绝不披露当前助手无权访问的库）。 */
+export type CredentialProviderStatus =
+  | "ok"
+  | "empty"
+  | "unconfigured"
+  | "unauthorized"
+  | "needs_login"
+  | "locked"
+  | "disabled"
+  | "timeout"
+  | "failed"
+  | "unavailable";
+
+/** 整体查询完整性：complete=所有已启用库均返回确定结果，partial=至少一个成功且至少一个未就绪/失败，unknown=无确定结果。 */
+export type CredentialQueryCompleteness = "complete" | "partial" | "unknown";
+
+export interface CredentialProviderCapabilities extends FillLoginCandidateCapabilities {
+  canList: boolean;
+}
+
+export interface CredentialProviderReport {
+  provider: string;
+  providerName: string;
+  service?: string;
+  status: CredentialProviderStatus;
+  /** 该提供者命中的可用候选数（仅查询成功时填写，失败或未就绪时省略以区分未知） */
+  matchedCount?: number;
+  /** 该提供者中存在但对当前页面或方式不适用的条数 */
+  inapplicableCount?: number;
+  capabilities?: CredentialProviderCapabilities;
+  /** 脱敏后的简短状态原因或可执行建议（不含密码、密钥、令牌） */
+  reason?: string;
+  durationMs?: number;
+}
+
+/** 按用户名分组后的候选视图（仅供展示分组，绝不合并不同来源的密码、验证码、通行密钥或授权状态）。 */
+export interface FillLoginCandidateGroup {
+  key: string;
+  label: string;
+  candidates: FillLoginCandidate[];
+  multiProvider: boolean;
 }
 
 export type PasswordCharacter = "lowercase" | "uppercase" | "numbers" | "symbols";
@@ -1229,12 +1556,126 @@ export interface FillNewPasswordApproval {
   state?: "pending" | "filled" | "rejected" | "failed";
   result?: string;
 }
+/** 本次登录批准明确授权的认证方式（写明后才允许对应连续步骤，不静默扩权）。 */
+export type LoginAuthorizedMethod = "password" | "totp" | "passkey";
+
+/** 登录批准卡或录入卡明确覆盖的执行范围元数据（供卡片展示与服务端执行守卫共用）。 */
+export interface LoginApprovalScope {
+  methods: LoginAuthorizedMethod[];
+  /** 是否允许在已核对的目标登录页内自动点击明确的下一步/登录/验证按钮并推进连续步骤 */
+  autoSubmit?: boolean;
+}
+
+/** 单次登录流程的有限阶段：区分已批准、已提交、仍需验证、待助手检查、需人工介入、完成与失败/取消。 */
+export type LoginFlowPhase =
+  | "approved"
+  | "submitted"
+  | "needs_verification"
+  | "needs_assistant"
+  | "needs_user"
+  | "completed"
+  | "failed"
+  | "rejected"
+  | "cancelled";
+
+/** 脱敏后的单次登录流程原因码（不包含密码、验证码、私钥或页面敏感正文）。 */
+export type LoginFlowReason =
+  | "ok"
+  | "filled_only"
+  | "username_submitted"
+  | "password_submitted"
+  | "totp_submitted"
+  | "passkey_mounted"
+  | "passkey_asserted"
+  | "user_reported_done"
+  | "still_on_login_page"
+  | "still_needs_otp"
+  | "site_rejected"
+  | "origin_changed"
+  | "page_blank_or_loading"
+  | "submit_not_found"
+  | "submit_disabled"
+  | "unsafe_action"
+  | "totp_not_allowed"
+  | "totp_missing_secret"
+  | "otp_source_not_totp"
+  | "no_progress"
+  | "user_takeover"
+  | "screen_changed"
+  | "approval_expired"
+  | "user_rejected"
+  | "job_stopped"
+  | "passkey_timeout"
+  | "passkey_disconnected"
+  | "passkey_save_failed"
+  | "passkey_created_instead"
+  | "identity_unconfirmed"
+  | "account_mismatch"
+  | "target_changed"
+  | "recheck_unavailable";
+
+/** 审批出卡或执行起点采集的脱敏目标上下文（绑定页签、文档、登录区域 frame、表单与账号，绝不含地址参数或凭据）。 */
+export interface LoginTargetBinding {
+  /** 本次快照内的表单节点引用，跨文档失效。 */
+  form?: string;
+  usernameField?: string;
+  codeField?: string;
+  submitter?: string;
+  fillOnly?: boolean;
+  targetId?: string;
+  pageOrigin?: string;
+  pagePath?: string;
+  pageDocId?: string;
+  pageUrlHash?: string;
+  frameId?: string;
+  frameOrigin?: string;
+  framePath?: string;
+  frameOrdinal?: number;
+  inSubframe?: boolean;
+  frameDocId?: string;
+  frameUrlHash?: string;
+  formSignature?: string;
+  pageAccountHash?: string;
+  expectedKind?: "password" | "totp" | "password_totp" | "passkey" | "passkey_register";
+  /** 若目标页是由跨源原站（如内嵌 IdP 按钮的 RP 页）通过真实 opener 打开的顶层弹窗，绑定脱敏原站与 opener frame 证据，防止原站或内嵌 frame 变更/失联后复用旧授权。 */
+  openerTargetId?: string;
+  openerPageOrigin?: string;
+  openerPageDocId?: string;
+  openerFrameId?: string;
+  openerFrameOrigin?: string;
+  openerFrameDocId?: string;
+}
+
+/** 脱敏后的单次登录流程状态（挂在 Approval.login.flow 上，供回查、恢复与追踪）。 */
+export interface LoginFlowState {
+  phase: LoginFlowPhase;
+  reason: LoginFlowReason;
+  host?: string;
+  pageUrl?: string;
+  username?: string;
+  steps?: string[];
+  siteError?: string;
+  updatedAt: Iso;
+}
+
 export interface FillLoginApproval {
   host: string;
   pageUrl?: string;
   currentHost?: string;
   candidates: FillLoginCandidate[];
   chosenId?: string;
+  /** 本次批准明确覆盖的方法与自动推进范围；缺省时仅允许填写，不静默扩权。 */
+  scope?: LoginApprovalScope;
+  /** 出卡时采集的脱敏目标页签、文档、表单与账号上下文（用于批准后执行核对，绝不含地址参数或凭据）。 */
+  target?: LoginTargetBinding;
+  /** 用通行密钥登录的批准卡（不是填密码）：批准后 Hob 把这条登录的通行密钥挂到云桌面的浏览器上，等网站发起验证；register 是 add_passkey 的批准卡：挂上空的认证器等网站创建新钥匙，再存进这条登录 */
+  passkey?: { rpIds: string[]; register?: boolean };
+  /** 脱敏的凭据提供者状态报告（供后续 UI 展示部分库离线/锁定/超时，不披露无权访问的库） */
+  providerReports?: CredentialProviderReport[];
+  /** 本次候选查询完整性（complete / partial / unknown） */
+  queryCompleteness?: CredentialQueryCompleteness;
+  /** 同名候选按用户名分组视图（不合并不同库的条目） */
+  groups?: FillLoginCandidateGroup[];
   /** self：用户在卡上点了「我自己登录」，卡换成「自己登录」卡的样子，等用户登完 */
   state?: "pending" | "filled" | "rejected" | "mismatch" | "failed" | "self";
   result?: string;
@@ -1251,6 +1692,10 @@ export interface LoginEntryApproval {
   providers: LoginEntryProvider[]; // 带 save 角色的提供者，第一个是默认（自带密码库）
   provider?: string; // 用户选的提供者 id
   username?: string; // 提交后记下的用户名，收起后显示
+  /** 录入并登录时明确覆盖的执行范围；缺省时仅允许填写，不静默扩权。 */
+  scope?: LoginApprovalScope;
+  /** 出卡时采集的脱敏目标页签、文档、表单与账号上下文（用于提交后执行核对，绝不含地址参数或凭据）。 */
+  target?: LoginTargetBinding;
   /** self：用户在卡上点了「我自己登录」 */
   state?: "pending" | "filled" | "rejected" | "failed" | "self";
   /** 保存失败时只在当前卡片上显示一次，重试成功后清掉；不包含密码。 */
@@ -1316,6 +1761,73 @@ export interface AppReleaseApproval {
   invalidReason?: string;
 }
 
+export interface DesktopScreenDeleteApproval {
+  screenId: string;
+  name: string;
+  loginIsolation: DesktopLoginIsolation;
+}
+
+export type BrowserPermissionName =
+  | "notifications"
+  | "geolocation"
+  | "camera"
+  | "microphone"
+  | "clipboard-read"
+  | "clipboard-write";
+
+export interface BrowserNativeUiFedCmAccount {
+  index: number;
+  accountId: string;
+  name: string;
+  email: string;
+  idpConfigUrl?: string;
+  idpLoginUrl?: string;
+  loginState?: string;
+}
+
+/** 浏览器原生界面（FedCM 联合登录、网页权限授权、HTTP 基本认证）的用户批准卡信息；密码不进此记录。 */
+export interface BrowserNativeUiApproval {
+  kind: "fedcm" | "permission" | "http_auth";
+  screenId?: string;
+  origin: string;
+  pageUrl?: string;
+  reason: string;
+  fedcm?: {
+    dialogId?: string;
+    dialogType: "AccountChooser" | "AutoReauthn" | "ConfirmIdpLogin" | "Error";
+    title: string;
+    subtitle?: string;
+    accounts: BrowserNativeUiFedCmAccount[];
+    chosenAccountId?: string;
+  };
+  permission?: {
+    permissions: BrowserPermissionName[];
+    setting: "granted" | "denied";
+  };
+  httpAuth?: {
+    url: string;
+    scheme: string;
+    realm?: string;
+    candidates?: FillLoginCandidate[];
+    chosenId?: string;
+    username?: string;
+  };
+  state?: "pending" | "done" | "rejected" | "failed" | "self";
+  result?: string;
+}
+
+/** 通用「在浏览器打开」交接卡：请用户在云桌面浏览器里亲手做一件事（过验证、选账号、点允许、确认付款页、原生弹窗自处理等）。 */
+export interface BrowserHandoffApproval {
+  /** 要用户在浏览器里完成的事（一句话） */
+  task: string;
+  /** 可选：点击「在浏览器打开」时先在目标屏幕浏览器里打开该网址 */
+  url?: string;
+  /** 可选：目标屏幕 id；省略时使用该助手主屏 */
+  screenId?: string;
+  /** 可选：来源于无候选 HTTP 认证交接时，用户点「完成」前核实该网址已离开 401 */
+  verifyHttpAuthUrl?: string;
+}
+
 export interface Approval {
   id: string;
   assistantId: string; // 提问的助手
@@ -1337,9 +1849,12 @@ export interface Approval {
   groupId?: string; // 在群里提的问题：卡片进群的时间线
   topicId?: string; // 在助手话题里提的问题：答案回话题
   ruleText?: string; // always 选项要写进规则的文字，如 "发布公众号"
-  login?: { site: string; reason: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval; capture?: LoginCapture }; // login 工具的交接信息：自己登录卡、批准卡、录入卡、新密码批准卡，或抓到的登录
+  login?: { site: string; reason: string; screenId?: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval; capture?: LoginCapture; flow?: LoginFlowState }; // login 工具的交接信息：自己登录卡、批准卡、录入卡、新密码批准卡、抓到的登录，或单次登录流程状态
   app?: { id: string; access?: AppAccess }; // 谁能打开的确认卡：选 A 才把这个应用改成 access（没写就是公开）
   appRelease?: AppReleaseApproval; // 发布应用确认卡：选 A 核对哈希导出并继续推送，选 B 取消
+  desktopScreenDelete?: DesktopScreenDeleteApproval; // 删除长期云桌面屏幕确认卡：选 A 确认删除，选 B 保留
+  browserUi?: BrowserNativeUiApproval; // 浏览器原生界面批准卡（FedCM / 权限 / HTTP 认证）
+  browserHandoff?: BrowserHandoffApproval; // 通用「在浏览器打开」交接卡（过验证、选账号、点允许、确认付款页、原生弹窗自处理等）
   createdAt: Iso;
   answeredAt?: Iso;
 }
@@ -1369,7 +1884,7 @@ export type NoteIcon = "memory" | "rule" | "routine" | "split" | "info" | "skill
 
 export type Item = (
   | { kind: "user"; id: string; at: Iso; text: string; quote?: { itemId: string; text: string }; files?: string[]; from?: { assistantId: string; name: string; delegationId: string }; forwardedFrom?: { groupId: string; itemId: string } | { assistantId: string; itemId?: string }; reactions?: { by: string; emoji: string }[] }
-  | { kind: "assistant"; id: string; at: Iso; text: string; streaming?: boolean; routine?: { id: string; name: string; jobId?: string }; quote?: { itemId: string; text: string } }
+  | { kind: "assistant"; id: string; at: Iso; text: string; streaming?: boolean; routine?: { id: string; name: string; jobId?: string }; quote?: { itemId: string; text: string }; cards?: (string | null)[]; holdCards?: number[]; turn?: TurnSummary } // holdCards：这几张卡片（从 0 数）写坏了正在后台重写，界面照「还在写」的样子显示，只在推送里带、不落盘；cards：回复正文里的卡片按顺序对应，交互卡片是它的记录 id（CardRecord），展示卡片为 null；回复写完时由服务端解析并追加（hob.item.update）；turn：这一轮用过工具时附带的轻量摘要
   | { kind: "note"; id: string; at: Iso; icon: NoteIcon; text: string; request?: string; routineId?: string; handbackId?: string; path?: string; targetGroupId?: string; targetTopicId?: string; detail?: string; files?: string[] } // request：定时任务到点时交给群主的全文，界面不显示，转进话题、派任务时带上 // path：点了预览这个文件（如技能的 SKILL.md） // detail：点开才看的原因（工具报错的原文）或较长的汇报正文 // 居中灰色一行，如 "记忆已更新 · 不看融资新闻"
   | { kind: "todos"; id: string; at: Iso; items: TodoItem[]; why: TodoArchiveWhy } // 老数据：以前收起的一份待办。现在不再写入，界面不显示（对话里只放用户需要看的东西）
   | { kind: "question"; id: string; at: Iso; approvalId: string }
@@ -1534,6 +2049,8 @@ export interface AppSummary {
   source?: AppSourceRef;
   /** 最近一次发布到市场的记录 */
   published?: AppPublishedRef;
+  /** app.json 声明为 required: true 但当前缺失的配置项 key（不含任何值） */
+  missingConfig?: string[];
 }
 
 /**
@@ -1690,11 +2207,12 @@ export interface KiokuConnectionInfo {
 }
 
 /** 本地 pi-memory 的 MEMORY.md 摘要（供切换到 Kioku 后提示一键迁入）。 */
-export interface LocalMemorySummary {
+export interface LocalMemorySummary extends LocalMemoryIssueInfo {
   hasEntries: boolean;
   entryCount: number;
   migratedCount: number;
   remainingCount: number;
+  incomplete?: boolean;
 }
 
 /** GET /api/memory：记忆提供者 + Lore / Kioku 连接状态 + 本地记忆摘要。 */
@@ -1765,6 +2283,9 @@ export type KiokuDevicePollResult =
 
 /** POST /api/memory/kioku/migrate-local：将本地 MEMORY.md 幂等迁入 Kioku 的结果。 */
 export interface LocalMemoryMigrateResult {
+  /** 变更时进度和 localMemory 仍属于原目标，刷新配置后才能发起下一批。 */
+  stopReason?: "configuration_changed";
+  unattempted?: number;
   total: number;
   imported: number;
   skipped: number;
@@ -2025,8 +2546,8 @@ export interface Settings {
   models: ModelSettings;
   image: ImageSettings;
   search: SearchSettings;
-  /** 云桌面令牌保存在 secrets.json，不包含在设置中。 */
-  desktop?: { url: string; enabled: boolean };
+  /** 云桌面令牌与出口代理凭据保存在 secrets.json，不包含在设置中。 */
+  desktop?: { url: string; enabled: boolean; proxyPresets?: DesktopProxyPreset[] };
   claude?: ClaudeCodeSettings;
   /** 停用的技能，键为来源和技能名。 */
   skills?: { disabled: string[] };
@@ -2059,6 +2580,37 @@ export interface EmbeddingSettingsSaved {
 /** POST /api/knowledge/embedding/test：失败也是 200，原因在这里。 */
 export type EmbeddingTestResult = { ok: true; dims: number } | { ok: false; error: string };
 
+export type DesktopProxyProtocol = "http" | "https" | "socks5";
+
+/** 脱敏后的代理展示信息：类型层面就不包含 username / password / 完整含密 URL */
+export interface DesktopScreenProxyInfo {
+  protocol: DesktopProxyProtocol;
+  host: string;
+  port: number;
+  hasAuth: boolean;
+  /** 若引用了「设置 → 云桌面」中的命名代理预设，记录预设 id 与名称 */
+  presetId?: string;
+  presetName?: string;
+}
+
+/** 设置 → 云桌面 中的命名出口代理预设（非敏感部分存 settings.json，凭据存 secrets.json） */
+export interface DesktopProxyPreset {
+  id: string;
+  name: string;
+  protocol: DesktopProxyProtocol;
+  host: string;
+  port: number;
+  hasAuth: boolean;
+  /** 可选默认建议：选用该预设建屏时，若未显式填 timezone/lang 可自动带出 */
+  defaultTimezone?: string;
+  defaultLang?: string;
+}
+
+/** 设置视图返回的代理预设摘要（仅标明凭据是否已配置，永不含明文） */
+export interface DesktopProxyPresetView extends DesktopProxyPreset {
+  credentialsConfigured: boolean;
+}
+
 /** HOB_HOME/settings.json：界面可改的设置，写入走 revision 比对（CAS）。 */
 export interface DesktopView {
   revision: number;
@@ -2066,6 +2618,7 @@ export interface DesktopView {
   enabled: boolean;
   deployed: boolean;
   tokenConfigured: boolean;
+  proxyPresets?: DesktopProxyPresetView[];
 }
 
 /**
@@ -2074,16 +2627,115 @@ export interface DesktopView {
  */
 export interface Place { groupId?: string; topicId?: string }
 
-export interface DesktopScreen { id: string; running: boolean; browserRunning: boolean; viewers: number; lastActiveAt: string | null }
+export type DesktopScreenKind = "primary" | "named" | "ephemeral";
+export type DesktopLoginIsolation = "shared" | "isolated";
+
+export type DesktopScreenOwner =
+  | { kind: "job"; jobId: string; title?: string }
+  | { kind: "session"; sessionKey: string; place: Place };
+
+export interface DesktopScreenMeta {
+  id: string;
+  assistantId: string;
+  kind: DesktopScreenKind;
+  name?: string;
+  purpose?: string;
+  loginIsolation: DesktopLoginIsolation;
+  keepRunning?: boolean;
+  owner?: DesktopScreenOwner;
+  instanceId?: string;
+  proxy?: DesktopScreenProxyInfo;
+  timezone?: string;
+  lang?: string;
+  createdAt?: Iso;
+}
+
+export interface DesktopScreen {
+  id: string;
+  running: boolean;
+  browserRunning: boolean;
+  viewers: number;
+  lastActiveAt: string | null;
+  isolated?: boolean;
+  ephemeral?: boolean;
+  keepRunning?: boolean;
+  proxy?: Pick<DesktopScreenProxyInfo, "protocol" | "host" | "port" | "hasAuth">;
+  timezone?: string;
+  lang?: string;
+  managedAppsRunning?: number;
+  managedAppsTotal?: number;
+  managedAppNames?: string[];
+}
+
+export interface DesktopScreenKeepRunningResult {
+  screenId: string;
+  keepRunning: boolean;
+}
+
+export type DesktopAppRestartPolicy = "on-failure" | "always" | "never";
+export type DesktopAppStatus = "running" | "restarting" | "stopped" | "failed";
+
+export interface DesktopAppLogLine {
+  at: Iso;
+  stream: "stdout" | "stderr";
+  text: string;
+}
+
+export interface DesktopAppSummary {
+  id: string;
+  name: string;
+  screenId: string;
+  command: string;
+  cwd: string;
+  autostart: boolean;
+  restartPolicy: DesktopAppRestartPolicy;
+  desiredState: "running" | "stopped";
+  status: DesktopAppStatus;
+  pid: number | null;
+  startedAt: Iso | null;
+  restartCount: number;
+  lastExitCode: number | null;
+  lastSignal: string | null;
+  lastError: string | null;
+  createdAt: Iso;
+  updatedAt: Iso;
+}
+
 export interface DesktopScreenUser { assistantId: string; jobId?: string; place: Place }
-/** GET /api/desktop/screens：助手到屏幕的对应固定，connected 是 Hob 当刻有没有连着 desktopd。 */
+
+/** GET /api/desktop/screens：返回运行态快照、主屏映射与全量屏幕元数据，connected 是 Hob 当刻有没有连着 desktopd。 */
 export interface DesktopScreensView {
   screens: DesktopScreen[];
   profiles: Record<string, string>;
+  catalog: DesktopScreenMeta[];
   users?: Record<string, DesktopScreenUser[]>;
   connected: boolean;
+  maxScreens?: number;
+  capabilities?: string[];
 }
-export type DesktopTestResult = { ok: true; health: { version: string; display: { width: number; height: number }; screens: DesktopScreen[] } } | { ok: false; error: string };
+
+export interface JobDesktopConfig {
+  mode: "primary" | "ephemeral" | "named";
+  screenId?: string;
+  loginIsolation?: DesktopLoginIsolation;
+  proxy?: DesktopScreenProxyInfo;
+  timezone?: string;
+  lang?: string;
+  destroyedAt?: Iso;
+}
+
+export type DesktopTestResult =
+  | {
+      ok: true;
+      health: {
+        version: string;
+        display: { width: number; height: number };
+        screens: DesktopScreen[];
+        maxScreens?: number;
+        capabilities?: string[];
+      };
+    }
+  | { ok: false; error: string };
 
 export interface SettingsFile {
   revision: number;
@@ -2152,6 +2804,10 @@ export interface AppUpdate {
   setup?: string;
   runChanged?: boolean;
   setupChanged?: boolean;
+  /** 新版本目录与清单的防 TOCTOU 快照摘要 */
+  snapshot?: string;
+  /** 升级到新版本前必须补填或重填的配置项定义（仅公开 schema，不含任何现有值或密钥） */
+  missingConfig?: Record<string, AppConfigFieldView>;
 }
 
 /** GET /api/about：设置 → 关于 里显示的那几项。 */
@@ -2242,7 +2898,15 @@ export type HobEvent =
   | { type: "feed-watch" } // 关注清单或某一项的巡查结果变了
   | { type: "rules" }
   | { type: "desktop-control"; screen: string; taken: boolean }
-  | { type: "desktop-screens"; screens: DesktopScreen[]; users?: Record<string, DesktopScreenUser[]>; connected?: boolean }
+  | {
+      type: "desktop-screens";
+      screens: DesktopScreen[];
+      catalog?: DesktopScreenMeta[];
+      users?: Record<string, DesktopScreenUser[]>;
+      connected?: boolean;
+      maxScreens?: number;
+      capabilities?: string[];
+    }
   | ({ type: "page-live" } & PageLive)
   | { type: "assistant"; assistant: AssistantSummary } // 新建或变化
   | { type: "assistant_removed"; id: string }
@@ -2402,6 +3066,8 @@ export interface BackupManifest {
   rawBytes: number;
   includeAssistantWork: boolean;
   includeJobWork?: boolean;
+  /** 未加密备份默认排除导入凭据（system/engine/auth.json 与 system/secrets.json） */
+  credentialsExcluded?: boolean;
   apps: BackupAppManifestEntry[];
   deliverables?: BackupDeliverableEntry[];
 }

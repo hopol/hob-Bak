@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { actionsFor, menuPosition, moveSwipe, swipeReply, type SwipeState } from "../src/message-menu.ts";
+import { actionsFor, menuPosition, moveSwipe, swipeOffset, swipeReply, type SwipeState } from "../src/message-menu.ts";
+import { rubberband } from "../src/motion.ts";
 
 describe("长按菜单定位", () => {
   const area = { top: 50, bottom: 750, left: 0, right: 390 };
@@ -13,6 +14,7 @@ describe("长按菜单定位", () => {
   it("按条目类型提供动作", () => {
     expect(actionsFor("user")).toEqual(["reply", "copy", "star", "select"]);
     expect(actionsFor("assistant")).toEqual(["reply", "copy", "star", "select"]);
+    expect(actionsFor("assistant", { hasTurn: true })).toEqual(["reply", "copy", "star", "select", "turn"]);
     expect(actionsFor("job")).toEqual(["reply", "job"]);
     for (const kind of ["question", "image", "file"]) expect(actionsFor(kind)).toEqual(["reply"]);
     expect(actionsFor("note")).toEqual([]);
@@ -36,5 +38,18 @@ describe("滑动回复", () => {
     const long = moveSwipe(short, 51, 100);
     expect(swipeReply(long)).toBe(true);
     expect(swipeReply(moveSwipe(long, 60, 100))).toBe(false);
+  });
+
+  it("气泡 64px 内 1:1 跟手，过了用橡皮筋：120px 时在 64 和 120 之间，越拖越沉", () => {
+    const room = 390;
+    expect(swipeOffset(0, room)).toBe(0);
+    expect(swipeOffset(40, room)).toBe(40);
+    expect(swipeOffset(64, room)).toBe(64);
+    const at120 = swipeOffset(120, room);
+    expect(at120).toBe(64 + rubberband(56, room));
+    expect(at120).toBeGreaterThan(64);
+    expect(at120).toBeLessThan(120);
+    expect(swipeOffset(200, room) - at120).toBeLessThan(80);
+    expect(swipeOffset(1e6, room)).toBeLessThan(64 + room);
   });
 });

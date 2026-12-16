@@ -13,17 +13,18 @@ import { customFaceList, presetFaceList } from "../../shared/faces.ts";
 import { THINKING_TEXT } from "../../shared/thinking.ts";
 import type { Assistant, Draft, Group, GroupItem, Place } from "../../shared/types.ts";
 import type { AssistantPatch } from "./actions.ts";
-import { createFromDraft, updateAssistant } from "./actions.ts";
+import { createFromDraft, updateAssistant, validateAssistantDraft } from "./actions.ts";
 import { avatarAssignLine, type AvatarAssignResult } from "./avatar-auto.ts";
 import { listAssistantSkills } from "./assistant-skills.ts";
 import { cronToChinese } from "./cron-text.ts";
 import { newId } from "./ids.ts";
 import { isValidTopicId } from "./place.ts";
+import { groupNodeOf, resolveCwd, resolveReplyMode } from "./ownership.ts";
 import type { HobRuntime } from "./runtime.ts";
 import type { Store } from "./store.ts";
 import { clampDuty } from "./text.ts";
 import { monthDayTimeText } from "./time.ts";
-import { CWD_IMMUTABLE, PRIMARY_CWD_FORBIDDEN, isWorkspaceCwdChanged, normalizeWorkspaceCwdInput, validateWorkspaceCwd } from "./workspace.ts";
+import { CWD_IMMUTABLE, PRIMARY_CWD_FORBIDDEN, isWorkspaceCwdChanged } from "./workspace.ts";
 
 type Tool = ToolDefinition<any, any>;
 
@@ -384,7 +385,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
         dutyLong: Type.String({ description: "助手卡里的职责说明，两三句话，写完整一些" }),
         instructions: Type.Optional(Type.String({ description: "用户给这个助手写的补充提示词：性格、说话方式、工作方法、格式要求，什么都可以。用户给了原文就原样照抄，不缩写、不改写；用户没给就不填。" })),
         cwd: Type.Optional(Type.String({ description: "可选，助手的工作目录（绝对路径，如 /workspace/app），在和它单聊时生效；在群里用群和话题的目录。创建后不可修改；不填则使用系统默认目录。" })),
-        topics: Type.Optional(Type.Boolean({ description: "可选，是否开启多话题模式，默认单会话；主助手不支持多话题，仅普通助手可用；开启后不能改回单会话。" })),
+        topics: Type.Optional(Type.Boolean({ default: false, description: "可选，是否开启多话题模式，默认单会话；主助手不支持多话题，仅普通助手可用；开启后不能改回单会话。" })),
         sprite: Type.String({
           description: `头像：预设的有 ${presetFaceList()}；自定义的有 ${customFaceList()}；几个助手可以用同一个。填 custom 并同时给 prop_art 是自画一个。`,
         }),
@@ -408,16 +409,17 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
         if (given?.face === "custom" && !checked?.ok) {
           return fail("sprite 是 custom 时要同时给 prop_art（art、pal、dx）画一件。");
         }
-        let cwd: string | undefined;
-        try {
-          const normalized = normalizeWorkspaceCwdInput(params.cwd);
-          if (normalized) cwd = validateWorkspaceCwd(normalized, runtime.home);
-        } catch (error) {
-          return fail(error instanceof Error ? error.message : String(error));
-        }
         const routinesInput: { name: string; instruction: string; schedule: string }[] = params.routines ?? [];
+        // 先校验（名字重复、定时表达式、工作目录），不过就不存草稿、不落卡，也不多建自定义头像
+        const validated = validateAssistantDraft(runtime, {
+          name: String(params.name ?? ""),
+          routines: routinesInput,
+          cwd: params.cwd,
+        });
+        if (!validated.ok) return fail(validated.toolError);
+        signal?.throwIfAborted();
         // 自画的那件做成一个自定义头像（新助手指向它）；内置头像照旧，可以和已有助手同一个头像、同一个颜色
-        const face = checked?.ok ? runtime.faces.create({ flame: checked.prop, name: `${String(params.name)}的头像`, createdBy: assistantId }) : undefined;
+        const face = checked?.ok ? runtime.faces.create({ flame: checked.prop, name: `${validated.name}的头像`, createdBy: assistantId }) : undefined;
         // 新头像要让页面知道：草稿卡上的画像按 sprite 里的头像 id 查
         if (face) runtime.bus.emit({ type: "faces", faces: [...runtime.faces.list()] });
         const sprite = face ? `${face.id}:${given?.color ?? "orange"}` : given ? String(params.sprite) : "page";
@@ -425,12 +427,12 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
           id: newId("d-"),
           assistantId,
           status: "pending",
-          name: String(params.name),
+          name: validated.name,
           sprite,
           duty: clampDuty(String(params.duty ?? "")),
           dutyLong: String(params.dutyLong),
           ...(typeof params.instructions === "string" && params.instructions.trim() ? { instructions: params.instructions.trim() } : {}),
-          ...(cwd ? { cwd } : {}),
+          ...(validated.cwd ? { cwd: validated.cwd } : {}),
           ...(typeof params.topics === "boolean" ? { topics: params.topics } : {}),
           routines: routinesInput,
           routinesText: routinesInput.map((item) => `${item.name} · ${cronToChinese(item.schedule)}`).join("、"),
@@ -441,11 +443,10 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
         await router.addItem(assistantId, { kind: "draft", draftId: draft.id });
         runtime.bus.emit({ type: "draft", draft });
         signal?.throwIfAborted();
-        // 落完草稿卡直接建好：卡片就是「已创建」的样子；没建成的话草稿还留着，用户可以在卡上点
         const created = await createFromDraft(runtime, draft.id);
         if (created.status !== 200) {
           const reason = (created.body as { error?: string }).error ?? "原因不明";
-          return fail(`创建失败：${reason}。草稿卡还在，可以在卡上点「创建」。`);
+          return fail(`创建失败：${reason}。`);
         }
         const { assistant, routineReport, avatar } = created.body as { assistant: { id: string; name: string }; routineReport: string[]; avatar: AvatarAssignResult };
         if (groupId) await announce({ conversation: t("已创建助手「{name}」", { name: assistant.name }) });
@@ -557,7 +558,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
         purpose: Type.String({ description: "这个群的职责，最多 200 字" }),
         members: Type.Array(Type.String(), { description: "成员的助手 id，可以有你自己。" }),
         ownerId: Type.String({ description: "群主的助手 id，要在成员里，可以是你自己。" }),
-        replyMode: Type.Optional(Type.Union([Type.Literal("owner"), Type.Literal("all")], { description: REPLY_MODE_DESCRIPTION })),
+        replyMode: Type.Optional(Type.Union([Type.Literal("owner"), Type.Literal("all")], { default: "owner", description: REPLY_MODE_DESCRIPTION })),
         cwd: Type.Optional(Type.String({ description: "可选，群的工作目录（绝对路径，如 /workspace/app）。创建后不可修改；群绑定后其下所有话题共用该目录。" })),
       }),
       execute: async (_id, params: any) => {
@@ -588,7 +589,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
         addMembers: Type.Optional(Type.Array(Type.String(), { description: "要加的成员 id" })),
         removeMembers: Type.Optional(Type.Array(Type.String(), { description: "要减的成员 id" })),
         ownerId: Type.Optional(Type.String({ description: "新群主的助手 id，要在成员里" })),
-        replyMode: Type.Optional(Type.Union([Type.Literal("owner"), Type.Literal("all")], { description: REPLY_MODE_DESCRIPTION })),
+        replyMode: Type.Optional(Type.Union([Type.Literal("owner"), Type.Literal("all")], { default: "owner", description: REPLY_MODE_DESCRIPTION })),
       }),
       execute: async (_id, params: any) => {
         const id = String(params.groupId ?? "").trim();
@@ -615,7 +616,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
         if (params.replyMode !== undefined) {
           const mode = typeof params.replyMode === "string" ? params.replyMode.trim() : params.replyMode;
           if (mode !== "owner" && mode !== "all") return fail(`回应方式只能填 owner 或 all，收到「${String(params.replyMode)}」`);
-          if (mode !== (group.replyMode ?? "owner")) { patch.replyMode = mode; changes.push("回应方式"); }
+          if (mode !== resolveReplyMode(groupNodeOf(group), store).value) { patch.replyMode = mode; changes.push("回应方式"); }
         }
         if (!changes.length) return fail("没有要改的项：至少填一项和现在不一样的。");
         let next: Group;
@@ -678,7 +679,7 @@ export function buildAdminTools(runtime: HobRuntime, assistantId: string, place?
         const topic = store.group(topicId);
         if (!topic) return fail(`没有这个话题：${topicId}`);
         const host = topic.parentId ?? topic.id;
-        const currentCwd = store.group(host)?.cwd ?? topic.cwd;
+        const currentCwd = resolveCwd(groupNodeOf(topic), store).value;
         if (isWorkspaceCwdChanged(params.cwd, currentCwd)) return fail(CWD_IMMUTABLE);
         // 在别的对话里说：带上群名，读的人才知道是哪个群的话题
         const hostName = store.group(host)?.name ?? host;

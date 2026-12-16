@@ -1,5 +1,5 @@
 // 中间一栏：头部 + 消息区 + 输入框。
-import { currentLocale, t } from "../../../shared/i18n.ts";
+import { t } from "../../../shared/i18n.ts";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AssistantSummary, AssistantTopicSummary, GroupItem, GroupSummary, Item, RouterActivity, TodoItem } from "../../../shared/types.ts";
@@ -8,7 +8,7 @@ import { localPath } from "../outbox.ts";
 import { pastedFiles } from "../pasted-files.ts";
 import { fileIcon } from "../file-icons.ts";
 import { Icon } from "../icons.tsx";
-import { fmtWhen } from "../util.ts";
+import { fmtWhen, sendName } from "../util.ts";
 import { Avatar } from "../sprites.tsx";
 import { hasConfiguredChatModel } from "../home.ts";
 import { applyMention, filterMembers, groupSuggestionPrefix, isImeCompositionEvent, mentionAt, stepPick } from "../mention.ts";
@@ -34,6 +34,7 @@ import {
   openAddProvider,
   openSettings,
   openSheet,
+  openTurn,
   removeAttachment,
   renameAssistantTopic,
   send,
@@ -52,6 +53,7 @@ import {
   chatItems,
   composerDraft,
   loadOlderItems,
+  openEmbeddedImage,
   openFilePreview,
   photoUrl,
   retryLoadGroupItems,
@@ -64,6 +66,7 @@ import { flashItem, useLeave } from "../motion.ts";
 import { isStreamingTail } from "../merge.ts";
 import { afterScroll, centerScrollTop, expectAfterResize, STICK_GAP } from "../stick.ts";
 import { GroupItemList, ItemList } from "./Items.tsx";
+import { conversations } from "../image-group.ts";
 import { GroupCluster, membersOf } from "./Groups.tsx";
 import { ClosedTopic } from "./Topics.tsx";
 import { TodoStrip, type RunningJob } from "./Todos.tsx";
@@ -72,6 +75,7 @@ import { DelayedSkeleton } from "./Skeleton.tsx";
 import { ErrorState } from "./ErrorState.tsx";
 import { ComposerPlus } from "./ComposerPlus.tsx";
 import { Disclosure } from "./Disclosure.tsx";
+import { PushPrompt } from "./PushPrompt.tsx";
 
 const EMPTY_CHAT_ITEMS: Item[] = [];
 const EMPTY_RUNNING_JOBS: RunningJob[] = [];
@@ -93,17 +97,88 @@ export function conversationState(s: State) {
   return { g, a, topic, isNewTopic, items, loaded, loading, error, busy, empty: Boolean((g || a) && loaded && items.length === 0 && !busy && !error), thinking: busy && !isStreamingTail(items) };
 }
 
-/** 忙、但字还没出来时显示当前活动。 */
-function Thinking({ leaving, gap, a, activity }: { leaving: boolean; gap: boolean; a: AssistantSummary; activity?: RouterActivity | null }) {
+/** 把毫秒格式化为 m:ss（满 1 小时为 h:mm:ss），用于进行中状态行的实时用时。 */
+export function fmtClockElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+const LONG_THINK_MS = 20_000;
+const VERY_LONG_THINK_MS = 60_000;
+
+function isGenericThinkingActivity(act: RouterActivity | null | undefined): boolean {
+  const label = act?.label?.trim();
+  if (!label) return true;
+  if (act?.state === "tool") return false;
+  return label === t("正在思考…", {}, "zh-CN") || label === t("正在思考…", {}, "en") || label === t("正在思考…");
+}
+
+/** 进行中状态行文案：通用「正在思考…」随已耗时在 20 秒 / 1 分钟换说法；具体活动或思考摘要保持原样。 */
+export function activityRowLabel(
+  act: RouterActivity | null | undefined,
+  elapsedMs: number | null,
+  speakerName?: string,
+): string {
+  const label = act?.label?.trim();
+  if (!isGenericThinkingActivity(act) && label) {
+    return speakerName ? t("{name}：{label}", { name: speakerName, label }) : label;
+  }
+  const long = elapsedMs !== null && elapsedMs >= LONG_THINK_MS;
+  const veryLong = elapsedMs !== null && elapsedMs >= VERY_LONG_THINK_MS;
+  if (speakerName) {
+    if (veryLong) return t("{name} 想得比较久…", { name: speakerName });
+    if (long) return t("{name} 还在想…", { name: speakerName });
+    return t("{name} 正在思考…", { name: speakerName });
+  }
+  if (veryLong) return t("想得比较久…");
+  if (long) return t("还在想…");
+  return t("正在思考…");
+}
+
+/** 忙、但字还没出来时显示当前活动与实时耗时，点击打开本轮执行过程。 */
+function Thinking({ leaving, gap, a, activity, topicId }: { leaving: boolean; gap: boolean; a: AssistantSummary; activity?: RouterActivity | null; topicId?: string }) {
   const act = activity === undefined ? a.activity : activity;
+  const startedMs = act?.startedAt ? Date.parse(act.startedAt) : Number.NaN;
+  const hasStartedAt = Number.isFinite(startedMs);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasStartedAt || leaving) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasStartedAt, startedMs, leaving]);
+
+  const elapsedMs = hasStartedAt ? Math.max(0, now - startedMs) : null;
+  const elapsed = elapsedMs !== null ? fmtClockElapsed(elapsedMs) : null;
+  const text = activityRowLabel(act, elapsedMs);
+
   return (
     <>
       {gap ? <div className="g" /> : null}
       <div className={`hov think${leaving ? " leaving" : ""}`}>
-        <div className="activity-line" role="status">
+        <button
+          type="button"
+          className="activity-line activity-btn"
+          role="status"
+          title={t("查看过程")}
+          aria-label={t("查看过程")}
+          onClick={() => openTurn(a.id, undefined, topicId ? { topicId } : undefined)}
+        >
           <Avatar assistantId={a.id} sprite={a.sprite} size={46} free motion={act?.state === "tool" ? "work" : "think"} />
-          <span className="activity-shimmer">{act?.label ?? t("正在思考…")}</span>
-        </div>
+          <span className="activity-text">
+            <span className="activity-shimmer">{text}</span>
+            {elapsed ? (
+              <>
+                <span className="activity-elapsed" aria-hidden="true">·</span>
+                <span className="activity-elapsed">{elapsed}</span>
+              </>
+            ) : null}
+          </span>
+        </button>
       </div>
     </>
   );
@@ -431,8 +506,8 @@ function TopicTitle({ topic }: { topic: AssistantTopicSummary }) {
 }
 
 /**
- * 顶上正中：一个大头像浮着，名字在它下面，没有底框，消息从下面滚过去。
- * 群是叠放头像和「综合 · 几位成员」；话题是群主的头像和话题名；多话题助手主对话在名字下标「主对话」。
+ * 顶上正中：一个大头像浮着，名字在它下面垫一层磨砂胶囊，消息从下面滚过去。
+ * 位置有限只放一行名字：话题显示话题名（新话题显示「新话题」），主对话显示群名或助手名。
  */
 const ChatHead = memo(function ChatHead({
   g,
@@ -453,19 +528,13 @@ const ChatHead = memo(function ChatHead({
   const size = mobile ? 56 : 48;
   const owner = g && parent ? assistants.find((x) => x.id === g.ownerId) : undefined;
   const face = owner ? <Avatar assistantId={owner.id} sprite={owner.sprite} size={size} /> : g ? <GroupCluster g={g} assistants={assistants} size={size} /> : a ? <Avatar assistantId={a.id} sprite={a.sprite} size={size} /> : null;
-  const sub = g && !parent
-    ? <span className="ccap-sub">{t("综合 · {n} 位成员", { n: g.members.length })}</span>
-    : isNewTopic
-      ? <span className="ccap-sub">{t("新话题")}</span>
-      : a && a.topics && !topic
-        ? <span className="ccap-sub">{t("主对话")}</span>
-        : null;
-  const name = g?.name ?? topic?.name ?? a?.name ?? "";
+  const name = isNewTopic ? t("新话题") : g?.name ?? topic?.name ?? a?.name ?? "";
   return (
-    <div className={`ccap${sub ? "" : " solo"}${g && !owner ? " cluster" : ""}`} title={name}>
+    <div className={`ccap${g && !owner ? " cluster" : ""}`} title={name}>
       <span className="ccap-face">{face}</span>
-      {topic ? <TopicTitle topic={topic} /> : <span className="ccap-nm">{name}</span>}
-      {sub}
+      <div className="ccap-pill">
+        {topic ? <TopicTitle topic={topic} /> : <span className="ccap-nm">{name}</span>}
+      </div>
     </div>
   );
 });
@@ -523,7 +592,7 @@ function EmptyChat({ a }: { a: AssistantSummary }) {
   );
 }
 
-/** 群里正在说话的成员：底部一行一个人，头像 + 当前活动（没有具体活动时是「名字 正在思考…」）。 */
+/** 群里正在说话的成员：底部一行一个人，头像 + 当前活动与实时耗时（没有具体活动时是「名字 正在思考…」），整行可点查看该成员本轮过程。 */
 function GroupThinking({ g }: { g: GroupSummary }) {
   const { speaking, assistants, groupActivity } = useAppSelect(
     (s) => ({
@@ -533,6 +602,18 @@ function GroupThinking({ g }: { g: GroupSummary }) {
     }),
     shallow,
   );
+  const hasTimer = speaking.some((id) => {
+    const startedAt = groupActivity?.[id]?.startedAt;
+    return Boolean(startedAt && Number.isFinite(Date.parse(startedAt)));
+  });
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasTimer) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasTimer]);
+
   if (!speaking.length) return null;
   return (
     <>
@@ -541,16 +622,31 @@ function GroupThinking({ g }: { g: GroupSummary }) {
         const m = assistants.find((a) => a.id === id);
         if (!m) return null;
         const act = groupActivity?.[id];
-        const label = act?.label?.trim();
-        const text = label && label !== t("正在思考…", {}, "zh-CN") && label !== t("正在思考…")
-          ? t("{name}：{label}", { name: m.name, label })
-          : t("{name} 正在思考…", { name: sendName(m.name) });
+        const startedMs = act?.startedAt ? Date.parse(act.startedAt) : Number.NaN;
+        const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, now - startedMs) : null;
+        const elapsed = elapsedMs !== null ? fmtClockElapsed(elapsedMs) : null;
+        const text = activityRowLabel(act, elapsedMs, m.name);
         return (
           <div className="hov think" key={id}>
-            <div className="activity-line" role="status">
+            <button
+              type="button"
+              className="activity-line activity-btn"
+              role="status"
+              title={t("查看过程")}
+              aria-label={t("查看过程")}
+              onClick={() => openTurn(m.id, undefined, { groupId: g.id })}
+            >
               <Avatar assistantId={m.id} sprite={m.sprite} size={40} free motion={act?.state === "tool" ? "work" : "think"} />
-              <span className="activity-shimmer">{text}</span>
-            </div>
+              <span className="activity-text">
+                <span className="activity-shimmer">{text}</span>
+                {elapsed ? (
+                  <>
+                    <span className="activity-elapsed" aria-hidden="true">·</span>
+                    <span className="activity-elapsed">{elapsed}</span>
+                  </>
+                ) : null}
+              </span>
+            </button>
           </div>
         );
       })}
@@ -618,16 +714,7 @@ function openLine(g: { createdBy?: string; createdAt: string }, assistants: Assi
   return `${who} · ${fmtWhen(g.createdAt)}`;
 }
 
-/**
- * 名字嵌进中文句子：中文名直接连着写，英文名和前后的汉字之间留一个空格（「给 Hob 发消息」「给服务器发消息」）。
- * tail=false：后面紧跟标点或句子结束，不留后空格。
- */
-export function sendName(name: string, tail = true): string {
-  // 中英文之间补空格是中文排版的规矩，英文句子里的空格由译文自己带
-  if (currentLocale() === "en") return name;
-  const latin = (c: string | undefined) => Boolean(c && /[A-Za-z0-9]/.test(c));
-  return `${latin(name[0]) ? " " : ""}${name}${tail && latin(name.at(-1)) ? " " : ""}`;
-}
+export { sendName };
 
 /** 当前对话整体的版本号：换了助手或重新拉了对话就变，用来判断该不该平滑滚动。 */
 function chatKey(sel: string | null, gen: number | undefined): string {
@@ -681,13 +768,49 @@ const ConversationBody = memo(function ConversationBody({
   think: ReturnType<typeof useLeave>;
   stick: { atBottom: boolean; toBottom: () => void; pinnedRef: React.RefObject<boolean> };
 }) {
-  const suggestions = think.mounted ? undefined : g?.suggestions ?? topic?.suggestions ?? a?.suggestions;
+  const suggestions = hasMoreAfter || think.mounted ? undefined : g?.suggestions ?? topic?.suggestions ?? a?.suggestions;
   const needAssistants = Boolean(g?.parentId || topic || suggestions?.length);
   const assistants = useAppSelect((s) => (needAssistants ? s.assistants : EMPTY_ASSISTANTS));
   const ready = useAppSelect((s) => hasConfiguredChatModel(s.settings?.settings?.models));
   const failed = Boolean(!loaded && error);
+  const colRef = useRef<HTMLDivElement>(null);
+  // 推荐问消失时暂用之前列高兜底，自然高度够了或换会话再清，避免贴底气泡往下跳。
+  const floorRef = useRef({ key: "", height: 0, width: 0 });
+  useLayoutEffect(() => {
+    const col = colRef.current, sc = scrollRef.current, floor = floorRef.current;
+    if (!col || !sc) return;
+    if (floor.key !== resetKey || hasMoreAfter) {
+      col.style.minHeight = "";
+      floor.key = resetKey;
+      floor.height = 0;
+    }
+    if (suggestions?.length) {
+      col.style.minHeight = "";
+      floor.height = col.getBoundingClientRect().height;
+      floor.width = col.clientWidth;
+      return;
+    }
+    if (floor.height <= 0) return;
+    const holding = col.style.minHeight !== "";
+    const prevTop = holding ? sc.scrollTop : expectRef.current;
+    const keep = col.clientWidth === floor.width && (holding || stick.pinnedRef.current || sc.scrollHeight <= sc.clientHeight + 1);
+    col.style.minHeight = "";
+    if (keep && col.getBoundingClientRect().height < floor.height - 0.5) {
+      col.style.minHeight = `${floor.height}px`;
+      if (sc.scrollTop < prevTop) { sc.scrollTop = prevTop; expectRef.current = sc.scrollTop; }
+    } else floor.height = 0;
+  }, [resetKey, hasMoreAfter, suggestions, items.length, think.mounted, busy, scrollRef, expectRef, stick.pinnedRef]);
+
   return <>
-    <div className={className} ref={scrollRef} onScroll={onScroll}><div className={`col${empty || failed ? " mid" : ""}`}>
+    <div className={className} ref={scrollRef} onScroll={onScroll}><div className={`col${empty || failed ? " mid" : ""}`}
+      data-image-group="" ref={el => { colRef.current = el; if (el) conversations.set(el, items); }}
+      onClickCapture={event => {
+        // 在卡片自己的链接和交互容器之前接住图片，不触发提交。
+        if (event.target instanceof HTMLImageElement && event.target.matches("[data-markdown] img")) {
+          event.preventDefault(); event.stopPropagation();
+          openEmbeddedImage(event.target);
+        }
+      }}>
       {g?.parentId ? <div className="topic-open-line">{openLine(g, assistants)}</div> : topic ? <div className="topic-open-line">{openLine(topic, assistants, true)}</div> : null}
       {!isNewTopic ? <OlderStatus id={scrollId} group={Boolean(g)} topicId={topic?.id} /> : null}
       {failed ? (
@@ -727,8 +850,8 @@ const ConversationBody = memo(function ConversationBody({
       )}
       {!isNewTopic && hasMoreAfter ? <NewerStatus id={scrollId} group={Boolean(g)} topicId={topic?.id} /> : null}
       {!isNewTopic && !empty && !g && !topic && a && !ready ? <div className="hello setup-stay"><SetupModelCard /></div> : null}
-      {think.mounted && !hasMoreAfter && g ? <GroupThinking g={g} /> : think.mounted && !hasMoreAfter && a ? <Thinking a={a} activity={topic ? topic.activity : a.activity} leaving={think.leaving} gap={items.at(-1)?.kind === "user"} /> : null}
-      <FollowUpStrip items={hasMoreAfter ? undefined : suggestions} group={Boolean(g)} prefix={groupSuggestionPrefix(g, items, assistants)} onPick={(text) => {
+      {think.mounted && !hasMoreAfter && g ? <GroupThinking g={g} /> : think.mounted && !hasMoreAfter && a ? <Thinking a={a} activity={topic ? topic.activity : a.activity} topicId={topic?.id} leaving={think.leaving} gap={items.at(-1)?.kind === "user"} /> : null}
+      <FollowUpStrip items={suggestions} group={Boolean(g)} prefix={groupSuggestionPrefix(g, items, assistants)} onPick={(text) => {
         const hasText = typeof getState === "function" ? composerDraft(getState()).text.length > 0 : false;
         setText(text);
         if (!hasText) void send();
@@ -812,7 +935,7 @@ function useConversationView() {
   return { ...view, items, empty, thinking };
 }
 
-export const Chat = memo(function Chat() {
+export const Chat = memo(function Chat({ covered = false }: { covered?: boolean }) {
   const view = useConversationView();
   const { g, a, topic, parent, isNewTopic, sessionKey, targetKey, items, loaded, loading, error, hasMoreAfter, empty, busy, thinking, gen, scrollTarget, sel, tsel } = view;
   const { sideCollapsed, collapsed } = useAppSelect((s) => ({ sideCollapsed: sideHiddenOf(s), collapsed: s.collapsed }), shallow);
@@ -828,7 +951,7 @@ export const Chat = memo(function Chat() {
   useJumpToTarget(scrollRef, targetKey, scrollTarget, items.length, stick.jumpTo);
 
   return (
-    <main className="chat">
+    <main className="chat" inert={covered} aria-hidden={covered || undefined}>
       <div className="chead">
         {sideCollapsed ? <button className="hob-icon-btn side-expand" title={t("展开左栏")} aria-label={t("展开左栏")} onClick={toggleSideCollapsed}><Icon name="panel" size={18} style={{ transform: "scaleX(-1)" }} /></button> : null}
         <ChatHead g={g} a={a} topic={topic} isNewTopic={isNewTopic} parent={parent} />
@@ -840,6 +963,7 @@ export const Chat = memo(function Chat() {
           </div>
         ) : null}
       </div>
+      <PushPrompt narrow={false} />
       <ConversationBody
         className="msgs"
         scrollRef={scrollRef}
@@ -871,11 +995,10 @@ export const Chat = memo(function Chat() {
 
 /** 推荐提问：接在最后一条回复气泡下面（群里和气泡一样缩进到头像右边）。 */
 function FollowUpStrip({ items, group, prefix, onPick }: { items?: string[]; group?: boolean; prefix?: string; onPick: (text: string) => void }) {
-  const leave = useLeave(Boolean(items?.length), 180);
-  if (!leave.mounted) return null;
+  if (!items?.length) return null;
   return (
-    <div className={`followup-strip${group ? " in-group" : ""}${leave.leaving ? " leaving" : ""}`} role="list" aria-label={t("推荐提问")}>
-      {(items ?? []).map((item) => <button className="hob-chip" key={item} role="listitem" onClick={() => onPick(`${prefix ?? ""}${item}`)}>{item}</button>)}
+    <div className={`followup-strip${group ? " in-group" : ""}`} role="list" aria-label={t("推荐提问")}>
+      {items.map((item) => <button className="hob-chip" key={item} role="listitem" onClick={() => onPick(`${prefix ?? ""}${item}`)}>{item}</button>)}
     </div>
   );
 }
@@ -895,7 +1018,7 @@ const ComposerTodoStrip = memo(function ComposerTodoStrip({ items, jobs, busy }:
 
 /** 输入框上方的待办和附件都在这里排成一列。 */
 export const Composer = memo(function Composer({ variant = "desktop", todos, jobs: propJobs }: { variant?: "desktop"; todos?: TodoItem[]; jobs?: RunningJob[] } | { variant: "mobile"; todos?: TodoItem[]; jobs?: RunningJob[] }) {
-  const { draft, a, g, topic, owner, assistants, nonce, newTopic, newTopicBusy, speakingCount } = useAppSelect((s) => {
+  const { draft, a, g, topic, owner, assistants, nonce, focusComposerNonce, newTopic, newTopicBusy, speakingCount } = useAppSelect((s) => {
     const g = groupById(s, s.gsel);
     const a = s.assistants.find((x) => x.id === s.sel);
     const topic = !g && !s.newTopic && s.sel && s.tsel ? (s.assistantTopics ?? []).find((t) => t.id === s.tsel && t.assistantId === s.sel) : undefined;
@@ -908,6 +1031,7 @@ export const Composer = memo(function Composer({ variant = "desktop", todos, job
       owner,
       assistants: g ? s.assistants : EMPTY_ASSISTANTS,
       nonce: s.nonce,
+      focusComposerNonce: s.focusComposerNonce ?? 0,
       newTopic: Boolean(s.newTopic),
       newTopicBusy: s.newTopicBusy,
       speakingCount: g ? groupSpeaking(s, g).length : 0,
@@ -966,11 +1090,24 @@ export const Composer = memo(function Composer({ variant = "desktop", todos, job
     el.style.height = `${Math.min(el.scrollHeight, max)}px`;
   }, [draft.text, nonce, variant]);
 
-  // 只在挂载以后 nonce 变了才聚焦（点引用回复、发出消息这类）；刚进入对话时 nonce 早就不是 0，直接聚焦会在手机上弹出输入法
+  // 显式调用 focusComposer()（如新建助手、从设置页引导对话）时，即使输入框刚挂载也要聚焦并把光标放到末尾；
+  // 普通切进对话（手机点进列表）不触发聚焦，避免无故弹出输入法。
   const mountedNonce = useRef(nonce);
+  const focusedRequest = useRef(0);
   useEffect(() => {
-    if (nonce !== mountedNonce.current) ta.current?.focus();
-  }, [nonce]);
+    const requested = focusComposerNonce > 0 && focusComposerNonce === nonce && focusedRequest.current !== focusComposerNonce;
+    if (!requested && nonce === mountedNonce.current) return;
+    mountedNonce.current = nonce;
+    if (requested) focusedRequest.current = focusComposerNonce;
+    const el = ta.current;
+    if (!el) return;
+    el.focus();
+    if (requested) {
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+      setCaret(end);
+    }
+  }, [nonce, focusComposerNonce]);
 
   // 截图直接粘进输入框：和「加文件」一样进附件流程，后台开始上传
   const onPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
@@ -1010,13 +1147,13 @@ export const Composer = memo(function Composer({ variant = "desktop", todos, job
       ) : null}
       {/* 附件：图片是带 × 的缩略图，其他文件是一张小卡（图标 + 名字），和 Telegram 一样 */}
       {draft.attachments.length ? (
-        <div className="comp-files">
+        <div className="comp-files" data-image-group="">
           {draft.attachments.map((att) => {
             const path = att.path ?? localPath(att);
             const state = att.status === "uploading" ? " uploading" : att.status === "failed" ? " failed" : "";
             return isImagePath(att.name) ? (
               <span className={`comp-thumb${state}`} key={att.id}>
-                <img src={photoUrl(path)} alt={att.name} role="button" tabIndex={0} title={t("查看")} onClick={() => openFilePreview(path, att.name)} onKeyDown={(e) => { if (e.key === "Enter") openFilePreview(path, att.name); }} />
+                <img src={photoUrl(path)} alt={att.name} role="button" tabIndex={0} title={t("查看")} data-image-path={path} data-image-name={att.name} onClick={e => openFilePreview(path, att.name, { origin: e.currentTarget })} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.click(); }} />
                 {att.status === "uploading" ? <span className="att-spin"><Icon name="spin" size={18} w={2.2} className="spin" /></span> : null}
                 {att.status === "failed" ? <span className="att-bad">!</span> : null}
                 <button onClick={() => removeAttachment(att.id)} title={t("移除")} aria-label={t("移除")}>
@@ -1153,6 +1290,7 @@ export const ChatPage = memo(function ChatPage() {
           </button>
         </div>
       </div>
+      <PushPrompt narrow />
       <ConversationBody
         className="mmsgs"
         scrollRef={scrollRef}
