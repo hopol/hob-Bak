@@ -630,6 +630,7 @@ export function buildRouterTools(
             ...(parsedDesktop.config ? { desktop: parsedDesktop.config } : {}),
             ...(router.currentDelegation(assistantId, place) ? { delegationId: router.currentDelegation(assistantId, place) } : {}),
             ...(router.currentRoutineId(assistantId, place) ? { routineId: router.currentRoutineId(assistantId, place) } : {}),
+            ...(origin.proactive ? { origin: "proactive" as const } : {}),
             ...(origin.externalDriven ? { externalDriven: true } : {}),
           }, signal);
           if (job.status === "failed") return fail(`任务启动失败：${job.statusReason ?? "原因不明"}`);
@@ -1995,7 +1996,7 @@ export function buildRouterTools(
     });
   }
 
-  tools.push(updateTodosTool(runtime, { assistantId, ...(place ? { place } : {}) }), findKnowledgeTool(runtime), searchKnowledgeTool(runtime, assistantId), ...searchTools(runtime.home, () => runtime.settings.settings.search, () => runtime.settings.settings.providers));
+  tools.push(updateTodosTool(runtime, { assistantId, ...(place ? { place } : {}) }), findKnowledgeTool(runtime), searchKnowledgeTool(runtime, assistantId), ...searchTools(runtime.home, () => runtime.settings.settings.search, () => runtime.settings.settings.providers, () => runtime.settings.settings.general));
   return tools;
 }
 

@@ -10,6 +10,7 @@
 [![npm 版本](https://img.shields.io/npm/v/hob-bot?color=e8590c)](https://www.npmjs.com/package/hob-bot)
 [![Docker 镜像](https://img.shields.io/badge/docker-ghcr.io%2Fffattiger%2Fhob-2496ed)](https://github.com/FFatTiger/hob/pkgs/container/hob)
 ![需要 Node.js 22 或更高版本](https://img.shields.io/badge/node-%E2%89%A5%2022-339933)
+[![CNB 一键体验](https://img.shields.io/badge/CNB-30s%20%E4%BD%93%E9%AA%8C-e8590c)](https://cnb.cool/hob-bot/hob)
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 [官网](https://hob-bot.com) · [微信交流群](https://github.com/FFatTiger/hob/issues/69) · [English](README.md) · [快速开始](#快速开始) · [部署](#部署) · [架构说明](docs/architecture.md)
@@ -123,6 +124,8 @@ curl -X POST "http://<你的 Hob 地址>/api/webhooks/in/wh_xxxx" \
 
 ## 快速开始
 
+**30 秒体验，不用安装也不用 API Key：** 打开 [CNB 一键启动](https://cnb.cool/hob-bot/hob)，点「🚀 一键启动 Hob」。它会拉起 Hob、云桌面和 ModelBridge，自动配好 CNB 内置模型，约 30 秒就能进入可交互的环境，登录密码 `hob123456`。
+
 需要 Node.js 22 或更高版本，以及至少一个模型服务商的 API Key。
 
 ```bash
@@ -156,7 +159,7 @@ Hob 是单个 Node 进程，数据全在 `HOB_HOME`（默认 `~/.hob`）。
 
 - **长期运行**：用任意进程管理器跑，比如 `pm2 start hob --name hob`（源码目录里先 `npm run build`，再 `pm2 start deploy/pm2.config.cjs`），或 Linux 下使用用户级 systemd 模板 [deploy/hob.service](deploy/hob.service)。前面加一层带 TLS 的反向代理；推送通知和添加到主屏幕都需要 HTTPS。建议在反代里为 `/api/events/ws`（以及启用云桌面时的 `/api/desktop/vnc`）开启 WebSocket 升级；未开启时实时事件会自动退回 SSE。
 - **命令行工具**：在终端或 SSH 里可用 `hob status` 查看服务、助手、任务和待确认审批（支持 `-a <助手>`、`--json`、`--format waybar`、`--watch` 与 Linux 桌面 `--notify` 提醒），用 `hob ask` 直接流式对话（支持标准输入管道）、`hob approve` 回复待确认审批、`hob apps` 管理应用与日志、`hob doctor` 检查运行环境与权限，以及 `hob completion bash|zsh|fish` 生成 Tab 自动补全脚本。
-- **Docker**：镜像是 `ghcr.io/ffattiger/hob`（amd64、arm64），数据在 `hob-data` 卷里；源码目录里加 `--build` 就用本地源码构建镜像。端口默认只绑本机，要局域网直连，把 `compose.yaml` 里的端口改成 `"30148:30148"`。任务和本地命令类的插件服务都在容器里运行，镜像里有 git、curl、python3、ripgrep、fd、node 和 npx。要让任务处理宿主机上的项目，先建好 `workspace/` 目录（容器以 uid 1000 运行），再打开 `compose.yaml` 里 `./workspace:/workspace` 那行挂载。
+- **Docker**：镜像是 `ghcr.io/ffattiger/hob`（amd64、arm64），数据在 `hob-data` 卷里；源码目录里加 `--build` 就用本地源码构建镜像。端口默认只绑本机，要局域网直连，把 `compose.yaml` 里的端口改成 `"30148:30148"`。任务和本地命令类的插件服务都在容器里运行，镜像里有 git、curl、python3、ripgrep、fd、node 和 npx。要让任务处理宿主机上的项目，先建好 `workspace/` 目录（容器以 uid 1000 运行），再打开 `compose.yaml` 里 `./workspace:/workspace` 那行挂载。镜像里没有 uv：要用免 Key 的 WebRouter 联网搜索，在 Hob 容器里运行一次 `python3 -m pip install --user uv`，它会装进已在 `PATH` 上、随卷保存的 `/data/local/bin`。
 - **云桌面**：`docker compose --profile desktop up -d` 同时启动 Hob 和云桌面，令牌自动对上。单独部署、反向代理和资源占用见[云桌面说明](desktop/README.md)。
 - **应用的地址**：应用是助手替你一直挂着的程序，有的带网页。默认放在另一个端口上（Hob 端口 + 1），这样应用网页里的脚本不能以你的身份用 Hob。在 `HOB_HOME/system/config.json` 里选方式（`HOB_APPS_*` 环境变量优先于文件），改完重启 Hob。**设置 → 应用**会显示现在的方式、地址和浏览器能不能连上。用 Docker 时要把应用端口也映射出来，`compose.yaml` 里已经有 `127.0.0.1:30149:30149`。
   - **独立端口**（默认）：`"apps": { "port": 30149 }`。从别的机器打开时，防火墙要放行这个端口。
@@ -164,7 +167,7 @@ Hob 是单个 Node 进程，数据全在 `HOB_HOME`（默认 `~/.hob`）。
   - **子域名**：`"apps": { "port": false, "url": "https://{app}.apps.example.com" }`。需要泛域名 DNS（`*.apps.example.com`）和泛域名证书，泛域名只能用 DNS 验证签（Caddy 要用带 DNS 模块的版本，或者交给 Cloudflare 这类服务代管证书）。Cloudflare 的免费证书只覆盖 `*.example.com`，不覆盖 `*.apps.example.com`，所以写成 `https://{app}-apps.example.com` 也行。反向代理要保留 Host，Hob 靠它分应用。
   - **同源**：`"apps": { "sameOrigin": true }`。不用再配别的东西，但应用网页和 Hob 同源，应用网页里的脚本能以你的身份用 Hob。只在应用只有你自己用、网页里不显示外来内容时这样设置。
   - 从旧版 compose 升级：没映射 `30149` 时应用的地址浏览器连不上。应用卡和「设置 → 应用」会说明原因，加上那一行就好。
-- **Claude 订阅**：npm 或源码安装时，先在本机装好 Claude Code 并执行 `claude auth login`，再到 **设置 → 服务商** 启用 Claude 订阅。用量算在你的订阅额度里；Hob 不读取、不保存 Claude 凭证，Claude Code 自己的会话记录会写在 `~/.claude/projects/`。Docker 镜像不支持。
+- **Claude 订阅**：npm 或源码安装时，先在本机装好 Claude Code 并执行 `claude auth login`，再到 **设置 → 服务商** 启用 Claude 订阅。用量算在你的订阅额度里；Hob 不读取、不保存 Claude 凭证，也不直接读写 Claude Code 的会话文件。会话文件仍由 Claude Code 自己写在 `~/.claude/projects/`；同一进程内可以由 Claude Code 续接，Hob 重启或历史改写后则用 SDK 重放 Hob 自己的历史，历史图片只保留文字占位，可能多花 token。Docker 镜像不支持。
 - **备份和升级**：定时备份默认关闭；在 **设置 → 存储与备份** 先填好备份目标（本地目录含挂载的 NAS、SFTP/SSH、S3 兼容存储或 WebDAV，含自签名 HTTPS 证书指纹固定）和加密口令（建议下载「恢复说明」妥善保存口令）再开启每日定时加密备份，并可按类别勾选要备份和自动清理的数据。支持在界面按类别选择恢复（先打一份恢复前快照，暂存后重启生效），也可以在停机或迁移新机器时用命令行恢复：
   ```bash
   hob restore <备份文件或 URL> [--only conversations,knowledge,avatars,skills,apps,settings]
