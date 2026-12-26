@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { t } from "../../../shared/i18n.ts";
 import type { JobStep } from "../../../shared/types.ts";
-import { Icon } from "../icons.tsx";
+import { Icon, type IconName } from "../icons.tsx";
 import { fileUrl, loadModels, openFilePreview } from "../store.ts";
 import { Markdown } from "./Markdown.tsx";
 import { Avatar } from "../sprites.tsx";
@@ -212,7 +212,7 @@ export function StageBars({ rows, elapsedMs, height = 44, onPick }: {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      onClickCapture={(event) => { if (drag.current?.moved) event.stopPropagation(); }}
+      onClickCapture={(event) => { if (drag.current?.moved) { event.preventDefault(); event.stopPropagation(); } }}
     >
       {bars.map((bar, index) => {
         if (bar.ev) return <span key={bar.id} className="run-cut" />;
@@ -221,7 +221,9 @@ export function StageBars({ rows, elapsedMs, height = 44, onPick }: {
         const delay = delays.current.get(bar.key);
         const style = { height: barHeight(bar.ms, max, height), animationDelay: delay ? `${delay}ms` : undefined };
         return onPick ? (
-          <button key={bar.key} type="button" className={className} style={style} title={bar.label} aria-label={bar.label} onClick={() => onPick(bar.id)} />
+          <button key={bar.key} type="button" className="run-bar-slot" title={bar.label} aria-label={bar.label} onClick={() => onPick(bar.id)}>
+            <span className={className} style={style} aria-hidden="true" />
+          </button>
         ) : (
           <span key={bar.key} className={className} style={style} title={bar.label} />
         );
@@ -285,7 +287,7 @@ export function ProcessSection({ rows, elapsedMs, cwd, process, live, loading }:
   const cut = live ? Math.max(0, rows.length - RECENT_ROWS) : rows.length;
   const earlier = rows.slice(0, cut);
   const recent = rows.slice(cut);
-  const tail = loading ? <DelayedSkeleton kind="list" compact count={3} /> : recent.length ? <ProcessList rows={recent} elapsedMs={elapsedMs} cwd={cwd} process={process} /> : live ? <div className="run-empty">{t("还没有执行步骤")}</div> : null;
+  const tail = loading ? <DelayedSkeleton kind="list" compact count={3} /> : recent.length ? <ProcessList rows={recent} elapsedMs={elapsedMs} cwd={cwd} process={process} /> : live ? <div className="run-empty">{t("暂无执行步骤")}</div> : null;
   return (
     <div className={`run-proc${tail ? " has-tail" : ""}${live && rows.some((row) => row.running) ? " dim" : ""}`}>
       <Disclosure
@@ -309,7 +311,7 @@ export function ProcessList({ rows, elapsedMs, cwd, process }: {
   cwd?: string;
   process: ReturnType<typeof useProcess>;
 }) {
-  if (!rows.length) return <div className="run-empty">{t("还没有执行步骤")}</div>;
+  if (!rows.length) return <div className="run-empty">{t("暂无执行步骤")}</div>;
   return <ProcRows rows={rows} elapsedMs={elapsedMs} cwd={cwd} process={process} />;
 }
 
@@ -330,9 +332,11 @@ function ProcRows({ rows, elapsedMs, cwd, process }: { rows: ProcRow[]; elapsedM
 function ProcLine({ row, elapsedMs, open, onToggle, cwd }: { row: Exclude<ProcRow, { type: "event" }>; elapsedMs: number; open: boolean; onToggle: () => void; cwd?: string }) {
   const bad = row.type === "tool" && Boolean(row.step.isError);
   const ms = rowMs(row, elapsedMs);
-  const body = row.type === "tool" ? <ToolBody step={row.step} cwd={cwd} /> : row.type === "think" ? <div className="run-think">{row.text}</div> : <Markdown className="run-say" text={row.text} />;
+  const body = row.type === "tool" ? <ToolBody step={row.step} cwd={cwd} /> : row.type === "think" ? <div className="run-think">{row.text}</div> : <Markdown className="run-say md" text={row.text} />;
   const canOpen = row.type !== "tool" || hasBody(row.step);
   const obj = row.label.obj;
+  const computer = row.type === "tool" ? row.step.computer : undefined;
+  const place = computer?.id === "desktop" ? t("云桌面") : computer?.name;
   return (
     <>
       <span className={`run-t${row.running ? " live" : ""}`}>{fmtClock(row.offsetMs)}</span>
@@ -347,6 +351,7 @@ function ProcLine({ row, elapsedMs, open, onToggle, cwd }: { row: Exclude<ProcRo
         <span className="run-ic">{row.running ? <Icon name="spin" size={14} className="spin" /> : <Icon name={row.label.icon} size={14} />}</span>
         <span className="run-v">{row.label.verb}</span>
         <span className={`run-o${row.label.mono ? " mono" : ""}${row.type === "think" ? " think" : ""}`} title={obj}>{obj}</span>
+        {place ? <span className="run-at" title={place}><span className="sr-only">{t("在 {name} 上", { name: place })}</span><span aria-hidden="true">{place}</span></span> : null}
       </button>
       <span className={`run-d${row.running ? " live" : ""}`} title={row.type === "tool" ? stepSplit(row.step) : undefined}>{fmtStepDur(ms)}</span>
       {open && canOpen ? <div className="run-x">{body}</div> : null}
@@ -376,7 +381,7 @@ function ToolBody({ step, cwd }: { step: JobStep; cwd?: string }) {
   const pairs = editPairs(step);
   const path = String(args.path ?? "");
   const abs = path.startsWith("/") ? path : cwd && path ? `${cwd.replace(/\/+$/, "")}/${path}` : "";
-  const command = step.name === "bash" ? String(args.command ?? "") : "";
+  const command = step.name === "bash" || step.name === "browser" ? String(args.command ?? args.code ?? "") : "";
   const text = step.output ?? (command ? "" : step.name === "write" ? "" : JSON.stringify(args, null, 2));
   return (
     <div className="run-body">
@@ -424,7 +429,15 @@ export function fileTone(name: string): { label: string; cls: string } {
   return { label, cls: "other" };
 }
 
-/** 交付的文件：每个一小块（角标、名字、大小），点开走文件预览；图片用缩略图代替角标。 */
+function fileIconName(cls: string): IconName {
+  if (cls === "table") return "table";
+  if (cls === "code") return "code";
+  if (cls === "img") return "image";
+  if (cls === "doc") return "doc";
+  return "file";
+}
+
+/** 交付的文件：每个一小块（类型图标或缩略图 + 完整文件名和后缀 + 大小），点开走文件预览。 */
 export function FileCards({ files }: { files: { path: string; name: string; size?: number; error?: boolean }[] }) {
   return (
     <div className="run-files">
@@ -433,7 +446,13 @@ export function FileCards({ files }: { files: { path: string; name: string; size
         const image = isPreviewImage(file.path);
         return (
           <button key={file.path} type="button" className="run-file" data-image-path={image ? file.path : undefined} onClick={(event) => openFilePreview(file.path, undefined, { origin: event.currentTarget })}>
-            {image ? <img className="run-file-thumb" src={fileUrl(file.path, { thumb: true })} alt="" /> : <span className={`run-ft ${tone.cls}`}>{tone.label}</span>}
+            {image ? (
+              <img className="run-file-thumb" src={fileUrl(file.path, { thumb: true })} alt="" />
+            ) : (
+              <span className={`run-ft ${tone.cls}`} aria-hidden="true">
+                <Icon name={fileIconName(tone.cls)} size={15} />
+              </span>
+            )}
             <span className="run-file-text">
               <b>{file.name}</b>
               <small>{file.error ? t("大小读取失败") : file.size !== undefined ? formatBytes(file.size) : ""}</small>

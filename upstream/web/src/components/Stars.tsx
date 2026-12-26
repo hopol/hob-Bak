@@ -93,13 +93,13 @@ export function Stars({ narrow }: { narrow: boolean }) {
       </nav>
     )}
     <section className="stars-main">
-      <label className="knowledge-search"><Icon name="search" size={16} /><input placeholder={t("搜索收藏消息")} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+      <label className="knowledge-search"><Icon name="search" size={16} /><input aria-label={t("搜索收藏消息")} placeholder={t("搜索收藏消息")} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
       {s.starsError && !s.stars.length ? (
         <ErrorState title={t("收藏加载失败")} error={s.starsError} onRetry={() => void loadStars()} />
       ) : s.starsLoaded === false ? (
         <DelayedSkeleton kind="cards" count={4} />
       ) : !s.stars.length ? (
-        <EmptyState icon="star" title={t("还没有收藏的消息")} action={{ label: t("去对话看看"), onClick: () => goHome() }} />
+        <EmptyState icon="star" title={t("暂无收藏的消息")} action={{ label: t("去对话看看"), onClick: () => goHome() }} />
       ) : !stars.length ? (
         <FilterEmpty onReset={() => { setQuery(""); setOnly(null); }} />
       ) : (

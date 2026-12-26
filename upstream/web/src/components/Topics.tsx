@@ -3,9 +3,12 @@
 import { t } from "../../../shared/i18n.ts";
 import { memo, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { canHost } from "../account.ts";
+import { CwdInput } from "./ComputersSettings.tsx";
 import { DialogShell } from "./DialogShell.tsx";
-import type { AssistantSummary, AssistantTopicSummary, GroupSummary, Job, TodoItem } from "../../../shared/types.ts";
+import type { AssistantSummary, AssistantTopicSummary, ChannelSummaryBadge, GroupSummary, Job, TodoItem } from "../../../shared/types.ts";
 import { plainText } from "../../../shared/plain-text.ts";
+import { ChannelBadge } from "../channel-icons.tsx";
 import { Icon } from "../icons.tsx";
 import { Avatar } from "../sprites.tsx";
 import {
@@ -21,7 +24,7 @@ import {
   openGroupSheet,
   openAssistantSheet,
   openTopic,
-  pinTopic,
+  pinGroup,
   reopenAssistantTopic,
   reopenTopic,
   selectGroup,
@@ -65,14 +68,47 @@ export interface TopicRowData {
   unread: number;
   busy: boolean | string[];
   todos?: TodoItem[];
+  channel?: ChannelSummaryBadge;
 }
 
 const EMPTY_ASSISTANTS: AssistantSummary[] = [];
 const pickAssistants = (s: State) => s.assistants;
 const pickNoopAssistants = () => EMPTY_ASSISTANTS;
-type GroupListSlice = { groups: GroupSummary[]; assistants: AssistantSummary[]; gsel: string | null };
-const pickGroupListData = (s: State): GroupListSlice => ({ groups: s.groups, assistants: s.assistants, gsel: null });
-const pickGroupListWithSel = (s: State): GroupListSlice => ({ groups: s.groups, assistants: s.assistants, gsel: s.gsel });
+type GroupListSlice = {
+  groups: GroupSummary[];
+  assistants: AssistantSummary[];
+  approvals: State["approvals"];
+  delegations: State["delegations"];
+  gsel: string | null;
+};
+const pickGroupListData = (s: State): GroupListSlice => ({
+  groups: s.groups,
+  assistants: s.assistants,
+  approvals: s.approvals,
+  delegations: s.delegations,
+  gsel: null,
+});
+const pickGroupListWithSel = (s: State): GroupListSlice => ({
+  groups: s.groups,
+  assistants: s.assistants,
+  approvals: s.approvals,
+  delegations: s.delegations,
+  gsel: s.gsel,
+});
+
+function groupPlaceWaiting(
+  groupId: string,
+  approvals: State["approvals"] | undefined,
+  delegations: State["delegations"] | undefined,
+): boolean {
+  for (const ap of Object.values(approvals ?? {})) {
+    if (ap.status === "pending" && ap.source !== "job" && ap.groupId === groupId) return true;
+  }
+  for (const dg of Object.values(delegations ?? {})) {
+    if (dg.status === "waiting" && dg.fromGroupId === groupId) return true;
+  }
+  return false;
+}
 type AssistantListSlice = { assistants: AssistantSummary[]; sel: string | null };
 const pickAssistantListData = (s: State): AssistantListSlice => ({ assistants: s.assistants, sel: null });
 const pickAssistantListWithSel = (s: State): AssistantListSlice => ({ assistants: s.assistants, sel: s.sel });
@@ -111,12 +147,13 @@ export interface GeneralRowProps {
   unread?: number;
   busy?: boolean | string[];
   waiting?: boolean;
+  channel?: ChannelSummaryBadge;
   sel?: boolean;
   onClick: () => void;
 }
 
 /** 「综合」或「主对话」那一行：图标、标题、最后一条的预览、时间、未读。 */
-export const GeneralRow = memo(function GeneralRow({ g, assistants: assistantsProp, title, icon, time, preview, unread, busy, waiting = false, sel, onClick }: GeneralRowProps) {
+export const GeneralRow = memo(function GeneralRow({ g, assistants: assistantsProp, title, icon, time, preview, unread, busy, waiting = false, channel, sel, onClick }: GeneralRowProps) {
   const storeAssistants = useAppSelect(assistantsProp ? pickNoopAssistants : pickAssistants);
   const assistants = assistantsProp ?? storeAssistants;
   const rowTitle = title ?? t("综合");
@@ -125,12 +162,16 @@ export const GeneralRow = memo(function GeneralRow({ g, assistants: assistantsPr
   const rowPreview = preview ?? (g ? groupPreview(g, assistants) : "");
   const rowUnread = unread ?? g?.unread ?? 0;
   const rowBusy = busy ?? g?.busy ?? [];
+  const rowChannel = channel ?? g?.channel;
   return (
     <button className={`list-row home-row topic-row general-row${sel ? " sel" : ""}`} onClick={onClick}>
       {rowIcon}
       <div className="main">
         <div className="l1">
-          <span className="nm">{rowTitle}</span>
+          <span className="nm-wrap">
+            <span className="nm">{rowTitle}</span>
+            {rowChannel ? <ChannelBadge platform={rowChannel.platform} /> : null}
+          </span>
           <span className="tm">{rowTime}</span>
         </div>
         <div className="pv">{rowPreview}</div>
@@ -179,7 +220,7 @@ function TopicRowInner<T extends TopicRowData>({
   const togglePin = () => {
     setMenuPos(null);
     if (onPin) onPin(!g.pinnedAt);
-    else void pinTopic(g.id, !g.pinnedAt);
+    else void pinGroup(g.id, !g.pinnedAt);
   };
 
   return (
@@ -200,7 +241,10 @@ function TopicRowInner<T extends TopicRowData>({
         {avatar}
         <div className="main">
           <div className="l1">
-            <span className="nm">{g.name}</span>
+            <span className="nm-wrap">
+              <span className="nm">{g.name}</span>
+              {g.channel ? <ChannelBadge platform={g.channel.platform} /> : null}
+            </span>
             <span className="topic-l1-end">
               {pinned ? <span className="topic-pin" title={t("已置顶")} aria-label={t("已置顶")}><Icon name="pin" size={12} /></span> : null}
               <span className="tm">{fmtList(g.closedAt ?? g.last?.at)}</span>
@@ -313,11 +357,11 @@ export const GroupSidebar = memo(function GroupSidebar({
         </button>
       </div>
       <div className="side-scroll gside-rows">
-        <GeneralRow g={g} assistants={s.assistants} sel={activeSel === g.id} onClick={() => void selectGroup(g.id)} />
+        <GeneralRow g={g} assistants={s.assistants} waiting={groupPlaceWaiting(g.id, s.approvals, s.delegations)} sel={activeSel === g.id} onClick={() => void selectGroup(g.id)} />
         {groups.active.length ? <div className="gt"><span>{t("进行中 {n}", { n: groups.active.length })}</span></div> : null}
-        {groups.active.map((topic) => <TopicRow key={topic.id} g={topic} assistants={s.assistants} sel={activeSel === topic.id} />)}
+        {groups.active.map((topic) => <TopicRow key={topic.id} g={topic} assistants={s.assistants} waiting={groupPlaceWaiting(topic.id, s.approvals, s.delegations)} sel={activeSel === topic.id} />)}
         {groups.closed.length ? <div className="gt"><span>{t("已关闭 {n}", { n: groups.closed.length })}</span></div> : null}
-        <ClosedRows list={groups.closed} assistants={s.assistants} selectedId={activeSel} showAll={showAllClosed} onMore={() => setShowAllClosed(true)} />
+        <ClosedRows list={groups.closed} assistants={s.assistants} selectedId={activeSel} showAll={showAllClosed} onMore={() => setShowAllClosed(true)} isWaiting={(topic) => groupPlaceWaiting(topic.id, s.approvals, s.delegations)} />
       </div>
       {creating ? <NewTopicDialog group={g} onClose={() => setCreating(false)} /> : null}
     </aside>
@@ -365,10 +409,10 @@ export const MobileTopics = memo(function MobileTopics({
         </button>
       </div>
       <div className="mlist gtopics-list">
-        <GeneralRow g={g} assistants={s.assistants} sel={false} onClick={() => void openGroupHome(g.id)} />
-        {groups.active.map((topic) => <TopicRow key={topic.id} g={topic} assistants={s.assistants} sel={activeSel === topic.id} />)}
+        <GeneralRow g={g} assistants={s.assistants} waiting={groupPlaceWaiting(g.id, s.approvals, s.delegations)} sel={false} onClick={() => void openGroupHome(g.id)} />
+        {groups.active.map((topic) => <TopicRow key={topic.id} g={topic} assistants={s.assistants} waiting={groupPlaceWaiting(topic.id, s.approvals, s.delegations)} sel={activeSel === topic.id} />)}
         {groups.closed.length ? <div className="gt"><span>{t("已关闭")}</span></div> : null}
-        <ClosedRows list={groups.closed} assistants={s.assistants} selectedId={activeSel} showAll={showAllClosed} onMore={() => setShowAllClosed(true)} />
+        <ClosedRows list={groups.closed} assistants={s.assistants} selectedId={activeSel} showAll={showAllClosed} onMore={() => setShowAllClosed(true)} isWaiting={(topic) => groupPlaceWaiting(topic.id, s.approvals, s.delegations)} />
       </div>
       {creating ? <NewTopicDialog group={g} onClose={() => setCreating(false)} /> : null}
     </>
@@ -453,6 +497,7 @@ function AssistantTopicRows({
         unread={a.unread}
         busy={Boolean(a.busy || flags.mainJobBusy)}
         waiting={flags.mainWaiting}
+        channel={a.channel}
         sel={!mobile && activeSel === a.id && !activeTsel && !activeNewTopic}
         onClick={() => void openAssistantMain(a.id)}
       />
@@ -597,6 +642,7 @@ export function PlaceJobs({ ids, where = true }: { ids: string[]; where?: boolea
 export function NewTopicDialog({ group, onClose }: { group: GroupSummary; onClose: () => void }) {
   const [title, setTitle] = useState("");
   const [cwd, setCwd] = useState("");
+  const host = useAppSelect((s) => canHost(s.me)), computers = useAppSelect((s) => s.computers);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submit = async () => {
@@ -618,12 +664,12 @@ export function NewTopicDialog({ group, onClose }: { group: GroupSummary; onClos
             <span>{t("工作目录")}</span>
             <div className="field ro" title={group.cwd}>{t("跟随群（{path}）", { path: group.cwd })}</div>
           </div>
-        ) : (
-          <label className="gcreate-field">
+        ) : host || computers?.length ? (
+          <div className="gcreate-field">
             <span>{t("工作目录（可选）")}</span>
-            <input value={cwd} placeholder={t("如 /workspace/app，创建后不可修改")} onChange={(event) => setCwd(event.target.value)} />
-          </label>
-        )}
+            <CwdInput label={t("工作目录（可选）")} host={host} value={cwd} onChange={setCwd} />
+          </div>
+        ) : null}
         {error ? <div className="gcreate-error">{error}</div> : null}
       </DialogShell>;
 }

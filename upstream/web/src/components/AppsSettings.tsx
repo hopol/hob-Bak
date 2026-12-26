@@ -73,13 +73,14 @@ const nginxConfig = () => `server {
 }`;
 
 /** 一段可以复制的代码：标题、复制按钮、等宽正文。 */
-function Code({ title, code }: { title: string; code: string }) {
+function Code({ title, label, code }: { title: string; label?: string; code: string }) {
   const copy = () => void copyText(code).then((ok) => setNotice(ok ? t("已复制") : t("复制失败：浏览器不允许写入剪贴板")));
+  const copyLabel = t("复制：{title}", { title: label ?? title });
   return (
     <div className="group-card app-config">
       <div className="app-config-head">
         <span>{title}</span>
-        <button className="hob-icon-btn" title={t("复制")} aria-label={t("复制")} onClick={copy}><Icon name="copy" size={14} /></button>
+        <button className="hob-icon-btn" title={copyLabel} aria-label={copyLabel} onClick={copy}><Icon name="copy" size={14} /></button>
       </div>
       <pre className="mono">{code}</pre>
     </div>
@@ -110,7 +111,7 @@ export function AppsSettingsSection() {
 
   return (
     <>
-      <PageHead title={t("应用")} desc={t("应用从哪个地址提供。在启动配置里改，改完重启 Hob；这里只显示，改不了。")} />
+      <PageHead title={t("应用")} desc={t("应用的访问地址。此处仅供查看，如需修改，请编辑启动配置并重启 Hob。")} />
 
       {s.appsSettingsError && info ? <ErrorState size="compact" title={t("读取应用设置失败")} error={s.appsSettingsError} onRetry={() => void loadAppsSettings()} /> : null}
 
@@ -132,17 +133,17 @@ export function AppsSettingsSection() {
               </div>
               <div className="mline">
                 <span className="k">{t("对外地址")}</span>
-                <span className="vals app-addr app-addr-long">{info.url ?? t("还没算出来")}</span>
+                <span className="vals app-addr app-addr-long">{info.url ?? t("尚未计算完成")}</span>
               </div>
             </div>
             {info.unavailable ? <div className="app-why">{info.unavailable}</div> : null}
-            {info.portError ? <div className="app-why">{t("应用端口没能打开：{error}", { error: info.portError })}</div> : null}
+            {info.portError ? <div className="app-why">{t("应用端口开启失败：{error}", { error: info.portError })}</div> : null}
           </Group>
 
           <Group>
             <div className="lbl">{t("能不能连上")}</div>
             {!info.probe ? (
-              <div className="note">{t("还没有带网页的应用，有了应用以后才能检测。")}</div>
+              <div className="note">{t("暂无带网页的应用，创建后方可检测。")}</div>
             ) : (
               <>
                 <div className="group-card settings-card">
@@ -150,7 +151,7 @@ export function AppsSettingsSection() {
                     <span className="k">{t("检测结果")}</span>
                     <span className="vals">
                       <span className={`app-probe ${probe ? (probe.ok ? "ok" : "bad") : ""}`}>
-                        <i aria-hidden="true" />{probe === null ? t("正在检测…") : probe.ok ? t("能连上") : t("连不上")}
+                        <i aria-hidden="true" />{probe === null ? t("正在检测…") : probe.ok ? t("能连上") : t("无法连接")}
                       </span>
                       <button className="hob-btn" onClick={() => void probeApps()}>{t("重新检测")}</button>
                     </span>
@@ -179,19 +180,19 @@ export function AppsSettingsSection() {
 
         <div className="lbl sub">{t("独立端口")}{mode === "port" ? <span className="app-current">{t("现在用的方式")}</span> : null}</div>
         <div className="note">{t("应用地址是 Hob 的主机名加应用端口，按 /<应用 id>/ 分。要映射或放行这个端口。")}</div>
-        <Code title="config.json" code={CONFIG.port} />
+        <Code title="config.json" label={`${t("独立端口")} config.json`} code={CONFIG.port} />
 
         <div className="lbl sub">{t("另一个域名")}{mode === "domain" ? <span className="app-current">{t("现在用的方式")}</span> : null}</div>
         <div className="note">{t("DNS 加一条指到 Hob；反向代理把这个域名也转到 Hob 的端口，保留 Host。适合只能对外开一个端口的环境。")}</div>
-        <Code title="config.json" code={CONFIG.domain} />
+        <Code title="config.json" label={`${t("另一个域名")} config.json`} code={CONFIG.domain} />
 
         <div className="lbl sub">{t("子域名")}{mode === "subdomain" ? <span className="app-current">{t("现在用的方式")}</span> : null}</div>
         <div className="note">{t("每个应用一个子域名，应用之间也隔开。需要泛域名 DNS 和泛域名证书（只能用 DNS 验证签），反向代理要保留 Host。")}</div>
-        <Code title="config.json" code={CONFIG.subdomain} />
+        <Code title="config.json" label={`${t("子域名")} config.json`} code={CONFIG.subdomain} />
 
         <div className="lbl sub">{t("同源")}{mode === "same" ? <span className="app-current">{t("现在用的方式")}</span> : null}</div>
         <div className="note">{t("应用放在 Hob 自己的地址 /apps/<应用 id>/ 下，不用另开端口。不隔离。")}</div>
-        <Code title="config.json" code={CONFIG.same} />
+        <Code title="config.json" label={`${t("同源")} config.json`} code={CONFIG.same} />
         <div className="app-warn">{t("应用和 Hob 在同一个地址下：应用网页里的脚本能以你的身份使用 Hob。只在应用只有你自己用、网页里不显示外来内容时这样设置。")}</div>
       </Group>
 

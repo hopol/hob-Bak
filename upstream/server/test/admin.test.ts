@@ -1,5 +1,4 @@
 // 票 153：主助手管理助手、群和话题。工具级测试，不走真实模型。
-import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { Store } from "../src/store.ts";
 import { join } from "node:path";
@@ -14,6 +13,7 @@ import { buildRouterTools } from "../src/router-tools.ts";
 import { ADMIN_LINE, MEMBER_ADMIN_LINE, buildSystemPrompt, buildWorkerPrompt } from "../src/prompt.ts";
 import { archiveAssistant, createFromDraft, updateAssistant } from "../src/actions.ts";
 import { makeHob, text, type TestHob } from "./helpers.ts";
+import { existsSync, readFileSync } from "./stored-files.ts";
 
 interface Result {
   content: { type: string; text: string }[];
@@ -103,9 +103,10 @@ describe("只有主助手有管理工具", () => {
       for (const name of ["show_assistant", "show_group", "create_assistant", "update_assistant", "create_group", "update_group", "manage_topic", "set_rule", "create_routine", "save_skill", "delete_skill"]) {
         expect(names, name).toContain(name);
       }
-      expect(names).not.toContain("message_assistant");
+      expect(names).toContain("message_assistant");
       const member = await hob.runtime.router.ensure("ops", { groupId: group.id });
       const memberNames = member.session!.getActiveToolNames();
+      expect(memberNames).not.toContain("message_assistant");
       expect(memberNames).toContain("set_rule");
       expect(memberNames).toContain("remove_rule");
       expect(memberNames).toContain("create_routine");
@@ -345,7 +346,7 @@ describe("助手说明", () => {
     const assistant = { id: "hob", name: "Hob", duty: "主助手", primary: true };
     const store = { assistant: () => assistant, rules: () => [], globalRules: () => [], routines: () => [], assistants: () => [assistant], groups: () => [] } as unknown as Store;
     const prompt = buildSystemPrompt(store, "hob", { timezone: "UTC", aboutYou: { name: "", language: "", notes: "" }, memory: "off" });
-    expect(createHash("sha256").update(prompt).digest("hex")).toBe("ae4a9dda615515e70029fc35d851a96c02c3a12f9002aaadac6ad864ee6667e8");
+    expect(createHash("sha256").update(prompt).digest("hex")).toBe("4827f853d1aecd376a126f070c2484821a05a9cd51c6c1e86408e93e4f89dc0e");
   });
   it("创建、查看、替换和清空说明，长文本在重启迁移后保留", async () => {
     const { hob } = setup();
@@ -747,7 +748,7 @@ describe("七个老工具带 assistantId", () => {
   it("规则、定时、技能改的是那个助手的", async () => {
     const { hob } = setup();
     try {
-      expect(said(await run(hob, "hob", "set_rule", { text: "发公众号前先问我", assistantId: "write" }))).toBe("已记录规则。");
+      expect(said(await run(hob, "hob", "set_rule", { text: "发公众号前先问我", assistantId: "write" }))).toMatch(/^已记录规则。.*设置没有变.*后台功能.*update_settings/);
       expect(hob.runtime.store.rules("write")).toMatchObject([{ text: "发公众号前先问我" }]);
       expect(hob.runtime.store.rules("hob")).toEqual([]);
       expect(hobNotes(hob)).toContain("已记入写作的规则 · 发公众号前先问我");
@@ -808,10 +809,12 @@ describe("系统提示词", () => {
       hob.runtime.groups.createTopic(group.id, "导出筛选", "user");
       expect(buildSystemPrompt(hob.runtime.store, "hob", { timezone, aboutYou, memory: "off" })).not.toContain("导出筛选");
       expect(buildSystemPrompt(hob.runtime.store, "ops", { timezone, aboutYou, memory: "off" })).toContain("## 群");
-      // 群会话不带单聊的助手转交区，主助手和成员都按群内角色说明办事
+      // 群会话不带单聊的助手转交区，群主带有群外助手转交提示，普通成员没有
       expect(buildSystemPrompt(hob.runtime.store, "hob", { timezone, aboutYou, memory: "off", group })).not.toContain("\n## 助手\n");
-      expect(buildSystemPrompt(hob.runtime.store, "hob", { timezone, aboutYou, memory: "off", group })).not.toContain("message_assistant");
+      expect(buildSystemPrompt(hob.runtime.store, "hob", { timezone, aboutYou, memory: "off", group })).toContain("## 群外助手");
+      expect(buildSystemPrompt(hob.runtime.store, "hob", { timezone, aboutYou, memory: "off", group })).toContain("message_assistant");
       expect(buildSystemPrompt(hob.runtime.store, "ops", { timezone, aboutYou, memory: "off", group })).not.toContain("\n## 助手\n");
+      expect(buildSystemPrompt(hob.runtime.store, "ops", { timezone, aboutYou, memory: "off", group })).not.toContain("## 群外助手");
     } finally { hob.close(); }
   });
 });

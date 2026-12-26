@@ -1,6 +1,8 @@
 // 一个小的外部 store：bootstrap + 当前对话 + jobs/approvals/drafts 按 id 存，SSE 事件合并进来。
+import type { AdoptedFolders, ComputerView } from "../../shared/computers.ts";
 import "./i18n/en/index.ts";
 import { parseRoute, type SettingsSection } from "./route.ts";
+import { openDesktopFullscreen } from "./ui-state.ts";
 import { settingsAskPrompt } from "./settings-nav.ts";
 import { mergeCardList, mergeCardRecord } from "./card-merge.ts";
 import { homeLayout, sessionEndedMark, type HomeLayout } from "./home.ts";
@@ -15,8 +17,11 @@ import { cleanupSettings } from "../../shared/cleanup.ts";
 import { feedSettings } from "../../shared/feed.ts";
 import { proactiveSettings } from "../../shared/proactive.ts";
 import { localMemoryIssueText } from "../../shared/local-memory.ts";
-import { currentLocale, localeFromBrowser, setLocale as setSharedLocale, t, type Locale } from "../../shared/i18n.ts";
+import { currentLocale, localeFromBrowser, setLocale as setSharedLocale, t, tIn, type Locale } from "../../shared/i18n.ts";
 import { conversationTarget } from "../../shared/push-target.ts";
+import type { AuthInfo, Me } from "../../shared/accounts.ts";
+import { greet, holdPage } from "./hosted.tsx";
+import { accountApi, authEntry, demoLogin, demoMe, forgetPreviousUser, hasAccount } from "./account.ts";
 import { closeReadShownNotifications, closeShownNotificationsOf } from "./push.ts";
 import type {
   AppAccess,
@@ -38,12 +43,17 @@ import type {
   Assistant,
   AssistantSummary,
   AssistantTopicSummary,
+  RemoteAccessMode,
+  RemoteAccessView,
   AvatarGenRun,
   AvatarGenView,
   Face,
   HomeSuggestion,
   LookPatch,
   Bootstrap,
+  ChannelLineView,
+  ChannelLoginResult,
+  ChannelsView,
   ClaudeCodeSettings,
   CleanupRunResult,
   Delegation,
@@ -77,7 +87,7 @@ import type {
   MemoryConfig,
   MemoryProvider,
   ModelPick,
-  PageLive,
+  OwnerNodeRef,
   PluginInstallProgress,
   PluginSignInSessionView,
   PluginUpdate,
@@ -109,7 +119,6 @@ import { defaultSearch, type SearchProviderName, type SearchSettings } from "../
 import { ApiError, realApi, type AvatarDesignInput, type AvatarDesignRole, type FeedPost, type FeedWatchView, type HobApi } from "./api.ts";
 import type { AssistantWebhookLimitResult, WebhookCredential, WebhookInput, WebhookPatch, WebhookReceipt, WebhookView, WebhooksView } from "../../shared/webhooks.ts";
 import { applyDelta, ITEM_LIMIT, mergeItems } from "./merge.ts";
-import { shouldOpenLive } from "./page-live.ts";
 import { clearFresh, flashItem, markFresh } from "./motion.ts";
 import { isSentAs, localPath, pendingItem, type Attachment, type PendingMessage } from "./outbox.ts";
 import { isImagePath } from "../../shared/media.ts";
@@ -123,7 +132,7 @@ import { applyPalette, flashThemeSwitch, readStoredPalette, storePalette, type P
 import { applyLayout, readStoredLayout, storeLayout, type Layout } from "./layout.ts";
 import { sideHiddenOf } from "./side-fit.ts";
 import { isNarrow, resolveTheme, updateManifest, updateStatusColor } from "./theme.ts";
-import { popPage, pushPage, removeMissingLivePages, replacePage, selectPanelStack, type AssistantField, type AssistantPick, type PanelPage } from "./panel-stack.ts";
+import { popPage, pushPage, replacePage, selectPanelStack, type AssistantField, type AssistantPick, type PanelPage } from "./panel-stack.ts";
 export type { AssistantField, AssistantPick, FilePreviewState, PanelPage } from "./panel-stack.ts";
 
 export type Theme = "system" | "light" | "dark";
@@ -159,7 +168,15 @@ export type SettingsSub =
   | { kind: "searchProvider"; name: SearchProviderName; title: string }
   | { kind: "avatarSeries"; id: string; title: string }
   /** 设计一套新系列（#/settings/appearance/series/new） */
-  | { kind: "avatarSeriesDesign"; id: string; title: string };
+  | { kind: "avatarSeriesDesign"; id: string; title: string }
+  | { kind: "channelLine"; id: string; title: string }
+  | { kind: "addChannel"; title: string; platformId?: string }
+  /** 设置 → 密码的子页：新建、最近删除、单条详情 */
+  | { kind: "passwordNew"; title: string }
+  | { kind: "passwordsDeleted"; title: string }
+  | { kind: "passwordDetail"; id: string; title: string }
+  /** 设置 → 多用户里点开的一个人 */
+  | { kind: "member"; id: string; title: string };
 
 const EMPTY_SETTINGS: Settings = {
   general: { theme: "system", timezone: "UTC", proxy: "", noProxy: "localhost,127.0.0.1,::1", aboutYou: { name: "", language: "", notes: "" } },
@@ -176,15 +193,6 @@ const EMPTY_SETTINGS: Settings = {
 };
 
 export interface SidebarPage<T> { items: T[]; loaded: boolean; loading: boolean; loadingMore: boolean; hasMore: boolean; error: string | null; failedMore?: boolean; cursor?: string }
-
-/**
- * 群的置顶、位置和展开状态：Group 契约里没有这几个字段（服务端管不上），先记在本地。
- * 位置和助手的 pinOrder 用同一条数轴，群和助手才能混在一起排序。
- */
-export interface GroupPrefs {
-  pinned: boolean;
-  pinOrder?: number;
-}
 
 interface ComposerDraft {
   text: string;
@@ -213,6 +221,16 @@ export interface NoticeItem {
   action?: NoticeAction;
 }
 
+export interface UnwatchedFeedEntry {
+  key: string;
+  assistantId: string;
+  assistantName: string;
+  groupIndex: number;
+  itemIndex: number;
+  beforeIds: string[];
+  item: FeedWatchItem;
+}
+
 export interface State {
   stars: StarredMessage[];
   starsLoaded: boolean;
@@ -232,6 +250,10 @@ export interface State {
   feedWatch: FeedWatchView | null;
   feedWatchLoading: boolean;
   feedWatchError: string | null;
+  /** 本地持久保留的已取消关注项，供用户在列表原位按目标恢复或显式收起（不自动超时消失）。 */
+  unwatchedFeedItems: UnwatchedFeedEntry[];
+  /** 每个助手在出现取消关注暂留项时记录的完整顺序，保证恢复与原位显示顺序稳定。 */
+  feedWatchOrder: Record<string, string[]>;
   feedWatchOpen: boolean; // 动态页下面打开了完整关注清单
   feedFromTab: boolean; // 手机从底部「动态」标签打开关注清单，返回回到标签页
   /** 从首页点某条动态预览跳到动态页时定位到这一条；滚到后清掉 */
@@ -264,6 +286,13 @@ export interface State {
   settingsTick: number;
   /** 入站 Webhook 变了（设置页按它重拉） */
   webhookTick: number;
+  /** 聊天渠道（平台、线路、Hob 的网址），设置页和各对话右栏共用 */
+  /** 接进来的电脑；还没拉过是 null */
+  computers: ComputerView[] | null;
+  /** 绑定着、Hob 所在的电脑上却没有的文件夹有几个 */
+  missingFolders: number;
+  channels: ChannelsView | null;
+  channelsError: string | null;
   storage: { stats: StorageStats | null; refreshing: boolean; cleaning: boolean; lastResult: CleanupRunResult | null; error: string | null };
   phase: "loading" | "login" | "ready" | "error";
   error: string | null; // 致命错误（无法连接后端）
@@ -273,7 +302,6 @@ export interface State {
   assistants: AssistantSummary[];
   assistantTopics: AssistantTopicSummary[];
   groups: GroupSummary[];
-  groupPrefs: Record<string, GroupPrefs>;
   groupItems: Record<string, GroupItem[]>;
   groupGen: Record<string, number>; // 重新拉这个群的整条时间线 +1
   groupPages: Record<string, { hasMore: boolean; hasMoreAfter?: boolean; loading: boolean; loadingAfter?: boolean; error: string | null; afterError?: string | null; initLoading?: boolean; initError?: string | null }>;
@@ -325,7 +353,6 @@ export interface State {
   panelStack: PanelPage[];
   viewer: ImageGroup | null; // 全屏看图
   textReader: TextReaderState | null; // 手机长按「选择文字」全屏阅读页
-  livePages: Record<string, PageLive>;
   steps: Record<string, JobStep[]>; // 打开了详情的任务才有过程
   jobContext: Record<string, { percent?: number; compacting?: boolean }>; // 任务会话的上下文比例和压缩态（在跑时服务端推）
   turns: Record<string, TurnTranscript>; // 打开了过程面板的回复轮次
@@ -358,10 +385,15 @@ export interface State {
   desktop: DesktopView | null; // 最近一次云桌面配置与健康版本
   updateReady: boolean; // 新版本装好了，等用户点「刷新」
   loggingIn: boolean;
+  /** 登录的是谁；还没问到时是 null */
+  me: Me | null;
+  /** 登录页要知道的：单机一个密码框，多用户是邮箱登录 */
+  auth: AuthInfo | null;
   desktopLogin: { approvalId: string; assistantId: string; screenId?: string } | null;
   /** 电脑上在右栏展开里就地接管的屏幕 */
   deskTake: string | null;
   scrollTarget: ScrollTarget | null;
+  bootSettled?: boolean;
 }
 
 const params = new URLSearchParams(location.search);
@@ -452,29 +484,30 @@ setSharedLocale(initialLocale);
 if (typeof document !== "undefined" && document.documentElement) document.documentElement.lang = initialLocale;
 // 演示数据也按界面语言出：mock 要在定好语言以后才建
 const api: HobApi = MOCK ? createMock(scene) : realApi;
+/** 设置里的「多用户」页自己管自己的数据，不进 store */
+export const multiUserApi: Pick<HobApi, "multiUser" | "patchMultiUser" | "patchMember" | "deleteMember" | "resetMember"> = api;
 
+/** 群的置顶以前只记在浏览器里，现在记在服务器上：群列表到了就把还在这里的带上去，带完就清掉；没带成的下次再试。 */
 const GROUP_PREFS_KEY = "hob.groups.local";
-
-/** 本地记的群设置；坏了就当没有，不影响打开界面。 */
-function loadGroupPrefs(): Record<string, GroupPrefs> {
-  try {
-    const raw = JSON.parse(localStorage.getItem(GROUP_PREFS_KEY) ?? "{}") as Record<string, Partial<GroupPrefs>>;
-    const out: Record<string, GroupPrefs> = {};
-    for (const [id, value] of Object.entries(raw)) {
-      if (!value || typeof value !== "object") continue;
-      out[id] = {
-        pinned: Boolean(value.pinned),
-        ...(typeof value.pinOrder === "number" ? { pinOrder: value.pinOrder } : {}),
-      };
+export async function moveGroupPins() {
+  const raw = localStorage.getItem(GROUP_PREFS_KEY);
+  if (!raw) return;
+  let left: Record<string, { pinned?: boolean; pinOrder?: number } | null> = {};
+  try { left = JSON.parse(raw) ?? {}; } catch { /* 坏了的不要了 */ }
+  for (const [id, pref] of Object.entries(left)) {
+    const group = state.groups.find((g) => g.id === id);
+    // 别的设备已经带上去的，不再盖掉
+    if (pref?.pinned && group && !group.pinnedAt) {
+      try {
+        const { pinnedAt, pinOrder } = await api.patchGroup(id, { pinned: true, ...(typeof pref.pinOrder === "number" ? { pinOrder: pref.pinOrder } : {}) });
+        // 这时实时连接可能还没建好，推送会漏掉，直接用返回的
+        set((s) => ({ groups: s.groups.map((g) => g.id === id ? { ...g, pinnedAt, pinOrder } : g) }));
+      } catch { continue; }
     }
-    return out;
-  } catch {
-    return {};
+    delete left[id];
   }
-}
-
-function saveGroupPrefs(prefs: Record<string, GroupPrefs>) {
-  localStorage.setItem(GROUP_PREFS_KEY, JSON.stringify(prefs));
+  if (Object.keys(left).length) localStorage.setItem(GROUP_PREFS_KEY, JSON.stringify(left));
+  else localStorage.removeItem(GROUP_PREFS_KEY);
 }
 
 /** 演示和截图可以用 ?dark=1 / ?light=1 固定主题（不然跟随系统）。 */
@@ -486,7 +519,7 @@ function initialTab(): MobileTab {
 }
 
 /** 打开页面时地址里的 hash；读一次，后面 history 会改写地址。 */
-const bootRoute = parseRoute(location.hash);
+const bootRoute = parseRoute(authEntry.linked ? "#/settings/account" : location.hash);
 
 /** 地址里的系列 id：自带的、user-…、<插件 id>/<系列 id>（编码后的 / 也认）。 */
 const SERIES_ID_IN_URL = /^[A-Za-z0-9_-]+(?:(?:\/|%2[fF])[a-z0-9-]+)?$/;
@@ -495,7 +528,15 @@ const SERIES_ID_IN_URL = /^[A-Za-z0-9_-]+(?:(?:\/|%2[fF])[a-z0-9-]+)?$/;
  * 地址里带着头像系列详情（#/settings/appearance/series/<id>）时对应的子页：new 是设计一套新系列；
  * 其他 id 先照着建（登记表要等 bootstrap 才到，这时候还不知道它认不认得），页面渲染时再按登记表里的数据画。
  */
-export function settingsSubOf(seriesId: string | null | undefined): SettingsSub | null {
+export function settingsSubOf(
+  seriesId: string | null | undefined,
+  passwordSub?: ReturnType<typeof parseRoute>["passwordSub"],
+): SettingsSub | null {
+  if (passwordSub) {
+    if (passwordSub.kind === "new") return { kind: "passwordNew", title: t("添加密码") };
+    if (passwordSub.kind === "deleted") return { kind: "passwordsDeleted", title: t("最近删除") };
+    return { kind: "passwordDetail", id: passwordSub.id, title: tIn("设置", "密码") };
+  }
   if (!seriesId) return null;
   if (seriesId === "new") return { kind: "avatarSeriesDesign", id: "new", title: t("设计一套新头像") };
   if (!SERIES_ID_IN_URL.test(seriesId)) return null;
@@ -513,7 +554,6 @@ function initial(): State {
     assistants: [],
     assistantTopics: [],
     groups: [],
-    groupPrefs: loadGroupPrefs(),
     groupItems: {},
     groupGen: {},
     groupPages: {},
@@ -542,6 +582,8 @@ function initial(): State {
     feedWatch: null,
     feedWatchLoading: false,
     feedWatchError: null,
+    unwatchedFeedItems: [],
+    feedWatchOrder: {},
     feedWatchOpen: false,
     feedFromTab: false,
     feedFocusId: null,
@@ -569,6 +611,10 @@ function initial(): State {
     backupTick: 0,
     settingsTick: 0,
     webhookTick: 0,
+    computers: null,
+    missingFolders: 0,
+    channels: null,
+    channelsError: null,
     storage: { stats: null, refreshing: false, cleaning: false, lastResult: null, error: null },
     page: "main",
     pluginId: null,
@@ -603,7 +649,6 @@ function initial(): State {
     panelStack: [],
     viewer: null,
     textReader: null,
-    livePages: {},
     steps: {},
     jobContext: {},
     turns: {},
@@ -635,6 +680,8 @@ function initial(): State {
     updateReady: false,
 
     loggingIn: false,
+    me: null,
+    auth: null,
     desktopLogin: null,
     deskTake: null,
     scrollTarget: null,
@@ -700,7 +747,12 @@ function initial(): State {
   if (bootRoute.settings) {
     state.page = "settings";
     state.section = bootRoute.section;
-    state.sub = settingsSubOf(bootRoute.avatarSeries);
+    state.sub = settingsSubOf(bootRoute.avatarSeries, bootRoute.passwordSub);
+    if (MOCK && bootRoute.section === "channels") {
+      const line = params.get("channelLine"), platformId = params.get("channelAdd");
+      if (line) state.sub = { kind: "channelLine", id: line, title: "" };
+      else if (platformId !== null) state.sub = { kind: "addChannel", title: t("添加线路"), ...(platformId ? { platformId } : {}) };
+    }
     state.settingsAnchor = bootRoute.settingsAnchor ?? null;
   }
   const pParam = params.get("panel");
@@ -1293,6 +1345,15 @@ export const loadPluginLogins = (id: string, service?: string) => api.pluginLogi
 export const loadPluginLoginSecret = (id: string, loginId: string, service?: string) => api.pluginLoginSecret(id, loginId, service);
 export const savePluginLogin = (id: string, body: Parameters<typeof api.savePluginLogin>[1]) => api.savePluginLogin(id, body);
 export const deletePluginLogin = (id: string, loginId: string, service?: string) => api.deletePluginLogin(id, loginId, service);
+export const loadPasswords = () => api.passwords();
+export const savePassword = (body: import("../../shared/types.ts").PasswordInput) => api.savePassword(body);
+export const loadPasswordSecret = (id: string) => api.passwordSecret(id);
+export const loadPasswordCode = (id: string) => api.passwordCode(id);
+export const deletePassword = (id: string, forever?: boolean) => api.deletePassword(id, forever);
+export const restorePassword = (id: string) => api.restorePassword(id);
+export const importPasswords = (rows: import("../../shared/types.ts").PasswordInput[]) => api.importPasswords(rows);
+export const importPasswordsFromPlugin = (pluginId: string) => api.importPasswordsFromPlugin(pluginId);
+export const exportPasswords = () => api.exportPasswords();
 export const addCustomPlugin = (id: string, server: Record<string, unknown>) => api.addCustomPlugin(id, server);
 export const patchPlugin = (id: string, patch: import("../../shared/types.ts").PluginPatch) => api.patchPlugin(id, patch);
 export const deletePlugin = async (id: string) => {
@@ -1705,21 +1766,53 @@ export async function start() {
   applyLook(state.theme, state.palette);
   if (MOCK) {
     if (scene === "boot") return;
+    if (demoLogin) { if (holdPage(demoMe)) setMe(demoMe); return showLogin(); }
+    setMe(await api.me());
     await loadBootstrap();
     if (scene === "read-receipt-chat" && params.get("play") === "1") playReceiptDemo();
     return;
   }
   try {
-    await api.me();
+    if (!(await knowMe())) return;
   } catch (e) {
-    if (e instanceof ApiError && e.status === 401) {
-      set({ phase: "login" });
-      return;
-    }
+    if (e instanceof ApiError && e.status === 401) return showLogin();
     set({ phase: "error", error: errText(e) });
     return;
   }
+  // 重设密码的链接、从 App 来的登录：登录着也要先走完那一步；还不能用的停在给他的那一页
+  if (authEntry.reset || authEntry.app || (state.me && holdPage(state.me))) return showLogin();
   await loadBootstrap();
+}
+
+export const whoAmI = (): Promise<Me> => api.me();
+
+function setMe(me: Me | null | undefined): void { greet(me ?? undefined); set({ me: me ?? null }); }
+
+/** 问一下登录的是谁。这个浏览器上次是别人在用：清掉他留下的界面状态，重新打开页面。 */
+async function knowMe(): Promise<boolean> {
+  const me = await api.me();
+  if (forgetPreviousUser(me?.id ?? "owner")) { location.reload(); return false; }
+  setMe(me);
+  return true;
+}
+
+async function showLogin(): Promise<void> {
+  // 旧服务器没有这个接口：按单机的一个密码框来
+  let auth: AuthInfo | null = null;
+  try { auth = await accountApi.info(); } catch { /* 按单机来 */ }
+  greet(auth ?? undefined);
+  set({ phase: "login", auth });
+}
+
+export function updateMe(patch: Partial<Me>): void {
+  if (state.me) set({ me: { ...state.me, ...patch } });
+}
+
+/** 退出登录：这台设备的推送一起关掉，别人接着用这个浏览器时收不到我的通知。 */
+export async function signOut(): Promise<void> {
+  await disconnectPush().catch(() => undefined);
+  await accountApi.logout();
+  location.reload();
 }
 
 /** 效果图：模型在这一轮里给你的消息点了个赞（还在接着回），表情弹出来 */
@@ -1741,7 +1834,15 @@ export async function login(password: string) {
     });
     return;
   }
-  set({ loggingIn: false, phase: "loading" });
+  set({ loggingIn: false });
+  await enterAfterLogin();
+}
+
+/** 登录好了，进主界面；从别处跳来登录的回到那里。 */
+export async function enterAfterLogin() {
+  set({ phase: "loading", error: null });
+  if (!(await knowMe())) return;
+  if (state.me && holdPage(state.me)) return showLogin();
   await loadBootstrap();
   // 从别的地址跳来登录的（比如打开私有应用时的登录握手，/?next=/apps-auth?…）：登录后回到那里，只认同一个源
   const next = new URLSearchParams(window.location?.search ?? "").get("next");
@@ -1754,7 +1855,7 @@ export async function login(password: string) {
 
 let groupRetry: ReturnType<typeof setTimeout> | undefined;
 /** 群列表不在 bootstrap 里，单独拉；手机从后台切回来时网络还没好，这一下常失败，失败了隔几秒再拉，不让群一直空着 */
-async function loadGroups() {
+async function loadGroups(): Promise<boolean> {
   clearTimeout(groupRetry);
   try {
     const groups = await api.groups();
@@ -1762,9 +1863,12 @@ async function loadGroups() {
     set({ groups, groupActivity: Object.fromEntries(groups.flatMap((group) => group.activity ? [[group.id, group.activity]] : [])) });
     // 群列表到之前认不出群的通知；到了再按服务端的未读收一遍
     void closeReadShownNotifications(isTargetUnread);
+    void moveGroupPins();
+    return true;
   } catch (e) {
     set({ notice: t("无法加载群：{error}，稍后自动重试", { error: errText(e) }) });
     groupRetry = setTimeout(() => void loadGroups(), 5000);
+    return false;
   }
 }
 
@@ -1819,10 +1923,16 @@ async function loadBootstrap(reconnect = false) {
       ...(typeof boot.feedUnreadCount === "number" ? { feedUnreadCount: boot.feedUnreadCount } : {}),
     });
     applyLocale(state.locale);
-    // 新装还没定界面语言：存下现在显示的语言，服务端这时才按它建默认规则和敏捷团队
+    // 直接打开了某张登录卡的云桌面（手机应用内嵌的整页）
+    const login = !reconnect && bootRoute.login ? state.approvals[bootRoute.login] : undefined;
+    if (login?.status === "pending") openLoginDesktop(login.id, login.assistantId, login.browserHandoff?.screenId ?? login.login?.screenId, login.browserHandoff?.url);
+    if (!reconnect && bootRoute.screen) openDesktopFullscreen({ mode: "view", screenId: bootRoute.screen, sessionKey: `screen:${bootRoute.screen}` });
+    // 第一次打开，还没定界面语言：存下现在显示的语言，服务端这时才按它建默认规则和敏捷团队。
+    // 时区也跟着他的浏览器：服务器可能在别处，提醒会响错时间；早先装的、存过设置的不动。注册时填的名字先当称呼用
     if (!boot.settings.settings.general.locale) {
       // 默认内容是存下语言时才建的，建完重拉一遍，界面上的助手和群才是新建的那份
-      void saveSettings({ general: { locale: state.locale } }).then((saved) => { if (saved) void loadBootstrap(true); });
+      const { name } = state.me ?? {}, fresh = boot.settings.revision === 1 || hasAccount(state.me);
+      void saveSettings({ general: { locale: state.locale, ...(fresh ? { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone } : {}), ...(name && !boot.settings.settings.general.aboutYou?.name ? { aboutYou: { name } } : {}) } }).then((saved) => { if (saved) void loadBootstrap(true); });
     }
     if (!stopEvents) {
       stopEvents = api.events(
@@ -1842,6 +1952,8 @@ async function loadBootstrap(reconnect = false) {
           onDown: (reason) => {
             set({ offline: reason });
             emitConnection("down");
+            // 连不上也可能是在别处退出、改了密码或账号停用了
+            void whoAmI().catch((e) => { if (e instanceof ApiError && e.status === 401) location.reload(); });
           },
         },
         CLIENT_ID,
@@ -1859,7 +1971,7 @@ async function loadBootstrap(reconnect = false) {
       state.sel && boot.assistants.some((a) => a.id === state.sel)
         ? state.sel
         : (boot.assistants.find((a) => a.primary)?.id ?? boot.assistants[0]?.id ?? null);
-    await loadGroups();
+    const groupsOk = await loadGroups();
     // 实时连接断了又连上：只补拉正看着的对话，不换页、不收右栏，正在打字的输入框和引用都留着
     if (reconnect) {
       if (state.gsel) await loadGroupItems(state.gsel);
@@ -1878,9 +1990,16 @@ async function loadBootstrap(reconnect = false) {
       } else {
         await select(sel, mobileWantsChat(), keepPanel, Boolean(bootRoute.sel) || (MOCK && SCENE_UI[scene].mobile === "chat"));
       }
+    } else if (groupsOk && state.gsel && !state.groups.some((g) => g.id === state.gsel)) {
+      set({ gsel: null });
     }
+    if (!reconnect) set({ bootSettled: true });
     if (state.page === "knowledge") void loadKnowledge();
     if (state.page === "apps") { void loadApps(); if (state.openAppId) { void loadAppLog(state.openAppId); void loadAppStats(state.openAppId); void loadAppConfig(state.openAppId); } }
+    // 断线期间漏掉的 channels 事件（比如切到聊天软件里配对，页面被挂起）：回来补拉一次
+    // 新建助手、群、话题时要不要显示「工作目录」看它
+    void loadComputers().catch(() => undefined);
+    if (boot.hasChannels || state.channels !== null || (state.page === "settings" && state.section === "channels")) void loadChannels();
     // 刷新前开着的任务页：内容要自己拉
     const top = state.panelStack.at(-1);
     if (top?.kind === "job") void loadTranscript(top.id);
@@ -1889,11 +2008,11 @@ async function loadBootstrap(reconnect = false) {
     if (top?.kind === "watch") void loadFeedWatch();
     scheduleMermaidPreload();
   } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return showLogin();
     set({ phase: "error", error: errText(e) });
   }
 }
 
-const closedLivePages = new Set<string>();
 export function applyEvent(ev: HobEvent) {
   applyEventState(ev);
   notify(eventListeners, ev);
@@ -1942,15 +2061,6 @@ function applyEventState(ev: HobEvent) {
     case "rules":
       if (state.page === "settings" && state.section === "rules") void loadRules();
       break;
-    case "page-live": {
-      const first = !state.livePages[ev.callId];
-      set((s) => ({
-        livePages: { ...s.livePages, [ev.callId]: ev },
-        ...(shouldOpenLive(ev, { seen: !first, closed: closedLivePages.has(ev.callId), assistantId: s.sel, topicId: s.gsel || s.newTopic ? null : s.tsel, inChat: s.page === "main" && !s.gsel && !s.newTopic && (s.mobile === "chat" || !isNarrow()) })
-          ? { panelStack: pushPage(s.panelStack, { kind: "file", path: "", full: false, liveId: ev.callId }) } : {}),
-      }));
-      break;
-    }
     case "assistant": {
       const current = state.assistants.find((a) => a.id === ev.assistant.id);
       const read = ev.assistant.unread > 0 && viewing(ev.assistant.id);
@@ -2015,7 +2125,6 @@ function applyEventState(ev: HobEvent) {
         const items = Object.fromEntries(Object.entries(s.items).filter(([key]) => keepKey(key)));
         const itemPages = Object.fromEntries(Object.entries(s.itemPages).filter(([key]) => keepKey(key)));
         const itemGen = Object.fromEntries(Object.entries(s.itemGen).filter(([key]) => keepKey(key)));
-        const livePages = Object.fromEntries(Object.entries(s.livePages).filter(([, page]) => page.assistantId !== ev.id));
         const removingCurrent = s.sel === ev.id;
         return {
           assistants: s.assistants.filter((a) => a.id !== ev.id),
@@ -2025,7 +2134,6 @@ function applyEventState(ev: HobEvent) {
           items,
           itemPages,
           itemGen,
-          livePages,
           composerDrafts: drafts,
           sel: removingCurrent ? (s.assistants.find((a) => a.primary)?.id ?? null) : s.sel,
           ...(removingCurrent ? { tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true } : {}),
@@ -2148,7 +2256,6 @@ function applyEventState(ev: HobEvent) {
       break;
     }
     case "group_removed":
-      dropGroupPrefs(ev.id);
       set((s) => {
         const groups = s.groups.filter((g) => g.id !== ev.id);
         const composerDrafts = updatedDrafts(s, EMPTY_COMPOSER, `group:${ev.id}`);
@@ -2237,12 +2344,20 @@ function applyEventState(ev: HobEvent) {
       const modelsChanged = JSON.stringify(state.settings.settings.models) !== JSON.stringify(ev.settings.settings.models);
       confirmSettings(ev.settings);
       set((s) => ({ settingsTick: s.settingsTick + 1 }));
+      // 他能用什么变了也是发这个事件：能用哪些设置跟着换
+      if (hasAccount(state.me)) void api.me().then(setMe, () => undefined);
       if (modelsChanged) refreshGroupProfiles();
       break;
     }
     case "webhooks":
       // 设置页的 Webhook 分栏开着就重拉：一页的数据不多，变了整份换
       if (state.section === "webhooks") set((s) => ({ webhookTick: s.webhookTick + 1 }));
+      break;
+    case "computers":
+      void loadComputers().catch(() => undefined);
+      break;
+    case "channels":
+      void loadChannels();
       break;
     case "app-updates":
       set({ appUpdates: ev.updates });
@@ -2498,21 +2613,6 @@ export function groupSpeaking(s: State, g: GroupSummary): string[] {
   return g.members.filter((id) => Boolean(active[id]));
 }
 
-/** 置顶和位置是本地状态；改完存在 localStorage 里，刷新还照旧。 */
-export function setGroupPrefs(id: string, patch: Partial<GroupPrefs>) {
-  const prefs = { ...state.groupPrefs, [id]: { ...(state.groupPrefs[id] ?? { pinned: false }), ...patch } };
-  saveGroupPrefs(prefs);
-  set({ groupPrefs: prefs });
-}
-
-function dropGroupPrefs(id: string) {
-  if (!state.groupPrefs[id]) return;
-  const prefs = { ...state.groupPrefs };
-  delete prefs[id];
-  saveGroupPrefs(prefs);
-  set({ groupPrefs: prefs });
-}
-
 /** 建群：建好直接进这个群。 */
 export async function createGroup(body: { name: string; purpose: string; ownerId: string; members: string[]; cwd?: string }): Promise<string | null> {
   try {
@@ -2569,8 +2669,8 @@ export async function openTopic(groupId: string, title: string, cwd?: string): P
   }
 }
 
-/** 置顶或取消置顶话题；失败回滚并提示。 */
-export async function pinTopic(id: string, pinned: boolean): Promise<string | null> {
+/** 置顶或取消置顶群、话题；失败回滚并提示。 */
+export async function pinGroup(id: string, pinned: boolean): Promise<string | null> {
   const before = state.groups.find((g) => g.id === id);
   if (!before) return null;
   const optimistic = pinned ? (before.pinnedAt ?? new Date().toISOString()) : undefined;
@@ -2692,7 +2792,7 @@ export async function selectGroup(id: string, nav = true, keepStack = false, for
     set((s) => ({ groups: s.groups.map((x) => (x.id === id ? { ...x, unread: 0 } : x)) }));
     void api.markGroupRead(id).catch(() => {});
   }
-  if (!skipLoad) await loadGroupItems(id);
+  if (!skipLoad && !opensTopics) await loadGroupItems(id);
 }
 
 /** 手机上从话题列表进综合：还是这个群，手机切到对话页。 */
@@ -2721,7 +2821,6 @@ export async function openNoteGroup(id: string) {
 
 /** 回首页：对话、右栏的页、弹层、设置和知识库一次全收起（左侧栏的返回、设置和知识库的返回、竖栏的首页键都走这里）。 */
 export function goHome() {
-  for (const page of state.panelStack) if (page.kind === "file" && page.liveId) closedLivePages.add(page.liveId);
   set({ page: "main", sel: null, gsel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true, panelStack: [], sheet: false, viewer: null, textReader: null, mobile: "list", scrollTarget: null, settingsAnchor: null, focusComposerNonce: 0, ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null, settingsOrigin: null });
 }
 
@@ -2738,8 +2837,6 @@ function loadRoutePanelData(panel: PanelPage | undefined, assistantId: string | 
 export function applyRoute(hash: string) {
   const route = parseRoute(hash);
   scrollNonce += 1;
-  const keepLiveId = route.panel?.kind === "file" ? route.panel.liveId : undefined;
-  for (const page of state.panelStack) if (page.kind === "file" && page.liveId && page.liveId !== keepLiveId) closedLivePages.add(page.liveId);
   if (route.plugins) {
     set({
       page: "plugins",
@@ -2786,7 +2883,7 @@ export function applyRoute(hash: string) {
   }
   if (route.settings) {
     const panelStack = route.panel ? [route.panel] : [];
-    set({ page: "settings", section: route.section, sub: settingsSubOf(route.avatarSeries), settingsAnchor: route.settingsAnchor ?? null, sheet: false, panelStack, viewer: null, textReader: null, scrollTarget: null, newTopic: null, newTopicBusy: false, newTopicError: null, ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null });
+    set({ page: "settings", section: route.section, sub: settingsSubOf(route.avatarSeries, route.passwordSub), settingsAnchor: route.settingsAnchor ?? null, sheet: false, panelStack, viewer: null, textReader: null, scrollTarget: null, newTopic: null, newTopicBusy: false, newTopicError: null, ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null });
     loadRoutePanelData(route.panel, null);
     return;
   }
@@ -2796,7 +2893,7 @@ export function applyRoute(hash: string) {
       const panelStack = route.panel ? [route.panel] : [];
       const alreadyHere = state.gsel === route.group && state.groupItems[route.group] !== undefined;
       if (alreadyHere) {
-        set({ page: "main", viewer: null, textReader: null, sheet: false, panelStack, scrollTarget: null, sideHome: false, newTopic: null, newTopicBusy: false, newTopicError: null, ...CLEAR_APP_STATE, settingsReturn: null });
+        set({ page: "main", mobile: "chat", viewer: null, textReader: null, sheet: false, panelStack, scrollTarget: null, sideHome: false, newTopic: null, newTopicBusy: false, newTopicError: null, ...CLEAR_APP_STATE, settingsReturn: null });
         if (group.unread > 0) {
           set((s) => ({ groups: s.groups.map((x) => (x.id === route.group ? { ...x, unread: 0 } : x)) }));
           void api.markGroupRead(route.group).catch(() => {});
@@ -2818,7 +2915,7 @@ export function applyRoute(hash: string) {
       const panelStack = route.panel ? [route.panel] : [];
       const alreadyHere = state.gsel === null && state.sel === route.sel && (state.tsel ?? null) === topicId && !state.newTopic && state.items[key] !== undefined;
       if (alreadyHere) {
-        set({ page: "main", viewer: null, textReader: null, sheet: false, panelStack, scrollTarget: null, sideHome: topicId ? false : !assistant.topics, ...CLEAR_APP_STATE, settingsReturn: null });
+        set({ page: "main", mobile: "chat", viewer: null, textReader: null, sheet: false, panelStack, scrollTarget: null, sideHome: topicId ? false : !assistant.topics, ...CLEAR_APP_STATE, settingsReturn: null });
         if (topic && (topic.unread > 0 || hasUnseenSessionEnd(route.sel, topic.id, topic.readAt))) markAssistantTopicRead(route.sel, topic.id);
         else if (!topic && (assistant.unread > 0 || hasUnseenSessionEnd(route.sel, undefined, assistant.readAt))) markAssistantRead(route.sel);
       } else {
@@ -2836,6 +2933,36 @@ export function applyRoute(hash: string) {
     return;
   }
   goHome();
+}
+
+/** 处理 service worker 发来的通知点击跳转，在已打开的窗口里直接切换视图而不整页刷新。 */
+export function openNotificationUrl(rawUrl: string): boolean {
+  let target: URL;
+  try {
+    target = new URL(rawUrl, location.href);
+  } catch {
+    return false;
+  }
+  if (target.origin !== location.origin) return false;
+  if (target.hash && target.hash !== "#" && target.hash !== "#/") {
+    const route = parseRoute(target.hash);
+    if (route.group && !state.groups.some((g) => g.id === route.group)) {
+      void openNoteGroup(route.group);
+      return true;
+    }
+    applyRoute(target.hash);
+    return true;
+  }
+  const assistantId = target.searchParams.get("a");
+  if (assistantId) {
+    if (state.assistants.some((a) => a.id === assistantId)) {
+      void select(assistantId, true, false, true);
+      return true;
+    }
+    return false;
+  }
+  applyRoute("");
+  return true;
 }
 
 export async function select(id: string, nav = true, keepStack = false, forceChat = false, skipLoad = false) {
@@ -2865,7 +2992,26 @@ export async function select(id: string, nav = true, keepStack = false, forceCha
   if (a && !opensTopics && (a.unread > 0 || hasUnseenSessionEnd(id, undefined, a.readAt))) {
     markAssistantRead(id);
   }
-  await Promise.all([skipLoad ? Promise.resolve() : loadItems(id), loadProfile(id)]);
+  if (!opensTopics) {
+    await Promise.all([skipLoad ? Promise.resolve() : loadItems(id), loadProfile(id)]);
+  }
+}
+
+/** 窄屏停在话题列表时跳过了对话消息预拉；切回宽屏直接露出对话区时补拉一次，避免空消息区。 */
+export function ensureVisibleChatLoaded() {
+  if (state.gsel) {
+    if (state.groupItems[state.gsel] === undefined && !state.groupPages[state.gsel]?.initLoading) {
+      void loadGroupItems(state.gsel);
+    }
+    return;
+  }
+  if (state.sel && !state.newTopic) {
+    const key = assistantSessionKey(state.sel, state.tsel);
+    if (state.items[key] === undefined && !state.itemPages[key]?.initLoading) {
+      void loadItems(state.sel, state.tsel ?? undefined);
+    }
+    if (!state.profiles[state.sel]) void loadProfile(state.sel);
+  }
 }
 
 /** 手机上从多话题助手二级页进主对话：同 openGroupHome。 */
@@ -3006,7 +3152,6 @@ async function loadItems(id: string, topicId?: string | null, around?: string) {
       },
     },
   }));
-  const knownLive = new Set(Object.keys(state.livePages));
   try {
     const query = around ? { around, limit: 60 } : undefined;
     const page = topicId ? await api.assistantTopicItems(id, topicId, query) : await api.items(id, query);
@@ -3014,14 +3159,6 @@ async function loadItems(id: string, topicId?: string | null, around?: string) {
     const events = itemEvents.get(key) ?? [];
     itemEvents.delete(key);
     clearFresh(); // 这一批是历史，不播入场
-    if (!around) {
-      const active = new Set((page.pageLive ?? []).map((live) => live.callId));
-      set((s) => {
-        const livePages = Object.fromEntries(Object.entries(s.livePages).filter(([k, live]) => live.assistantId !== id || (live.topicId ?? null) !== (topicId ?? null) || live.state === "done" || !knownLive.has(k) || active.has(k)));
-        return { livePages, panelStack: removeMissingLivePages(s.panelStack, livePages) };
-      });
-      for (const live of page.pageLive ?? []) applyEvent({ type: "page-live", ...live });
-    }
     const hasMoreAfter = Boolean(around && page.hasMoreAfter);
     const starKey = conversationStarKey({ kind: topicId ? "topic" : "assistant", id: topicId ?? id });
     set((s) => ({
@@ -3188,6 +3325,7 @@ async function loadGroupItems(id: string, around?: string) {
       jobs: mergePage(s.jobs, page.jobs),
       approvals: mergePage(s.approvals, page.approvals),
       cards: mergeCardList(s.cards, page.cards),
+      ...(page.delegations?.length ? { delegations: mergePage(s.delegations, page.delegations) } : {}),
       ...(page.items.some((item) => item.kind === "assistant" && !item.streaming) ? { hasAssistantReply: true } : {}),
     }));
     for (const event of events) applyEvent(event);
@@ -3237,6 +3375,7 @@ export function loadOlderGroupItems(id: string, retry = false): Promise<void> {
           jobs: { ...index(page.jobs), ...s.jobs },
           approvals: { ...index(page.approvals), ...s.approvals },
           cards: mergeCardList(s.cards, page.cards),
+          ...(page.delegations?.length ? { delegations: { ...index(page.delegations), ...s.delegations } } : {}),
           ...(page.items.some((item) => item.kind === "assistant" && !item.streaming) ? { hasAssistantReply: true } : {}),
         };
       });
@@ -3280,6 +3419,7 @@ export function loadNewerGroupItems(id: string, retry = false): Promise<void> {
           jobs: mergePage(s.jobs, page.jobs),
           approvals: mergePage(s.approvals, page.approvals),
           cards: mergeCardList(s.cards, page.cards),
+          ...(page.delegations?.length ? { delegations: mergePage(s.delegations, page.delegations) } : {}),
           ...(appended.some((item) => item.kind === "assistant" && !item.streaming) ? { hasAssistantReply: true } : {}),
         };
       });
@@ -3692,7 +3832,7 @@ export function openLoginDesktop(approvalId: string, assistantId: string, screen
   api.openDesktopBrowser({
     ...(screenId ? { screen: screenId } : { assistantId }),
     ...(url ? { url } : {}),
-  }).catch((e) => set({ notice: t("没能打开云桌面里的浏览器：{error}", { error: errText(e) }) }));
+  }).catch((e) => set({ notice: t("打开云桌面浏览器失败：{error}", { error: errText(e) }) }));
 }
 
 const finishingLoginApprovals = new Set<string>();
@@ -3834,8 +3974,9 @@ async function jumpToConversationTarget(options: {
   notFound: string;
   errorPrefix: (message: string) => string;
   clearPanels?: boolean;
+  ignoreNotFound?: boolean;
 }) {
-  const { conversation, itemId, domId, notFound, errorPrefix, clearPanels = true } = options;
+  const { conversation, itemId, domId, notFound, errorPrefix, clearPanels = true, ignoreNotFound = false } = options;
   const key = conversation.kind === "group"
     ? `group:${conversation.groupId}`
     : assistantSessionKey(conversation.assistantId, conversation.topicId);
@@ -3902,7 +4043,7 @@ async function jumpToConversationTarget(options: {
     if (scrollNonce !== nonce) return;
     if (!found) {
       clearScrollTarget(nonce);
-      set({ notice: notFound });
+      if (!ignoreNotFound) set({ notice: notFound });
       return;
     }
     set({ scrollTarget: { key, ...(itemId ? { itemId } : {}), ...(domId ? { domId } : {}), ready: true, nonce } });
@@ -3976,8 +4117,25 @@ export async function jumpToHandback(assistantId: string, id: string, forwarded:
 }
 
 export async function jumpToDelegation(assistantId: string, id: string, forwarded: boolean) {
-  const fromTopicId = !forwarded ? state.delegations[id]?.fromTopicId : undefined;
-  await jumpToLink(assistantId, id, forwarded ? "forward" : "delegation", fromTopicId);
+  const record = state.delegations[id];
+  if (!forwarded && record?.fromGroupId) {
+    const matches = (item: Item) => item.kind === "delegation" && item.delegationId === id;
+    await jumpToConversationTarget({
+      conversation: { kind: "group", groupId: record.fromGroupId, matches },
+      domId: `delegation-${id}`,
+      notFound: t("未找到对应的转交消息"),
+      errorPrefix: (error) => t("无法定位转交消息：{error}", { error }),
+    });
+    return;
+  }
+  const targetTopicId = forwarded ? record?.toTopicId : record?.fromTopicId;
+  await jumpToLink(
+    assistantId,
+    id,
+    forwarded ? "forward" : "delegation",
+    targetTopicId,
+    Boolean(forwarded && targetTopicId),
+  );
 }
 
 async function findConversationItem(assistantId: string, matches: (item: Item) => boolean, topicId?: string | null): Promise<boolean> {
@@ -3991,13 +4149,20 @@ async function findConversationItem(assistantId: string, matches: (item: Item) =
   return (state.items[key] ?? []).some(matches);
 }
 
-async function jumpToLink(assistantId: string, id: string, kind: "forward" | "delegation" | "handback", topicId?: string) {
+async function jumpToLink(
+  assistantId: string,
+  id: string,
+  kind: "forward" | "delegation" | "handback",
+  topicId?: string,
+  ignoreNotFound = false,
+) {
   const matches = (item: Item) => kind === "forward" ? item.kind === "user" && item.from?.delegationId === id : kind === "handback" ? item.kind === "note" && item.handbackId === id : item.kind === "delegation" && item.delegationId === id;
   await jumpToConversationTarget({
     conversation: { kind: "assistant", assistantId, topicId, matches },
     domId: `${kind}-${id}`,
     notFound: t("未找到对应的转交消息"),
     errorPrefix: (error) => t("无法定位转交消息：{error}", { error }),
+    ignoreNotFound,
   });
 }
 
@@ -4353,87 +4518,46 @@ export async function enableAssistantTopics(id: string): Promise<string | null> 
   }
 }
 
-/** 把会话行拖进置顶区：助手写档案，群记在本地。 */
+/** 把会话行拖进置顶区。 */
 export async function pinConversation(id: string): Promise<string | null> {
-  if (state.groups.some((g) => g.id === id)) {
-    setGroupPrefs(id, { pinned: true });
-    return null;
-  }
+  if (state.groups.some((g) => g.id === id)) return pinGroup(id, true);
   const a = state.assistants.find((x) => x.id === id);
   if (!a) return null;
   return patchAssistant(id, a.hidden ? { pinned: true, hidden: false } : { pinned: true });
 }
 
 /**
- * 会话列表（置顶区和日常行）换了先后：按新先后把位置写成 0、1、2…。
- * 助手记在档案的 pinOrder 里，群记在本地（Group 契约里没有这个字段）；两边的数字用同一条数轴，
- * 群和助手才能混在一起排。只发变了的几条；保存失败的助手恢复原先顺序并提示。
+ * 会话列表换了先后：按新先后把位置写成 0、1、2…。助手和群用同一条数轴，才能混在一起排。
+ * 置顶区存 pinOrder，下面的固定顺序存 listOrder。只发变了的几条；保存失败的恢复原先顺序并提示。
  */
-export async function savePinOrder(ids: string[]): Promise<string | null> {
-  const isGroup = (id: string) => state.groups.some((g) => g.id === id);
-  const prefs = { ...state.groupPrefs };
-  let groupsChanged = false;
-  for (const [index, id] of ids.entries()) {
-    if (!isGroup(id)) continue;
-    const current = prefs[id] ?? { pinned: false };
-    if (current.pinOrder === index) continue;
-    prefs[id] = { ...current, pinOrder: index };
-    groupsChanged = true;
-  }
-  if (groupsChanged) {
-    saveGroupPrefs(prefs);
-    set({ groupPrefs: prefs });
-  }
-  const changed = ids
-    .map((id, pinOrder) => ({ id, pinOrder }))
-    .filter(({ id }) => !isGroup(id))
-    .filter(({ id, pinOrder }) => state.assistants.find((a) => a.id === id)?.pinOrder !== pinOrder);
-  if (!changed.length) return null;
-  const before = state.assistants;
-  set((s) => ({
-    assistants: s.assistants.map((a) => {
-      const index = ids.indexOf(a.id);
-      return index < 0 ? a : { ...a, pinOrder: index };
-    }),
-  }));
-  const results = await Promise.allSettled(changed.map(({ id, pinOrder }) => api.patchAssistant(id, { pinOrder })));
-  const failed = changed.filter((_, index) => results[index]?.status === "rejected");
-  if (!failed.length) return null;
-  const first = results.find((result) => result.status === "rejected");
-  const message = t("保存失败：{error}", { error: errText(first?.status === "rejected" ? first.reason : t("未知错误")) });
-  set((s) => ({
-    assistants: s.assistants.map((a) => failed.some((entry) => entry.id === a.id) ? before.find((old) => old.id === a.id) ?? a : a),
-    notice: message,
-  }));
-  return message;
-}
-
-export async function saveListOrder(ids: string[]): Promise<string | null> {
+export const savePinOrder = (ids: string[]) => saveOrder(ids, "pinOrder");
+export const saveListOrder = (ids: string[]) => saveOrder(ids, "listOrder");
+async function saveOrder(ids: string[], key: "pinOrder" | "listOrder"): Promise<string | null> {
   const isGroup = (id: string) => state.groups.some((group) => group.id === id);
   const changedAssistants = ids
-    .map((id, listOrder) => ({ id, listOrder }))
+    .map((id, order) => ({ id, order }))
     .filter(({ id }) => !isGroup(id))
-    .filter(({ id, listOrder }) => state.assistants.find((assistant) => assistant.id === id)?.listOrder !== listOrder);
+    .filter(({ id, order }) => state.assistants.find((assistant) => assistant.id === id)?.[key] !== order);
   const changedGroups = ids
-    .map((id, listOrder) => ({ id, listOrder }))
+    .map((id, order) => ({ id, order }))
     .filter(({ id }) => isGroup(id))
-    .filter(({ id, listOrder }) => state.groups.find((group) => group.id === id)?.listOrder !== listOrder);
+    .filter(({ id, order }) => state.groups.find((group) => group.id === id)?.[key] !== order);
   if (!changedAssistants.length && !changedGroups.length) return null;
   const beforeAssistants = state.assistants;
   const beforeGroups = state.groups;
   set((s) => ({
     assistants: s.assistants.map((assistant) => {
       const index = ids.indexOf(assistant.id);
-      return index < 0 ? assistant : { ...assistant, listOrder: index };
+      return index < 0 ? assistant : { ...assistant, [key]: index };
     }),
     groups: s.groups.map((group) => {
       const index = ids.indexOf(group.id);
-      return index < 0 ? group : { ...group, listOrder: index };
+      return index < 0 ? group : { ...group, [key]: index };
     }),
   }));
   const results = await Promise.all([
-    ...changedAssistants.map(({ id, listOrder }) => api.patchAssistant(id, { listOrder })),
-    ...changedGroups.map(({ id, listOrder }) => api.patchGroup(id, { listOrder })),
+    ...changedAssistants.map(({ id, order }) => api.patchAssistant(id, { [key]: order })),
+    ...changedGroups.map(({ id, order }) => api.patchGroup(id, { [key]: order })),
   ].map((request) => request.then(() => ({ ok: true as const }), (error) => ({ ok: false as const, error }))));
   const failedAssistantIds = changedAssistants.filter((_, index) => !results[index]?.ok).map((entry) => entry.id);
   const failedGroupIds = changedGroups.filter((_, index) => !results[changedAssistants.length + index]?.ok).map((entry) => entry.id);
@@ -4644,13 +4768,10 @@ export function openJobs(assistantId: string | null = null) {
 }
 
 export function backPanel() {
-  const top = state.panelStack.at(-1);
-  if (top?.kind === "file" && top.liveId) closedLivePages.add(top.liveId);
   set((s) => ({ panelStack: popPage(s.panelStack) }));
 }
 
 export function closePanelPages() {
-  for (const page of state.panelStack) if (page.kind === "file" && page.liveId) closedLivePages.add(page.liveId);
   set({ panelStack: [] });
 }
 
@@ -5140,25 +5261,80 @@ export async function loadFeedWatch(): Promise<{ ok: true; view: FeedWatchView }
   }
 }
 
-async function restoreUnwatchedFeed(
-  assistantId: string,
-  assistantName: string,
-  groupIndex: number,
-  itemIndex: number,
-  item: FeedWatchItem,
-): Promise<void> {
-  const seq = ++feedWatchSeq;
-  if (state.feedWatch) {
-    set({ feedWatch: insertWatchItemAt(state.feedWatch, assistantId, assistantName, groupIndex, itemIndex, item), feedWatchError: null });
+function mergeWatchOrder(existing: string[] | undefined, activeIds: string[]): string[] {
+  const order = existing ? [...existing] : [];
+  for (const id of activeIds) {
+    if (!order.includes(id)) order.push(id);
   }
+  return order;
+}
+
+function activeInsertIndex(activeIds: string[], order: string[], targetId: string, fallbackIndex: number): number {
+  const targetPos = order.indexOf(targetId);
+  if (targetPos < 0) return fallbackIndex;
+  const before = new Set(order.slice(0, targetPos));
+  let idx = 0;
+  for (const id of activeIds) {
+    if (before.has(id)) idx += 1;
+  }
+  return idx;
+}
+
+function pruneWatchOrder(
+  orderMap: Record<string, string[]>,
+  unwatched: UnwatchedFeedEntry[],
+  assistantId: string,
+): Record<string, string[]> {
+  if (unwatched.some((entry) => entry.assistantId === assistantId)) return orderMap;
+  if (!(assistantId in orderMap)) return orderMap;
+  const next = { ...orderMap };
+  delete next[assistantId];
+  return next;
+}
+
+export function dismissUnwatchedFeed(assistantId: string, itemId: string): void {
+  const key = `${assistantId}:${itemId}`;
+  set((s) => {
+    const unwatchedFeedItems = s.unwatchedFeedItems.filter((entry) => entry.key !== key);
+    return {
+      unwatchedFeedItems,
+      feedWatchOrder: pruneWatchOrder(s.feedWatchOrder, unwatchedFeedItems, assistantId),
+    };
+  });
+}
+
+export async function restoreUnwatchedFeedEntry(assistantId: string, itemId: string): Promise<boolean> {
+  const key = `${assistantId}:${itemId}`;
+  const entry = state.unwatchedFeedItems.find((x) => x.key === key);
+  if (!entry) return false;
+  const seq = ++feedWatchSeq;
+  const order = state.feedWatchOrder[assistantId] ?? [...entry.beforeIds, entry.item.id];
+  const currentGroup = state.feedWatch?.groups.find((g) => g.assistantId === assistantId);
+  const insertIdx = currentGroup
+    ? activeInsertIndex(currentGroup.items.map((x) => x.id), order, entry.item.id, entry.itemIndex)
+    : entry.itemIndex;
+  set((s) => {
+    const unwatchedFeedItems = s.unwatchedFeedItems.filter((x) => x.key !== key);
+    return {
+      unwatchedFeedItems,
+      feedWatchOrder: pruneWatchOrder(s.feedWatchOrder, unwatchedFeedItems, assistantId),
+      ...(s.feedWatch
+        ? { feedWatch: insertWatchItemAt(s.feedWatch, assistantId, entry.assistantName, entry.groupIndex, insertIdx, entry.item), feedWatchError: null }
+        : {}),
+    };
+  });
   try {
-    const view = await queueFeedWatchWrite(() => api.restoreWatchFeed(assistantId, item.id));
+    const view = await queueFeedWatchWrite(() => api.restoreWatchFeed(assistantId, entry.item.id));
     if (seq === feedWatchSeq) set({ feedWatch: view, feedWatchError: null });
+    return true;
   } catch (error) {
-    if (state.feedWatch) {
-      set({ feedWatch: removeWatchItemFromView(state.feedWatch, assistantId, item.id) });
-    }
+    set((s) => ({
+      unwatchedFeedItems: s.unwatchedFeedItems.some((x) => x.key === key) ? s.unwatchedFeedItems : [...s.unwatchedFeedItems, entry],
+      feedWatchOrder: { ...s.feedWatchOrder, [assistantId]: order },
+      ...(s.feedWatch ? { feedWatch: removeWatchItemFromView(s.feedWatch, assistantId, entry.item.id) } : {}),
+    }));
     setNotice(t("恢复失败：{error}", { error: errText(error) }));
+    return false;
   }
 }
 
@@ -5173,7 +5349,7 @@ export async function resumeWatchFeed(assistantId: string, itemId: string): Prom
   }
 }
 
-/** 立刻取消关注某一项，并在底部提示条提供 6 秒撤销；点撤销放回原位置且不丢巡查状态。 */
+/** 立刻取消关注某一项，并在原位持久保留恢复入口（含目标名与原巡查状态，可显式收起），不自动超时消失。 */
 export async function unwatchFeed(assistantId: string, itemId: string): Promise<boolean> {
   const current = state.feedWatch;
   if (!current) return false;
@@ -5183,29 +5359,43 @@ export async function unwatchFeed(assistantId: string, itemId: string): Promise<
   const itemIndex = group.items.findIndex((item) => item.id === itemId);
   if (itemIndex < 0) return false;
   const removed = group.items[itemIndex]!;
+  const key = `${assistantId}:${itemId}`;
+  const order = mergeWatchOrder(state.feedWatchOrder[assistantId], group.items.map((x) => x.id));
+  const orderIndex = order.indexOf(itemId);
+  const entry: UnwatchedFeedEntry = {
+    key,
+    assistantId,
+    assistantName: group.assistantName,
+    groupIndex,
+    itemIndex: orderIndex >= 0 ? orderIndex : itemIndex,
+    beforeIds: orderIndex >= 0 ? order.slice(0, orderIndex) : group.items.slice(0, itemIndex).map((x) => x.id),
+    item: removed,
+  };
   const seq = ++feedWatchSeq;
-  set({ feedWatch: removeWatchItemFromView(current, assistantId, itemId), feedWatchError: null });
-  let undone = false;
-  const noticeId = setNotice(t("已取消关注"), {
-    label: t("撤销"),
-    onClick: () => {
-      undone = true;
-      dismissNotice(noticeId);
-      void restoreUnwatchedFeed(assistantId, group.assistantName, groupIndex, itemIndex, removed);
-    },
-  });
+  set((s) => ({
+    feedWatch: removeWatchItemFromView(current, assistantId, itemId),
+    feedWatchError: null,
+    unwatchedFeedItems: [...s.unwatchedFeedItems.filter((x) => x.key !== key), entry],
+    feedWatchOrder: { ...s.feedWatchOrder, [assistantId]: order },
+  }));
   try {
     const view = await queueFeedWatchWrite(() => api.unwatchFeed(assistantId, itemId));
-    if (!undone && seq === feedWatchSeq) set({ feedWatch: view, feedWatchError: null });
+    if (seq === feedWatchSeq) set({ feedWatch: view, feedWatchError: null });
     return true;
   } catch (error) {
-    if (!undone) {
-      dismissNotice(noticeId);
-      if (state.feedWatch) {
-        set({ feedWatch: insertWatchItemAt(state.feedWatch, assistantId, group.assistantName, groupIndex, itemIndex, removed) });
-      }
-      setNotice(t("取消关注失败：{error}", { error: errText(error) }));
-    }
+    set((s) => {
+      const stillPending = s.unwatchedFeedItems.some((x) => x.key === key);
+      if (!stillPending) return {};
+      const unwatchedFeedItems = s.unwatchedFeedItems.filter((x) => x.key !== key);
+      const grp = s.feedWatch?.groups.find((g) => g.assistantId === assistantId);
+      const idx = grp ? activeInsertIndex(grp.items.map((x) => x.id), order, itemId, itemIndex) : itemIndex;
+      return {
+        unwatchedFeedItems,
+        feedWatchOrder: pruneWatchOrder(s.feedWatchOrder, unwatchedFeedItems, assistantId),
+        ...(s.feedWatch ? { feedWatch: insertWatchItemAt(s.feedWatch, assistantId, group.assistantName, groupIndex, idx, removed) } : {}),
+      };
+    });
+    setNotice(t("取消关注失败：{error}", { error: errText(error) }));
     return false;
   }
 }
@@ -5308,6 +5498,60 @@ export async function testWebhook(id: string): Promise<{ receipt?: WebhookReceip
 
 export async function patchWebhookAssistantLimit(assistantId: string, maxPendingRuns: number | null): Promise<AssistantWebhookLimitResult> {
   return api.patchWebhookAssistantLimit(assistantId, maxPendingRuns);
+}
+
+// ---------- 聊天渠道：设置页与各对话右栏共用同一份 channels 视图 ----------
+
+export async function loadComputers(): Promise<void> {
+  const { computers, missingFolders } = await api.computers();
+  set({ computers, missingFolders });
+}
+export const pairComputer = (address?: string) => api.pairComputer(address);
+export const patchComputer = (id: string, body: { name?: string; assistants?: string[] | null }) => api.patchComputer(id, body).then(loadComputers);
+/** 工作目录变了，助手、群、话题要重新拉 */
+export const adoptFolders = async (id: string): Promise<AdoptedFolders> => { const result = await api.adoptFolders(id); await Promise.all([loadComputers(), loadBootstrap()]); return result; };
+export const deleteComputer = (id: string) => api.deleteComputer(id).then(loadComputers);
+export const loadRemoteAccess = (): Promise<RemoteAccessView> => api.remoteAccess();
+export const setRemoteAccess = (mode: RemoteAccessMode, url?: string): Promise<RemoteAccessView> => api.setRemoteAccess(mode, url);
+
+export async function loadChannels(): Promise<void> {
+  try {
+    set({ channels: await api.channels(), channelsError: null });
+  } catch (error) {
+    set({ channelsError: errText(error) });
+  }
+}
+
+/** 改了线路以后重拉整份：接管、改绑会连带别的线路。 */
+async function afterChannelChange<T>(request: Promise<T>): Promise<T> {
+  const result = await request;
+  await loadChannels();
+  return result;
+}
+
+export const createChannel = (platform: string, values: Record<string, string>, botName?: string, card?: string) =>
+  afterChannelChange(api.createChannel({ platform, values, ...(botName ? { botName } : {}), ...(card ? { card } : {}) }));
+export const patchChannel = (id: string, body: { values?: Record<string, string>; disabled?: boolean; name?: string }) => afterChannelChange(api.patchChannel(id, body));
+export const deleteChannel = (id: string) => afterChannelChange(api.deleteChannel(id));
+export const pairChannelAgain = (id: string, reset = false) => afterChannelChange(reset ? api.clearChannelOwner(id) : api.regenerateChannelPairing(id));
+export const bindChannel = (id: string, node: OwnerNodeRef | null, takeover = false) => afterChannelChange(api.bindChannel(id, { node, ...(takeover ? { takeover: true } : {}) }));
+
+export const testChannel = (platform: string, values: Record<string, string>) => api.testChannel({ platform, values });
+
+/** 登录走一步；登好了线路就有了。 */
+async function loginStep(request: Promise<ChannelLoginResult>): Promise<ChannelLoginResult> {
+  const result = await request;
+  if (result.line) await loadChannels();
+  return result;
+}
+export type ChannelLoginStart = Parameters<HobApi["startChannelLogin"]>[0];
+export const startChannelLogin = (start: ChannelLoginStart) => loginStep(api.startChannelLogin(start));
+export const pollChannelLogin = (sessionId: string) => loginStep(api.pollChannelLogin(sessionId));
+export const submitChannelLogin = (sessionId: string, values: Record<string, string>) => loginStep(api.submitChannelLogin(sessionId, values));
+export const cancelChannelLogin = (sessionId: string) => api.cancelChannelLogin(sessionId);
+
+export async function setChannelPublicUrl(url: string): Promise<void> {
+  set({ channels: await api.setChannelPublicUrl(url) });
 }
 
 export async function loadAppsSettings() {
@@ -5437,7 +5681,7 @@ export async function loadAppLog(id: string) {
   try {
     const { lines } = await api.appLog(id);
     if (state.openAppId === id) set({ appLog: lines });
-  } catch (error) { set({ notice: t("没能取到输出：{error}", { error: errText(error) }) }); }
+  } catch (error) { set({ notice: t("获取输出失败：{error}", { error: errText(error) }) }); }
 }
 
 /** 打开的应用的访问数据：今天、7 天、30 天，最近一次访问，14 天曲线。 */
@@ -5445,7 +5689,7 @@ export async function loadAppStats(id: string) {
   try {
     const stats = await api.appStats(id);
     if (state.openAppId === id) set({ appStats: stats });
-  } catch (error) { set({ notice: t("没能取到访问数据：{error}", { error: errText(error) }) }); }
+  } catch (error) { set({ notice: t("获取访问数据失败：{error}", { error: errText(error) }) }); }
 }
 
 /** 打开的应用的配置与自定义环境变量（不含敏感明文）。 */
@@ -5491,23 +5735,23 @@ export async function setAppAccess(id: string, access: AppAccess) {
     putApp((await api.setAppAccess(id, access)).app);
     if (access === "key") void loadAppKey(id);
     else set({ appKey: null });
-  } catch (error) { set({ notice: t("没能改谁能打开：{error}", { error: errText(error) }) }); }
+  } catch (error) { set({ notice: t("修改访问权限失败：{error}", { error: errText(error) }) }); }
 }
 
 export async function loadAppKey(id: string) {
   try { const info = await api.appKey(id); if (state.openAppId === id) set({ appKey: { id, ...info } }); }
-  catch (error) { set({ notice: t("没能取到访问密钥：{error}", { error: errText(error) }) }); }
+  catch (error) { set({ notice: t("获取访问密钥失败：{error}", { error: errText(error) }) }); }
 }
 
 /** 换一个访问密钥：旧链接和凭旧密钥进来的人全部失效，调用前先问过用户。 */
 export async function resetAppKey(id: string) {
   try { const info = await api.resetAppKey(id); if (state.openAppId === id) set({ appKey: { id, ...info } }); }
-  catch (error) { set({ notice: t("没能换访问密钥：{error}", { error: errText(error) }) }); }
+  catch (error) { set({ notice: t("更换访问密钥失败：{error}", { error: errText(error) }) }); }
 }
 
 export async function setAppAutostart(id: string, on: boolean) {
   try { putApp((await api.setAppAutostart(id, on)).app); }
-  catch (error) { set({ notice: t("没能改自动运行：{error}", { error: errText(error) }) }); }
+  catch (error) { set({ notice: t("修改自动运行失败：{error}", { error: errText(error) }) }); }
 }
 
 /** 换图标（应用详情里的「换图标」）：form 里 kind 是 emoji / image / default。失败时返回原因，对话框里写出来。 */
@@ -5524,7 +5768,7 @@ export async function deleteApp(id: string) {
     const closing = state.openAppId === id;
     set((s) => ({ apps: s.apps.filter((entry) => entry.id !== id), appUpdates: s.appUpdates.filter((u) => u.id !== id) }));
     if (closing) closeApp();
-  } catch (error) { set({ notice: t("没能删除应用：{error}", { error: errText(error) }) }); }
+  } catch (error) { set({ notice: t("删除应用失败：{error}", { error: errText(error) }) }); }
 }
 
 export async function installMarketApp(body: { appId: string; source?: string; assistantId: string; values?: Record<string, unknown>; start?: boolean; expectedVersion?: string; expectedSnapshot?: string }) {
@@ -5629,6 +5873,11 @@ export async function jumpToCurrentItem(itemId: string) {
 }
 
 export function openPlugins(pluginId: string | null = null, pluginPage: PluginPage = "installed") {
+  // 自带密码库已移到「设置 → 密码」，旧入口直接跳转过去
+  if (pluginId === "vault") {
+    openSettingsSection("passwords");
+    return;
+  }
   set({ page: "plugins", pluginId, pluginPage: pluginId ? "installed" : pluginPage, panelStack: [], sheet: false, scrollTarget: null, ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null });
 }
 export function closePlugins() { goHome(); }
@@ -5896,6 +6145,7 @@ export function openGroupSheet(id: string) {
 
 export function openAssistantSheet(id: string) {
   set({ sel: id, tsel: null, sheet: true, panelStack: [] });
+  if (!state.profiles[id]) void loadProfile(id);
 }
 
 export function closeSheet() {
@@ -5996,10 +6246,6 @@ export function openTextReader(reader: TextReaderState) {
 
 export function closeTextReader() {
   set({ textReader: null });
-}
-
-export function openLivePreview(callId: string) {
-  set((s) => ({ panelStack: pushPage(s.panelStack, { kind: "file", path: "", full: false, liveId: callId }) }));
 }
 
 /** 桌面右栏和全宽之间切换（文件预览、任务详情）。 */

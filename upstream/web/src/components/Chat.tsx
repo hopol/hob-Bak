@@ -1,5 +1,7 @@
 // 中间一栏：头部 + 消息区 + 输入框。
 import { t } from "../../../shared/i18n.ts";
+import { canHost } from "../account.ts";
+import { CwdInput } from "./ComputersSettings.tsx";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AssistantSummary, AssistantTopicSummary, GroupItem, GroupSummary, Item, RouterActivity, TodoItem } from "../../../shared/types.ts";
@@ -10,7 +12,8 @@ import { fileIcon } from "../file-icons.ts";
 import { Icon } from "../icons.tsx";
 import { fmtWhen, sendName } from "../util.ts";
 import { Avatar } from "../sprites.tsx";
-import { hasConfiguredChatModel } from "../home.ts";
+import { hasConfiguredChatModel, homeStarters } from "../home.ts";
+import { SetupModelCard } from "./HomeBits.tsx";
 import { applyMention, filterMembers, groupSuggestionPrefix, isImeCompositionEvent, mentionAt, stepPick } from "../mention.ts";
 import { pendingItem } from "../outbox.ts";
 import { sideHiddenOf } from "../side-fit.ts";
@@ -31,7 +34,6 @@ import {
   loadNewerGroupItems,
   loadNewerItems,
   loadOlderGroupItems,
-  openAddProvider,
   openSettings,
   openSheet,
   openTurn,
@@ -77,6 +79,9 @@ import { ComposerPlus } from "./ComposerPlus.tsx";
 import { Disclosure } from "./Disclosure.tsx";
 import { PushPrompt } from "./PushPrompt.tsx";
 
+/** 正在说话时字自己会动，不用状态行；说完一句接着用工具（比如写一个长文件），那条还没收尾，也要照实说在做什么。 */
+const showsActivity = (busy: boolean, items: Item[], activity: RouterActivity | null | undefined) => busy && (activity?.state === "tool" || !isStreamingTail(items));
+
 const EMPTY_CHAT_ITEMS: Item[] = [];
 const EMPTY_RUNNING_JOBS: RunningJob[] = [];
 const EMPTY_ASSISTANTS: AssistantSummary[] = [];
@@ -94,7 +99,8 @@ export function conversationState(s: State) {
   const loading = Boolean((g ? gp?.initLoading : ip?.initLoading) && !loaded);
   const error = !loaded ? (g ? gp?.initError ?? null : ip?.initError ?? null) : null;
   const busy = g ? g.busy.length > 0 : isNewTopic ? false : topic ? topic.busy : Boolean(a?.busy);
-  return { g, a, topic, isNewTopic, items, loaded, loading, error, busy, empty: Boolean((g || a) && loaded && items.length === 0 && !busy && !error), thinking: busy && !isStreamingTail(items) };
+  const activity = g ? Object.values(s.groupActivity[g.id] ?? {}).find((act) => act?.state === "tool") : (topic ?? a)?.activity;
+  return { g, a, topic, isNewTopic, items, loaded, loading, error, busy, empty: Boolean((g || a) && loaded && items.length === 0 && !busy && !error), thinking: showsActivity(busy, items, activity) };
 }
 
 /** 把毫秒格式化为 m:ss（满 1 小时为 h:mm:ss），用于进行中状态行的实时用时。 */
@@ -121,7 +127,7 @@ function activitySeed(act: RouterActivity | null | undefined): number {
   return Math.abs(hash);
 }
 
-/** 通用思考的说法：每 8 秒换下一个（相邻两段一定不同）；具体活动和思考摘要不在这里，照旧显示原文。 */
+/** 通用思考的说法：每 8 秒换下一个（相邻两段一定不同）；具体活动不在这里，照旧显示原文。 */
 export function thinkingPhrase(elapsedMs: number | null, seed = 0): string {
   const phrases = thinkingPhraseList();
   const slot = elapsedMs === null || elapsedMs < 0 ? 0 : Math.floor(elapsedMs / THINKING_ROTATE_MS);
@@ -135,7 +141,7 @@ function isGenericThinkingActivity(act: RouterActivity | null | undefined): bool
   return label === t("正在思考…", {}, "zh-CN") || label === t("正在思考…", {}, "en") || label === t("正在思考…");
 }
 
-/** 进行中状态行文案：通用「正在思考…」在几种说法间每 8 秒换一个；具体活动、思考摘要和压缩提示保持原样。 */
+/** 进行中状态行文案：通用「正在思考…」在几种说法间每 8 秒换一个；具体活动、重试提示和压缩提示保持原样。 */
 export function activityRowLabel(
   act: RouterActivity | null | undefined,
   elapsedMs: number | null,
@@ -555,22 +561,8 @@ const ChatHead = memo(function ChatHead({
 });
 
 /** 交给主助手的几类事，点一下填进输入框（不直接发送）。首页什么都没有时也用这几条。 */
-export function examples(): string[] {
-  return [t("查看这台电脑的磁盘和内存占用"), t("每天早上 9 点给我一份科技新闻简报"), t("把附件里的会议记录整理成要点")];
-}
-
-function SetupModelCard() {
-  return (
-    <div className="setup">
-      <div>{t("添加一个模型")}</div>
-      <button
-        className="hob-btn hob-btn-primary"
-        onClick={() => openAddProvider()}
-      >
-        {t("添加服务商")}
-      </button>
-    </div>
-  );
+export function examples(host: boolean): string[] {
+  return homeStarters(host).slice(0, 3).map((starter) => starter.prompt);
 }
 
 /**
@@ -578,6 +570,7 @@ function SetupModelCard() {
  */
 function EmptyChat({ a }: { a: AssistantSummary }) {
   const ready = useAppSelect((s) => hasConfiguredChatModel(s.settings?.settings?.models));
+  const host = useAppSelect((s) => canHost(s.me));
   return (
     <div className="hello">
       <Avatar assistantId={a.id} sprite={a.sprite} size={88} free motion="home" />
@@ -586,7 +579,7 @@ function EmptyChat({ a }: { a: AssistantSummary }) {
       {ready ? (
         a.primary ? (
           <div className="ex">
-            {examples().map((text) => (
+            {examples(host).map((text) => (
               <button
                 key={text}
                 className="hob-btn"
@@ -683,8 +676,9 @@ function EmptyGroup({ g }: { g: GroupSummary }) {
 
 /** 新话题空白页：标题选填、助手未绑 cwd 时展示收起的工作目录输入框；发出第一句话时创建。 */
 function NewTopicEmpty({ a }: { a: AssistantSummary }) {
-  const { newTopic, newTopicError } = useAppSelect((s) => ({ newTopic: s.newTopic, newTopicError: s.newTopicError }), shallow);
+  const { newTopic, newTopicError, me } = useAppSelect((s) => ({ newTopic: s.newTopic, newTopicError: s.newTopicError, me: s.me }), shallow);
   const [cwdOpen, setCwdOpen] = useState(false);
+  const computers = useAppSelect((s) => s.computers);
   const draft = newTopic ?? { title: "", cwd: "" };
   return (
     <div className="hello new-topic-empty">
@@ -698,19 +692,14 @@ function NewTopicEmpty({ a }: { a: AssistantSummary }) {
           placeholder={t("话题名（选填，不填按第一句话生成）")}
           onChange={(e) => setNewTopicTitle(e.target.value)}
         />
-        {!a.cwd ? (
+        {!a.cwd && (canHost(me) || computers?.length) ? (
           <Disclosure
             className="new-topic-cwd"
             label={t("工作目录（选填，创建后不可修改）")}
             open={cwdOpen}
             onToggle={() => setCwdOpen((v) => !v)}
           >
-            <input
-              className="new-topic-cwd-input"
-              value={draft.cwd}
-              placeholder={t("如 /workspace/app")}
-              onChange={(e) => setNewTopicCwd(e.target.value)}
-            />
+            <CwdInput className="new-topic-cwd-input" host={canHost(me)} value={draft.cwd} onChange={setNewTopicCwd} />
           </Disclosure>
         ) : null}
         {newTopicError ? <div className="badline">{newTopicError}</div> : null}
@@ -910,6 +899,7 @@ function pickConversationView(s: State) {
   const error = !loaded ? (g ? gp?.initError ?? null : ip?.initError ?? null) : null;
   const hasMoreAfter = Boolean(g ? gp?.hasMoreAfter : ip?.hasMoreAfter);
   const busy = g ? g.busy.length > 0 : isNewTopic ? false : topic ? topic.busy : Boolean(a?.busy);
+  const activity = g ? Object.values(s.groupActivity[g.id] ?? {}).find((act) => act?.state === "tool") : (topic ?? a)?.activity;
   const gen = g ? (s.groupGen[g.id] ?? 0) : isNewTopic ? 0 : sessionKey ? (s.itemGen[sessionKey] ?? 0) : 0;
   const scrollTarget = targetKey && s.scrollTarget?.key === targetKey ? s.scrollTarget : null;
   return {
@@ -927,6 +917,7 @@ function pickConversationView(s: State) {
     error,
     hasMoreAfter,
     busy,
+    activity,
     gen,
     scrollTarget,
     sel: s.sel,
@@ -946,7 +937,7 @@ function useConversationView() {
     return view.pending?.length ? [...base, ...view.pending.map(pendingItem)] : base;
   }, [view.isNewTopic, view.g, view.rawItems, view.pending]);
   const empty = Boolean((view.g || view.a) && view.loaded && items.length === 0 && !view.busy && !view.error);
-  const thinking = view.busy && !isStreamingTail(items);
+  const thinking = showsActivity(view.busy, items, view.activity);
   return { ...view, items, empty, thinking };
 }
 
@@ -1012,9 +1003,13 @@ export const Chat = memo(function Chat({ covered = false }: { covered?: boolean 
 function FollowUpStrip({ items, group, prefix, onPick }: { items?: string[]; group?: boolean; prefix?: string; onPick: (text: string) => void }) {
   if (!items?.length) return null;
   return (
-    <div className={`followup-strip${group ? " in-group" : ""}`} role="list" aria-label={t("推荐提问")}>
-      {items.map((item) => <button className="hob-chip" key={item} role="listitem" onClick={() => onPick(`${prefix ?? ""}${item}`)}>{item}</button>)}
-    </div>
+    <ul className={`followup-strip${group ? " in-group" : ""}`} aria-label={t("推荐提问")}>
+      {items.map((item) => (
+        <li key={item}>
+          <button type="button" className="hob-chip" onClick={() => onPick(`${prefix ?? ""}${item}`)}>{item}</button>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -1097,13 +1092,53 @@ export const Composer = memo(function Composer({ variant = "desktop", todos, job
     });
   };
 
-  useLayoutEffect(() => {
+  const placeholder = g ? (
+    g.replyMode === "all"
+      ? (g.parentId ? t("在此话题中发言，未点名时全员依次回应") : t("在综合中发言，未点名时全员依次回应"))
+      : (g.parentId ? t("在此话题中发言，未点名时由{owner}接手", { owner: sendName(owner?.name ?? "") }) : t("在综合中发言，未点名时由{owner}接手", { owner: sendName(owner?.name ?? "") }))
+  ) : t("给{assistant}发消息", { assistant: sendName(a?.name ?? "") });
+
+  const syncHeight = () => {
     const el = ta.current;
     if (!el) return;
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const max = (variant === "mobile" ? 7.5 : 11.25) * rem;
     el.style.height = "auto";
-    const max = variant === "mobile" ? 120 : 180;
-    el.style.height = `${Math.min(el.scrollHeight, max)}px`;
-  }, [draft.text, nonce, variant]);
+    let h = el.scrollHeight;
+    if (!draft.text && placeholder) {
+      const cs = getComputedStyle(el);
+      const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5;
+      const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      const prev = el.value;
+      el.value = placeholder;
+      h = Math.max(h, Math.min(el.scrollHeight, Math.ceil(lh * 2 + pad)));
+      el.value = prev;
+    }
+    el.style.height = `${Math.min(h, max)}px`;
+  };
+
+  useLayoutEffect(() => {
+    syncHeight();
+  }, [draft.text, placeholder, nonce, variant]);
+
+  useEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    let lastW = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (w === lastW) return;
+      lastW = w;
+      syncHeight();
+    });
+    ro.observe(el);
+    let alive = true;
+    void document.fonts?.ready?.then(() => { if (alive) syncHeight(); });
+    return () => {
+      alive = false;
+      ro.disconnect();
+    };
+  }, [draft.text, placeholder, variant]);
 
   // 显式调用 focusComposer()（如新建助手、从设置页引导对话）时，即使输入框刚挂载也要聚焦并把光标放到末尾；
   // 普通切进对话（手机点进列表）不触发聚焦，避免无故弹出输入法。
@@ -1155,7 +1190,7 @@ export const Composer = memo(function Composer({ variant = "desktop", todos, job
       {quote.mounted ? (
         <div className={`comp-quote${quote.leaving ? " leaving" : ""}`}>
           <div className="quote">{draft.quote?.text}</div>
-          <button className="hob-icon-btn" style={{ width: 20, height: 20 }} onClick={() => setQuote(null)} title={t("取消引用")}>
+          <button className="hob-icon-btn comp-quote-close" onClick={() => setQuote(null)} title={t("取消引用")} aria-label={t("取消引用")}>
             <Icon name="close" size={13} />
           </button>
         </div>
@@ -1215,11 +1250,7 @@ export const Composer = memo(function Composer({ variant = "desktop", todos, job
           className="ta"
           rows={1}
           value={draft.text}
-          placeholder={g ? (
-            g.replyMode === "all"
-              ? (g.parentId ? t("在此话题中发言，未点名时全员依次回应") : t("在综合中发言，未点名时全员依次回应"))
-              : (g.parentId ? t("在此话题中发言，未点名时由{owner}接手", { owner: sendName(owner?.name ?? "") }) : t("在综合中发言，未点名时由{owner}接手", { owner: sendName(owner?.name ?? "") }))
-          ) : t("给{assistant}发消息", { assistant: sendName(a?.name ?? "") })}
+          placeholder={placeholder}
           onChange={(e) => {
             setText(e.target.value);
             setCaret(e.target.selectionStart ?? e.target.value.length);
@@ -1295,12 +1326,12 @@ export const ChatPage = memo(function ChatPage() {
   return (
     <>
       <div className="chead mobile">
-        <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn left" title={t("返回")} onClick={leaveChat}>
+        <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn left" title={t("返回")} aria-label={t("返回")} onClick={leaveChat}>
           <Icon name="left" size={22} />
         </button>
         <ChatHead g={g} a={a} topic={topic} isNewTopic={isNewTopic} parent={parent} mobile />
         <div className="chead-right">
-          <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn right" title={g ? t("群信息") : t("助手信息")} onClick={openSheet}>
+          <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn right" title={g ? t("群信息") : t("助手信息")} aria-label={g ? t("群信息") : t("助手信息")} onClick={openSheet}>
             <Icon name="more" size={20} />
           </button>
         </div>

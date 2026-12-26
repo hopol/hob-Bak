@@ -7,7 +7,7 @@ import { EmptyState } from "./EmptyState.tsx";
 import { ErrorState } from "./ErrorState.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
 import { SaveMessage, useSaveMessage } from "./SaveMessage.tsx";
-import { Fragment, Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, Suspense, lazy, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useMenu } from "./use-menu.ts";
 import { appUrl } from "../base-url.ts";
@@ -54,6 +54,7 @@ import {
   type SearchView,
 } from "../../../shared/search.ts";
 import type { Palette } from "../palette.ts";
+import { DEFAULT_MAX_TOKENS } from "../../../shared/model-defaults.ts";
 import { proactiveSettings } from "../../../shared/proactive.ts";
 import { FEED_SEARCH_BUDGETS, feedSettings } from "../../../shared/feed.ts";
 import {
@@ -69,10 +70,12 @@ import { DEFAULT_AVATAR_SERIES } from "../../../shared/avatar-series.ts";
 import type { SkillImportSource, SkillImportView, SkillsView, SkillView } from "../../../shared/skills.ts";
 import { Markdown } from "./Markdown.tsx";
 import { Disclosure } from "./Disclosure.tsx";
+import { MultiUserSection } from "./MultiUserSettings.tsx";
 import { ModelParamsEditor, ThinkingLevels } from "./ModelParams.tsx";
 const DesktopScreen = lazy(() => import("./DesktopView.tsx").then((module) => ({ default: module.DesktopView })) );
-import { SCORE_STAGES, contextText, guessModelScores, scoreLabel, scoreSummary } from "../../../shared/model-note.ts";
+import { SCORE_STAGES, contextText, guessModelScores, scoreLabel, scoresOf, scoreSummary } from "../../../shared/model-note.ts";
 import { t } from "../../../shared/i18n.ts";
+import { provided, staff } from "../../../shared/service.ts";
 import { REQUIRED_DESKTOP_VERSION } from "../../../shared/desktop-version.ts";
 
 import { thinkingText } from "../../../shared/thinking.ts";
@@ -80,7 +83,7 @@ import { Icon, type IconName } from "../icons.tsx";
 import { Avatar } from "../sprites.tsx";
 import { hasConfiguredChatModel } from "../home.ts";
 import { BrandIcon, brandForRef, modelBrand, providerBrand } from "../brand-icons.tsx";
-import { filterModels, fitThinking, groupByProvider, thinkingLevels } from "../model-list.ts";
+import { filterModels, fitThinking, groupByProvider, isShared, modelName, SHARED_PROVIDER, thinkingLevels } from "../model-list.ts";
 import { currentSubscription, pushSupportIssue } from "../push.ts";
 import { fmtWhen, sendName } from "../util.ts";
 import { skillOriginText } from "../skill-origin.ts";
@@ -152,9 +155,16 @@ import {
 } from "../store.ts";
 import { PageHead, Group, PalettePicker, SaveRow, Seg, LinkRow, SetNavHead, SubBack, UpdateDot, availableVersion } from "./SettingsParts.tsx";
 import { MEMORY_PROVIDER_PANELS, getMemoryProviderPanel } from "./memory/registry.ts";
+import { AccountSection } from "./AccountSettings.tsx";
+import { hostedPage, useHostedNews } from "../hosted.tsx";
 import { AppsSettingsSection } from "./AppsSettings.tsx";
+import { ChannelsSection } from "./ChannelsSettings.tsx";
+import { ComputersSection } from "./ComputersSettings.tsx";
+import { RemoteAccessSection } from "./RemoteAccessSettings.tsx";
+import { PasswordsSection } from "./PasswordsSettings.tsx";
 import { WebhooksSection } from "./WebhooksSettings.tsx";
 import { StorageBackupSettingsSection } from "./StorageBackupSettings.tsx";
+import { canHost, canUseOwnKeys, hasAccount } from "../account.ts";
 import { AvatarPicker } from "./AvatarPicker.tsx";
 import { SeriesDetail } from "./SeriesDetail.tsx";
 import { SeriesDesign } from "./SeriesDesign.tsx";
@@ -164,6 +174,7 @@ import {
   filterSettings,
   firstMatchingSetting,
   isAssistantAdjustableSection,
+  isOwnKeySection,
   sectionGroups,
   sectionLabel,
   settingsEscapeAction,
@@ -190,7 +201,7 @@ function SaveFeedback({ message, toast = false }: { message: string | null; toas
   return message ? <SaveMessage message={message} toast={toast} /> : null;
 }
 
-function AutoField({ value, placeholder, multiline, onSave, onEdit }: { value: string; placeholder?: string; multiline?: boolean; onSave: (value: string) => Promise<boolean>; onEdit?: () => void }) {
+export function AutoField({ id, value, placeholder, multiline, type, inputMode, autoComplete, ariaLabel, ariaLabelledBy, ariaDescribedBy, onSave, onEdit }: { id?: string; value: string; placeholder?: string; multiline?: boolean; type?: string; inputMode?: React.HTMLAttributes<HTMLInputElement>["inputMode"]; autoComplete?: string; ariaLabel?: string; ariaLabelledBy?: string; ariaDescribedBy?: string; onSave: (value: string) => Promise<boolean>; onEdit?: () => void }) {
   const [text, setText] = useState(value);
   const [busy, setBusy] = useState(false);
   useEffect(() => setText(value), [value]);
@@ -202,9 +213,13 @@ function AutoField({ value, placeholder, multiline, onSave, onEdit }: { value: s
     if (!ok) setText(value);
   };
   const props = {
+    id,
     value: text,
     placeholder,
     disabled: busy,
+    "aria-label": ariaLabel,
+    "aria-labelledby": ariaLabelledBy,
+    "aria-describedby": ariaDescribedBy,
     onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       setText(e.target.value);
       onEdit?.();
@@ -217,7 +232,7 @@ function AutoField({ value, placeholder, multiline, onSave, onEdit }: { value: s
       }
     },
   };
-  return <div className="field">{multiline ? <textarea {...props} rows={3} /> : <input {...props} />}</div>;
+  return <div className="field">{multiline ? <textarea {...props} rows={3} /> : <input {...props} type={type} inputMode={inputMode} autoComplete={autoComplete} />}</div>;
 }
 
 function themeItems(): { key: Theme; label: string }[] {
@@ -255,27 +270,76 @@ function timezones(): string[] {
   return list ?? [];
 }
 
-function maskProxy(value: string): string {
-  if (!value) return "";
+export interface SplitProxy {
+  address: string;
+  username: string;
+  password: string;
+  hasUsername: boolean;
+  hasPassword: boolean;
+}
+
+function safeDecode(value: string): string {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+/** 拆开完整代理 URL 中的地址与凭据；无效或非 http(s) 地址原样放在 address 中交由服务端校验。 */
+export function splitProxyUrl(raw: string): SplitProxy {
+  const trimmed = raw.trim();
+  if (!trimmed) return { address: "", username: "", password: "", hasUsername: false, hasPassword: false };
   try {
-    const parsed = new URL(value);
-    if (!parsed.username && !parsed.password) return value;
-    parsed.username = parsed.username ? "***" : "";
-    parsed.password = parsed.password ? "***" : "";
-    return parsed.toString();
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { address: trimmed, username: "", password: "", hasUsername: false, hasPassword: false };
+    }
+    const hasUsername = parsed.username !== "";
+    const hasPassword = parsed.password !== "";
+    const username = hasUsername ? safeDecode(parsed.username) : "";
+    const password = hasPassword ? safeDecode(parsed.password) : "";
+    parsed.username = "";
+    parsed.password = "";
+    const clean = parsed.pathname === "/" && !parsed.search && !parsed.hash ? parsed.origin : parsed.toString();
+    return { address: clean, username, password, hasUsername, hasPassword };
   } catch {
-    return value;
+    return { address: trimmed, username: "", password: "", hasUsername: false, hasPassword: false };
+  }
+}
+
+/** 合并代理地址与可选凭据回 backend 契约字符串 `general.proxy`。 */
+export function buildProxyUrl(
+  address: string,
+  username: string,
+  password: string,
+  savedProxy: string,
+  clearCreds = false,
+): string {
+  const trimmed = address.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return trimmed;
+    const saved = splitProxyUrl(savedProxy);
+    const nextUser = clearCreds ? "" : username;
+    const nextPass = clearCreds ? "" : (password !== "" ? password : saved.password);
+    parsed.username = nextUser;
+    parsed.password = nextPass;
+    const out = parsed.toString();
+    return parsed.pathname === "/" && !parsed.search && !parsed.hash && !trimmed.endsWith("/")
+      ? out.replace(/\/$/, "")
+      : out;
+  } catch {
+    return trimmed;
   }
 }
 
 export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: boolean }) {
   const s = useApp();
   const [navQuery, setNavQuery] = useState("");
-  const groups = sectionGroups();
+  const groups = sectionGroups(s.me, s.desktop);
   const sections = groups.flatMap((group) => group.items);
   const visibleGroups = filterSettings(groups, navQuery);
   const current = s.section ?? (narrow ? null : "general");
-  const updateVersion = availableVersion(s.update);
+  const updateVersion = canHost(s.me) ? availableVersion(s.update) : null;
+  const news = useHostedNews();
   const desktopUpdate = s.desktop?.needsUpdate === true;
   const primary = (s.assistants ?? []).find((a) => a.primary);
   const canAskPrimary = Boolean(primary && hasConfiguredChatModel(s.settings?.settings?.models));
@@ -287,7 +351,7 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
   // 筛选后右侧跟着到第一个匹配的分区；当前分区本身匹配就不动。手机列表只筛选，不跳进分区。
   useEffect(() => {
     if (!navQuery.trim() || narrow) return;
-    const all = sectionGroups();
+    const all = sectionGroups(s.me, s.desktop);
     const visible = filterSettings(all, navQuery);
     if (current && visible.some((group) => group.items.some((item) => item.id === current))) return;
     const first = firstMatchingSetting(all, navQuery);
@@ -397,6 +461,7 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
                     <span className="setitem-label">
                       {item.label}
                       {item.id === "desktop" && desktopUpdate ? <UpdateDot label={t("云桌面需要更新")} /> : null}
+                      {item.id === "support" && news ? <UpdateDot label={news} /> : null}
                       {item.id === "about" && (updateVersion || desktopUpdate) ? <UpdateDot label={desktopUpdate && !updateVersion ? t("云桌面需要更新") : undefined} version={updateVersion ?? undefined} /> : null}
                     </span>
                     <Icon name="chev" size={15} className="setitem-chev" />
@@ -440,6 +505,7 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
                       <span className="navrow-label">
                         {item.label}
                         {item.id === "desktop" && desktopUpdate ? <UpdateDot label={t("云桌面需要更新")} /> : null}
+                        {item.id === "support" && news ? <UpdateDot label={news} /> : null}
                         {item.id === "about" && (updateVersion || desktopUpdate) ? <UpdateDot label={desktopUpdate && !updateVersion ? t("云桌面需要更新") : undefined} version={updateVersion ?? undefined} /> : null}
                       </span>
                     </button>
@@ -451,13 +517,13 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
         </nav>
       )}
       <div className="setmain" ref={main}>
-        {!narrow && !s.sub && canAskPrimary && primary ? (
+        {!narrow && !s.sub && canAskPrimary && primary && current !== "account" && current !== "multi-user" && current !== "support" && (canUseOwnKeys(s.me) || !isOwnKeySection(current)) ? (
           <div className="setmain-ask">
             <Avatar assistantId={primary.id} sprite={primary.sprite} size={36} />
             <div className="setmain-ask-copy">
               <div className="setmain-ask-title">
                 {isAssistantAdjustableSection(current)
-                  ? t("让{assistant}帮你调整「{section}」", { assistant: sendName(primary.name), section: sectionLabel(current) })
+                  ? t("让{assistant}帮你调整「{section}」", { assistant: sendName(primary.name), section: sections.find((item) => item.id === current)?.label ?? sectionLabel(current) })
                   : t("让{assistant}帮你调整设置", { assistant: sendName(primary.name) })}
               </div>
               <div className="setmain-ask-desc">{t("直接说明想要的效果，免去逐项翻找")}</div>
@@ -471,8 +537,22 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
             </button>
           </div>
         ) : null}
-        {current === "rules" ? (
+        {current === "account" ? (
+          <AccountSection />
+        ) : current === "multi-user" ? (
+          <MultiUserSection />
+        ) : current === "support" && hostedPage ? (
+          <hostedPage.Section />
+        ) : current === "rules" ? (
           <RulesSection />
+        ) : current === "passwords" ? (
+          <PasswordsSection />
+        ) : current === "channels" ? (
+          <ChannelsSection />
+        ) : current === "remote-access" && !hasAccount(s.me) ? (
+          <RemoteAccessSection />
+        ) : current === "computers" ? (
+          <ComputersSection />
         ) : current === "appearance" ? (
           <AppearanceSection />
         ) : current === "providers" ? (
@@ -521,7 +601,7 @@ function RulesSection() {
 
   const change = (next: { id?: string; text: string }[]) => saveRules(next);
   return <>
-    <PageHead title={t("全局规则")} desc={t("所有助手和任务都遵守的规则。每条写清要怎么做、什么情况下先向你确认。每个助手自己的规则在其档案中修改。")} />
+    <PageHead title={t("全局规则")} desc={t("所有助手和任务都遵守的规则。每条写明处理方式，以及需要事先确认的情况。每个助手自己的规则在其档案中修改。")} />
     {error && rules !== null ? <div className="badline" role="status">{error}</div> : null}
     {rules === null ? (error ? <ErrorState title={t("全局规则加载失败")} error={error} onRetry={() => void loadRules()} /> : <DelayedSkeleton kind="list" />) :
       <Group>
@@ -572,8 +652,11 @@ function DesktopSection() {
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [showDesktop, setShowDesktop] = useState(false);
+  /** 服务器给每个人开云桌面时，主人还可以改连自己部署的那个 */
+  const [connectOwn, setConnectOwn] = useState(false);
 
   useEffect(() => {
+    if (showDesktop) return;
     void loadDesktop()
       .then((v) => {
         setView(v);
@@ -584,9 +667,10 @@ function DesktopSection() {
         }
       })
       .catch((e: Error) => setMessage({ ok: false, text: t("无法读取云桌面配置：{error}", { error: e.message }) }));
-  }, [s.settingsTick]);
+  }, [s.settingsTick, showDesktop]);
 
   const deployed = view?.deployed ?? false;
+  const managed = view?.managed;
   /** 开关是本地草稿，点保存才生效；提醒一句，免得以为已经启用 */
   const enabledPending = view !== null && enabled !== view.enabled;
 
@@ -595,7 +679,7 @@ function DesktopSection() {
     setBusy(true);
     setMessage(null);
     try {
-      const v = await saveDesktop({ revision: view.revision, url, enabled, ...(token ? { token } : {}) });
+      const v = await saveDesktop({ revision: view.revision, url, enabled: enabled || !!managed, ...(token ? { token } : {}) });
       const connChanged = v.enabled !== view.enabled || v.url !== view.url || Boolean(token);
       setView(v);
       setToken("");
@@ -644,12 +728,45 @@ function DesktopSection() {
     }
   }
 
+  /** 服务器给开的只有一个开关，点了就生效 */
+  async function toggleManaged() {
+    if (!view) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await saveDesktop({ revision: view.revision, url: "", enabled: !view.enabled });
+      const next = await loadDesktop();
+      setView(next);
+      setEnabled(next.enabled);
+    } catch (e) {
+      setMessage({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const statusLine = test ? <span className={test.ok ? "okline" : "badline"} style={test.ok ? undefined : { color: "var(--danger)" }} role="status">{test.text}</span> : null;
 
   return (
     <>
-      <PageHead title={t("云桌面")} desc={t("云桌面需要单独部署。登录 Hob 的用户可以观看和接管桌面。")} />
-      {deployed ? (
+      <PageHead title={t("云桌面")} desc={managed ? t("专属的云端电脑桌面。助手可在其中使用浏览器和软件，操作过程可随时查看，也可接管操作。") : t("云桌面需要单独部署。登录 Hob 的用户可以观看和接管桌面。")} />
+      {managed ? (
+        <Group>
+          <div className="lbl">{t("启用")}</div>
+          <div className="ctl">
+            <button className={`tog${view.enabled ? "" : " off"}`} aria-label={t("启用云桌面")} aria-pressed={view.enabled} disabled={busy || !managed.allowed} onClick={() => void toggleManaged()} />
+            <span className="note" role="status">{managedDesktopText(view)}</span>
+            <span className="sp" />
+            <button className="hob-btn hob-btn-primary" disabled={busy || !view.enabled} onClick={() => setShowDesktop(true)}>{t("打开桌面")}</button>
+          </div>
+          {managed.reason ? <div className="note">{t("上次停止原因：{reason}", { reason: managed.reason })}</div> : null}
+          {message && !message.ok ? <div className="badline" role="alert">{message.text}</div> : null}
+          <div className="note">{t("约半小时没有使用后停止，文件和登录状态会保留，占用计入存储空间。已安装的软件在下次启动时自动恢复，软件较多时需要等待；这些软件仅限桌面内使用，助手执行命令的环境中不可用。")}</div>
+          {canHost(s.me) ? <div className="note"><button type="button" className="link" aria-expanded={connectOwn} onClick={() => setConnectOwn(!connectOwn)}>{t("使用自行部署的云桌面")}</button></div> : null}
+          {connectOwn ? <div className="note">{t("仅对当前账号生效。填写地址和令牌并保存后，改用该云桌面；清空地址并保存可恢复默认。")}</div> : null}
+        </Group>
+      ) : null}
+      {managed && !connectOwn ? null : deployed ? (
         <Group>
           <div className="note">{t("由部署配置（compose 的 desktop 服务）")}</div>
           <div className="formcard">
@@ -668,7 +785,7 @@ function DesktopSection() {
         </Group>
       ) : (
         <>
-          <Group>
+          {managed ? null : <Group>
             <div className="lbl">{t("启用")}</div>
             <div className="ctl">
               <button className={`tog${enabled ? "" : " off"}`} aria-label={t("启用云桌面")} aria-pressed={enabled} disabled={!view} onClick={() => { setEnabled(!enabled); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} />
@@ -676,21 +793,21 @@ function DesktopSection() {
                 {(enabled ? t("已启用。登录 Hob 的用户可以观看桌面，接管后可以操作。") : t("未启用。界面不打开桌面，任务也不能使用桌面。")) + (enabledPending ? t("（保存后生效）") : "")}
               </span>
             </div>
-          </Group>
+          </Group>}
           <Group>
             <div className="lbl">{t("连接")}</div>
             <div className="formcard">
               <div className="lbl">{t("地址")}</div>
               <div className="field">
-                <input value={url} disabled={!view || busy} onChange={(e) => { setUrl(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} placeholder={t("桌面地址示例")} />
+                <input value={url} disabled={!view || busy} onChange={(e) => { setUrl(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} placeholder={t("如 http://127.0.0.1:6080")} />
               </div>
               <div className="lbl">{t("令牌")}</div>
               <div className="field">
-                <input type="password" value={token} disabled={!view || busy} onChange={(e) => { setToken(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} placeholder={view?.tokenConfigured ? t("已保存，留空不变") : t("云桌面的访问令牌")} />
+                <input type="password" value={token} disabled={!view || busy} onChange={(e) => { setToken(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} placeholder={view?.tokenConfigured && !managed ? t("已保存，留空不变") : t("云桌面的访问令牌")} />
               </div>
               <div className="sfoot">
-                <button className="hob-btn" disabled={busy || !view} onClick={() => void testConnection()}>{t("测试连接")}</button>
-                <button className="hob-btn" disabled={!view?.enabled} onClick={() => setShowDesktop(true)}>{t("打开桌面")}</button>
+                <button className="hob-btn" disabled={busy || !view || !!managed} onClick={() => void testConnection()}>{t("测试连接")}</button>
+                <button className="hob-btn" disabled={!view?.enabled || !!managed} onClick={() => setShowDesktop(true)}>{t("打开桌面")}</button>
                 {statusLine}
                 {message ? <span className={message.ok ? "okline" : "badline"} role="status">{message.text}</span> : null}
                 <span className="sp" />
@@ -702,16 +819,25 @@ function DesktopSection() {
         </>
       )}
       <DesktopVersionStatus view={view} />
-      <DesktopEnvSettings
+      {canHost(s.me) ? <DesktopEnvSettings
         view={view}
         testCapabilities={view?.enabled ? testCapabilities : undefined}
         onViewRevision={(nextRevision, nextPresets) =>
           setView((cur) => (cur ? { ...cur, revision: nextRevision, proxyPresets: nextPresets } : cur))
         }
-      />
+      /> : null}
       {showDesktop ? <Suspense fallback={null}><DesktopScreen initialScreen="hob" takeOver onClose={() => setShowDesktop(false)} /></Suspense> : null}
     </>
   );
+}
+
+function managedDesktopText({ enabled, managed }: DesktopView): string {
+  if (!managed?.allowed) return t("当前账号无法使用云桌面。");
+  if (!enabled) return t("已关闭，助手无法使用云桌面。桌面中的数据会保留。");
+  if (managed.starting) return t("正在启动，需要几秒。");
+  if (managed.open) return t("正在运行。");
+  if (managed.used !== undefined && managed.max !== undefined && managed.used >= managed.max) return t("未运行。云桌面名额已满，可能需要等待。");
+  return t("未运行。打开桌面或助手使用时自动启动，需要几秒。");
 }
 
 export function DesktopVersionStatus({ view }: { view: DesktopView | null }) {
@@ -741,6 +867,11 @@ function AppearanceSection() {
   const s = useApp();
   const themes = themeItems();
   const feedback = useSaveFeedback();
+  const ids = useId();
+  const themeLabelId = `${ids}-theme`;
+  const paletteLabelId = `${ids}-palette`;
+  const layoutLabelId = `${ids}-layout`;
+  const localeLabelId = `${ids}-locale`;
   if (s.sub?.kind === "avatarSeriesDesign") return <SeriesDesign id="new" />;
   if (s.sub?.kind === "avatarSeries") {
     // 自己设计的还在设计中：进去接着做；别的是详情页（不认识的 id 也走详情页，那里会说找不到）
@@ -757,16 +888,17 @@ function AppearanceSection() {
     <>
       <PageHead title={t("外观")} desc={t("主题、配色、界面样式、界面语言和头像。")} />
       <Group>
-        <div className="lbl">{t("主题")}</div>
-        <Seg items={themes} value={s.theme} onChange={(theme) => void feedback.save({ general: { theme } })} />
+        <div className="lbl" id={themeLabelId}>{t("主题")}</div>
+        <Seg items={themes} value={s.theme} ariaLabelledBy={themeLabelId} onChange={(theme) => void feedback.save({ general: { theme } })} />
         <SaveFeedback message={feedback.message} />
       </Group>
 
       <Group>
-        <div className="lbl">{t("配色")}</div>
+        <div className="lbl" id={paletteLabelId}>{t("配色")}</div>
         <PalettePicker
           items={paletteItems()}
           value={s.palette}
+          ariaLabelledBy={paletteLabelId}
           dark={s.theme === "dark" || (s.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches)}
           onChange={setPalette}
         />
@@ -774,14 +906,14 @@ function AppearanceSection() {
       </Group>
 
       <Group>
-        <div className="lbl">{t("界面样式")}</div>
-        <Seg items={layoutItems()} value={s.layout} onChange={setLayout} />
+        <div className="lbl" id={layoutLabelId}>{t("界面样式")}</div>
+        <Seg items={layoutItems()} value={s.layout} ariaLabelledBy={layoutLabelId} onChange={setLayout} />
         <div className="note">{t("只影响电脑上的布局，手机不变；和配色一样只存在这台设备的浏览器里。")}</div>
       </Group>
 
       <Group>
-        <div className="lbl">{t("界面语言")}</div>
-        <Seg items={[{ key: "zh-CN", label: t("中文") }, { key: "en", label: "English" }]} value={s.locale} onChange={(locale) => setLocale(locale)} />
+        <div className="lbl" id={localeLabelId}>{t("界面语言")}</div>
+        <Seg items={[{ key: "zh-CN", label: t("中文") }, { key: "en", label: "English" }]} value={s.locale} ariaLabelledBy={localeLabelId} onChange={(locale) => setLocale(locale)} />
         <SaveFeedback message={feedback.message} />
       </Group>
 
@@ -810,6 +942,7 @@ function AppearanceSection() {
 
 function GeneralSection() {
   const s = useApp();
+  const fieldIds = useId();
   const about = s.settings.settings.general.aboutYou;
   const feedback = useSaveFeedback();
   const timezoneFeedback = useSaveFeedback();
@@ -817,12 +950,57 @@ function GeneralSection() {
   const aboutFeedback = useSaveFeedback();
   const proxyValue = s.settings.settings.general.proxy;
   const noProxyValue = s.settings.settings.general.noProxy;
-  const [proxyInput, setProxyInput] = useState(proxyValue);
-  const [proxyFocused, setProxyFocused] = useState(false);
-  useEffect(() => setProxyInput(proxyValue), [proxyValue]);
+  const savedProxy = splitProxyUrl(proxyValue);
+  const [proxyAddress, setProxyAddress] = useState(savedProxy.address);
+  const [proxyUser, setProxyUser] = useState(savedProxy.username);
+  const [proxyPass, setProxyPass] = useState("");
+  const [showProxyPass, setShowProxyPass] = useState(false);
+  const [clearProxyCreds, setClearProxyCreds] = useState(false);
+  useEffect(() => {
+    const parsed = splitProxyUrl(proxyValue);
+    setProxyAddress(parsed.address);
+    setProxyUser(parsed.username);
+    setProxyPass("");
+    setShowProxyPass(false);
+    setClearProxyCreds(false);
+  }, [proxyValue]);
+
+  const hasSavedCreds = savedProxy.hasUsername || savedProxy.hasPassword;
+  const baselineProxyUrl = buildProxyUrl(savedProxy.address, savedProxy.username, "", proxyValue, false);
+  const nextProxyUrl = buildProxyUrl(proxyAddress, proxyUser, proxyPass, proxyValue, clearProxyCreds);
+  const proxyDirty = nextProxyUrl !== baselineProxyUrl || (clearProxyCreds && hasSavedCreds);
+
+  const applyPastedProxy = (raw: string): boolean => {
+    const parsed = splitProxyUrl(raw);
+    if (!parsed.hasUsername && !parsed.hasPassword) return false;
+    setProxyAddress(parsed.address);
+    setProxyUser(parsed.username);
+    setProxyPass(parsed.password);
+    setShowProxyPass(false);
+    setClearProxyCreds(false);
+    proxyFeedback.clear();
+    return true;
+  };
+
+  const resetProxyDraft = () => {
+    const parsed = splitProxyUrl(proxyValue);
+    setProxyAddress(parsed.address);
+    setProxyUser(parsed.username);
+    setProxyPass("");
+    setShowProxyPass(false);
+    setClearProxyCreds(false);
+    proxyFeedback.clear();
+  };
+
   const saveProxy = async () => {
-    if (proxyInput === proxyValue) return true;
-    return proxyFeedback.save({ general: { proxy: proxyInput } });
+    if (!proxyDirty) return true;
+    const ok = await proxyFeedback.save({ general: { proxy: nextProxyUrl } });
+    if (ok) {
+      setProxyPass("");
+      setShowProxyPass(false);
+      setClearProxyCreds(false);
+    }
+    return ok;
   };
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -834,83 +1012,215 @@ function GeneralSection() {
 
   return (
     <>
-      <PageHead title={t("通用设置")} desc={t("时区、网络代理、个人信息、登录密码。")} />
+      <PageHead title={t("通用设置")} desc={!canHost(s.me) ? t("时区、个人信息。") : hasAccount(s.me) ? t("时区、网络代理、个人信息。") : t("时区、网络代理、个人信息、登录密码。")} />
 
       <Group>
         <div className="lbl">{t("时区")}</div>
         <TimezoneField value={s.settings.settings.general.timezone} onEdit={timezoneFeedback.clear} onSave={(timezone) => timezoneFeedback.save({ general: { timezone } })} />
         <SaveFeedback message={timezoneFeedback.message} />
-        <div className="note">{t("助手的「现在时间」和定时任务都按这个时区算。")}</div>
+        <div className="note">{t("助手的当前时间和定时任务均以此时区为准。")}</div>
       </Group>
 
-      <Group>
+      {canHost(s.me) ? <Group>
         <div className="lbl">{t("网络代理")}</div>
-        <div className="field">
-          <input
-            value={proxyFocused ? proxyInput : maskProxy(proxyInput)}
-            placeholder={t("如 http://用户名:密码@127.0.0.1:7890")}
-            disabled={proxyFeedback.busy}
-            onFocus={() => setProxyFocused(true)}
-            onChange={(e) => { setProxyInput(e.target.value); proxyFeedback.clear(); }}
-            onBlur={() => { setProxyFocused(false); void saveProxy().then((ok) => { if (!ok) setProxyInput(proxyValue); }); }}
-          />
-        </div>
-        <SaveFeedback message={proxyFeedback.message} />
-        <div className="lbl sub">{t("不走代理的地址")}</div>
-        <AutoField value={noProxyValue} placeholder={t("如 localhost,127.0.0.1,::1")} onEdit={feedback.clear} onSave={(noProxy) => feedback.save({ general: { noProxy } })} />
-        <div className="note">{t("填了以后，Hob 连接模型、插件、网页搜索，以及助手运行的命令，都通过这个代理。")}</div>
-      </Group>
-
-      <Group>
-        <div className="lbl">{t("展示页面")}</div>
-        <button className={`tog${s.settings.settings.general.showPage === false ? " off" : ""}`} aria-label={t("展示页面")} aria-pressed={s.settings.settings.general.showPage !== false} onClick={() => void feedback.save({ general: { showPage: s.settings.settings.general.showPage === false } })} />
+        <form
+          className="formcard proxy-card"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveProxy();
+          }}
+        >
+          <label className="lbl sub" htmlFor="proxy-address">{t("代理地址")}</label>
+          <div className="field">
+            <input
+              id="proxy-address"
+              inputMode="url"
+              autoComplete="off"
+              spellCheck={false}
+              value={proxyAddress}
+              placeholder={t("如 http://127.0.0.1:7890")}
+              disabled={proxyFeedback.busy}
+              onPaste={(e) => {
+                const text = e.clipboardData.getData("text");
+                if (applyPastedProxy(text)) e.preventDefault();
+              }}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (applyPastedProxy(next)) return;
+                setProxyAddress(next);
+                proxyFeedback.clear();
+              }}
+            />
+          </div>
+          <div className="desk-grid proxy-cred-grid">
+            <div className="desk-field">
+              <label className="lbl sub" htmlFor="proxy-username">{t("代理用户名（选填）")}</label>
+              <div className="field">
+                <input
+                  id="proxy-username"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={clearProxyCreds ? "" : proxyUser}
+                  placeholder={t("代理用户名")}
+                  disabled={proxyFeedback.busy || clearProxyCreds}
+                  onChange={(e) => {
+                    setProxyUser(e.target.value);
+                    setClearProxyCreds(false);
+                    proxyFeedback.clear();
+                  }}
+                />
+              </div>
+            </div>
+            <div className="desk-field">
+              <div className="proxy-pass-head">
+                <label className="lbl sub" htmlFor="proxy-password">{t("代理密码（选填）")}</label>
+                {hasSavedCreds ? (
+                  <button
+                    type="button"
+                    className="aac-clear-btn proxy-clear-creds"
+                    disabled={proxyFeedback.busy}
+                    onClick={() => {
+                      setClearProxyCreds((cur) => {
+                        const next = !cur;
+                        if (next) {
+                          setProxyPass("");
+                          setShowProxyPass(false);
+                        }
+                        return next;
+                      });
+                      proxyFeedback.clear();
+                    }}
+                  >
+                    {clearProxyCreds ? t("取消清除凭据") : t("清除已存凭据")}
+                  </button>
+                ) : null}
+              </div>
+              <div
+                className="field proxy-pass-field"
+                onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setShowProxyPass(false);
+                }}
+              >
+                <input
+                  id="proxy-password"
+                  type={showProxyPass && proxyPass ? "text" : "password"}
+                  autoComplete="new-password"
+                  value={proxyPass}
+                  placeholder={clearProxyCreds ? t("保存后将清除已存的代理用户名和密码。") : savedProxy.hasPassword ? t("已保存，留空不变") : t("代理密码")}
+                  disabled={proxyFeedback.busy || clearProxyCreds}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setProxyPass(next);
+                    if (!next) setShowProxyPass(false);
+                    setClearProxyCreds(false);
+                    proxyFeedback.clear();
+                  }}
+                />
+                {proxyPass && !clearProxyCreds ? (
+                  <button
+                    type="button"
+                    className="qfill-toggle"
+                    aria-label={showProxyPass ? t("隐藏密码") : t("显示密码")}
+                    title={showProxyPass ? t("隐藏密码") : t("显示密码")}
+                    aria-pressed={showProxyPass}
+                    disabled={proxyFeedback.busy}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setShowProxyPass((v) => !v)}
+                  >
+                    <Icon name={showProxyPass ? "eyeoff" : "eye"} size={15} />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+          {clearProxyCreds ? (
+            <div className="note" role="status">{t("保存后将清除已存的代理用户名和密码。")}</div>
+          ) : (
+            <div className="note">{t("粘贴带账号密码的完整代理地址会自动拆分；已保存的密码不会回显。")}</div>
+          )}
+          <SaveRow
+            saved={proxyFeedback.message === t("已保存") && !proxyDirty}
+            error={proxyFeedback.message && proxyFeedback.message !== t("已保存") ? proxyFeedback.message : null}
+          >
+            {proxyDirty ? (
+              <button type="button" className="hob-btn" disabled={proxyFeedback.busy} onClick={resetProxyDraft}>
+                {t("取消")}
+              </button>
+            ) : null}
+            <button type="submit" className="hob-btn hob-btn-primary" disabled={proxyFeedback.busy || !proxyDirty}>
+              {proxyFeedback.busy ? t("正在保存…") : t("保存")}
+            </button>
+          </SaveRow>
+        </form>
+        <label className="lbl sub" htmlFor={`${fieldIds}-no-proxy`}>{t("不走代理的地址")}</label>
+        <AutoField id={`${fieldIds}-no-proxy`} value={noProxyValue} placeholder={t("如 localhost,127.0.0.1,::1")} onEdit={feedback.clear} onSave={(noProxy) => feedback.save({ general: { noProxy } })} />
         <SaveFeedback message={feedback.message} />
-        <div className="note">{t("允许助手把适合可视化的内容展示为页面。")}</div>
-      </Group>
+        <div className="note">{t("填了以后，Hob 连接模型、插件、网页搜索，以及助手运行的命令，都通过这个代理。")}</div>
+      </Group> : null}
 
       <Group>
         <div className="lbl">{t("个人信息")}</div>
-        <div className="lbl sub">{t("称呼")}</div>
-        <AutoField placeholder={t("如「王先生」")} value={about.name} onEdit={aboutFeedback.clear} onSave={(name) => aboutFeedback.save({ general: { aboutYou: { name: name.trim() } } })} />
-        <div className="lbl sub">{t("语言")}</div>
-        <AutoField placeholder={t("如「中文」")} value={about.language} onEdit={aboutFeedback.clear} onSave={(language) => aboutFeedback.save({ general: { aboutYou: { language: language.trim() } } })} />
-        <div className="lbl sub">{t("其他")}</div>
-        <AutoField multiline placeholder={t("如「不要看融资新闻」")} value={about.notes} onEdit={aboutFeedback.clear} onSave={(notes) => aboutFeedback.save({ general: { aboutYou: { notes } } })} />
+        <label className="lbl sub" htmlFor={`${fieldIds}-about-name`}>{t("称呼")}</label>
+        <AutoField id={`${fieldIds}-about-name`} placeholder={t("例如「王先生」")} value={about.name} onEdit={aboutFeedback.clear} onSave={(name) => aboutFeedback.save({ general: { aboutYou: { name: name.trim() } } })} />
+        <label className="lbl sub" htmlFor={`${fieldIds}-about-lang`}>{t("语言")}</label>
+        <AutoField id={`${fieldIds}-about-lang`} placeholder={t("例如「中文」")} value={about.language} onEdit={aboutFeedback.clear} onSave={(language) => aboutFeedback.save({ general: { aboutYou: { language: language.trim() } } })} />
+        <label className="lbl sub" htmlFor={`${fieldIds}-about-notes`}>{t("其他")}</label>
+        <AutoField id={`${fieldIds}-about-notes`} multiline placeholder={t("如「不要看融资新闻」")} value={about.notes} onEdit={aboutFeedback.clear} onSave={(notes) => aboutFeedback.save({ general: { aboutYou: { notes } } })} />
         <SaveFeedback message={aboutFeedback.message} />
-        <div className="note">{t("所有助手都会参考这些信息；未填写的项不使用。")}</div>
+        <div className="note">{t("所有助手均会参考以上信息；未填写的项不使用。")}</div>
       </Group>
 
-      <Group>
+      {/* 多用户时密码在设置 → 账号里 */}
+      {hasAccount(s.me) ? null : <Group>
         <div className="formcard">
           <PasswordSection onDone={setNotice} />
-          {notice ? <div className="note">{notice}</div> : null}
+          {notice ? <div className="note okline" role="status">{notice}</div> : null}
         </div>
-      </Group>
+      </Group>}
     </>
   );
 }
 
 function TimezoneField({ value, onSave, onEdit }: { value: string; onSave: (zone: string) => Promise<boolean>; onEdit?: () => void }) {
   const all = timezones();
+  const listId = useId();
   const [query, setQuery] = useState(value);
   const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
   const [error, setError] = useState<string | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const composingRef = useRef(false);
 
   useEffect(() => setQuery(value), [value]);
   useEffect(() => {
     if (!open) return;
     const onDown = (event: MouseEvent) => {
-      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
+      if (!wrap.current?.contains(event.target as Node)) {
+        setOpen(false);
+        setActiveIndex(-1);
+      }
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [open]);
 
   const matches = all.filter((zone) => zone.toLowerCase().includes(query.trim().toLowerCase())).slice(0, 40);
+  const visible = open && matches.length > 0;
+
+  useEffect(() => {
+    if (!visible || activeIndex < 0) return;
+    listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')[activeIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [visible, activeIndex]);
+
+  const closeList = () => {
+    setOpen(false);
+    setActiveIndex(-1);
+  };
 
   const commit = (zone: string) => {
-    setOpen(false);
+    closeList();
     setError(null);
     setQuery(zone);
     if (zone !== value) void onSave(zone).then((ok) => { if (!ok) setQuery(value); });
@@ -920,17 +1230,80 @@ function TimezoneField({ value, onSave, onEdit }: { value: string; onSave: (zone
     <div className="tz" ref={wrap}>
       <label className="field">
         <input
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={visible}
+          aria-controls={visible ? listId : undefined}
+          aria-activedescendant={visible && activeIndex >= 0 && matches[activeIndex] ? `${listId}-opt-${activeIndex}` : undefined}
           value={query}
           placeholder={t("搜索时区，如 Berlin")}
+          onCompositionStart={() => { composingRef.current = true; }}
+          onCompositionEnd={() => { composingRef.current = false; }}
           onFocus={() => setOpen(true)}
-          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }}
+          onKeyDown={(e) => {
+            if (composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "ArrowDown") {
+              if (!matches.length) return;
+              e.preventDefault();
+              if (!open) {
+                setOpen(true);
+                setActiveIndex(0);
+              } else {
+                setActiveIndex((cur) => (cur + 1) % matches.length);
+              }
+              return;
+            }
+            if (e.key === "ArrowUp") {
+              if (!matches.length) return;
+              e.preventDefault();
+              if (!open) {
+                setOpen(true);
+                setActiveIndex(matches.length - 1);
+              } else {
+                setActiveIndex((cur) => (cur <= 0 ? matches.length - 1 : cur - 1));
+              }
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeList();
+              setQuery(value);
+              setError(null);
+              return;
+            }
+            if (e.key === "Tab") {
+              if (open) closeList();
+              return;
+            }
+            if (e.key === "Enter") {
+              e.preventDefault();
+              const trimmed = query.trim();
+              const trimmedLower = trimmed.toLowerCase();
+              const picked =
+                visible && activeIndex >= 0 && matches[activeIndex]
+                  ? matches[activeIndex]!
+                  : matches.find((zone) => zone.toLowerCase() === trimmedLower)
+                    ?? (visible && matches.length === 1 ? matches[0]! : null)
+                    ?? (all.includes(trimmed) ? trimmed : null);
+              if (picked) {
+                commit(picked);
+              } else {
+                closeList();
+                setQuery(value);
+                setError(t("时区无效，请从列表中选择。"));
+              }
+            }
+          }}
           onChange={(e) => {
             setQuery(e.target.value);
+            setActiveIndex(-1);
             setError(null);
             onEdit?.();
             setOpen(true);
           }}
           onBlur={() => {
+            closeList();
             if (query.trim() !== value) {
               if (all.includes(query.trim())) commit(query.trim());
               else { setQuery(value); setError(t("时区无效，请从列表中选择。")); }
@@ -939,10 +1312,20 @@ function TimezoneField({ value, onSave, onEdit }: { value: string; onSave: (zone
         />
       </label>
       {error ? <div className="badline" role="status">{error}</div> : null}
-      {open && matches.length ? (
-        <div className="tzlist">
-          {matches.map((zone) => (
-            <button key={zone} className={zone === value ? "sel" : ""} onMouseDown={() => commit(zone)}>
+      {visible ? (
+        <div id={listId} ref={listRef} className="tzlist" role="listbox" aria-label={t("时区")}>
+          {matches.map((zone, index) => (
+            <button
+              key={zone}
+              id={`${listId}-opt-${index}`}
+              type="button"
+              role="option"
+              tabIndex={-1}
+              aria-selected={zone === value}
+              className={`${zone === value ? "sel" : ""}${index === activeIndex ? " active" : ""}`.trim()}
+              onMouseEnter={() => setActiveIndex(index)}
+              onMouseDown={(e) => { e.preventDefault(); commit(zone); }}
+            >
               {zone}
             </button>
           ))}
@@ -952,55 +1335,136 @@ function TimezoneField({ value, onSave, onEdit }: { value: string; onSave: (zone
   );
 }
 
-function PasswordSection({ onDone }: { onDone: (text: string) => void }) {
+export function PasswordSection({ onDone }: { onDone: (text: string) => void }) {
   const [old, setOld] = useState("");
   const [next, setNext] = useState("");
   const [again, setAgain] = useState("");
   const [busy, setBusy] = useState(false);
+  const [oldError, setOldError] = useState<string | null>(null);
+  const [nextError, setNextError] = useState<string | null>(null);
+  const [againError, setAgainError] = useState<string | null>(null);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const oldRef = useRef<HTMLInputElement>(null);
+  const nextRef = useRef<HTMLInputElement>(null);
+  const againRef = useRef<HTMLInputElement>(null);
+
+  const reset = () => {
+    setOld("");
+    setNext("");
+    setAgain("");
+    setOldError(null);
+    setNextError(null);
+    setAgainError(null);
+    setServerError(null);
+    onDone("");
+  };
 
   const submit = async () => {
     if (busy) return;
-    if (!old || !next) {
-      onDone(t("请填写旧密码和新密码。"));
-      return;
-    }
-    if (next !== again) {
-      onDone(t("两次输入的新密码不一致。"));
-      return;
-    }
+    setServerError(null);
+    const missingOld = !old ? t("请填写旧密码。") : null;
+    const missingNext = !next ? t("请填写新密码。") : null;
+    const mismatch = next && again !== next ? t("两次输入的新密码不一致。") : null;
+    setOldError(missingOld);
+    setNextError(missingNext);
+    setAgainError(mismatch);
+    if (missingOld) { oldRef.current?.focus(); return; }
+    if (missingNext) { nextRef.current?.focus(); return; }
+    if (mismatch) { againRef.current?.focus(); return; }
     setBusy(true);
     const error = await changePassword(old, next);
     setBusy(false);
     if (error) {
-      onDone(t("修改失败：{error}", { error }));
+      setServerError(t("修改失败：{error}", { error }));
       return;
     }
-    setOld("");
-    setNext("");
-    setAgain("");
+    reset();
     onDone(t("密码已修改。"));
   };
 
   return (
-    <>
+    <form
+      className="pw-form"
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
       <div className="lbl">{t("登录密码")}</div>
-      <div className="field">
-        <input type="password" placeholder={t("旧密码")} value={old} onChange={(e) => setOld(e.target.value)} />
+      <label className="lbl sub" htmlFor="pw-old">{t("旧密码")}</label>
+      <div className={`field${oldError ? " field-invalid" : ""}`}>
+        <input
+          ref={oldRef}
+          id="pw-old"
+          type="password"
+          autoComplete="current-password"
+          aria-invalid={oldError ? true : undefined}
+          aria-describedby={oldError ? "pw-old-error" : undefined}
+          placeholder={t("旧密码")}
+          value={old}
+          onChange={(e) => {
+            setOld(e.target.value);
+            if (oldError) setOldError(null);
+            if (serverError) setServerError(null);
+          }}
+        />
       </div>
-      <div className="field">
-        <input type="password" placeholder={t("新密码")} value={next} onChange={(e) => setNext(e.target.value)} />
+      {oldError ? <div id="pw-old-error" className="sb-field-err" role="alert">{oldError}</div> : null}
+
+      <label className="lbl sub" htmlFor="pw-new">{t("新密码")}</label>
+      <div className={`field${nextError ? " field-invalid" : ""}`}>
+        <input
+          ref={nextRef}
+          id="pw-new"
+          type="password"
+          autoComplete="new-password"
+          aria-invalid={nextError ? true : undefined}
+          aria-describedby={nextError ? "pw-new-error" : undefined}
+          placeholder={t("新密码")}
+          value={next}
+          onChange={(e) => {
+            const val = e.target.value;
+            setNext(val);
+            if (nextError && val) setNextError(null);
+            if (againError && again && val === again) setAgainError(null);
+          }}
+        />
       </div>
-      <div className="field">
-        <input type="password" placeholder={t("再次输入新密码")} value={again} onChange={(e) => setAgain(e.target.value)} />
+      {nextError ? <div id="pw-new-error" className="sb-field-err" role="alert">{nextError}</div> : null}
+
+      <label className="lbl sub" htmlFor="pw-confirm">{t("再次输入新密码")}</label>
+      <div className={`field${againError ? " field-invalid" : ""}`}>
+        <input
+          ref={againRef}
+          id="pw-confirm"
+          type="password"
+          autoComplete="new-password"
+          aria-invalid={againError ? true : undefined}
+          aria-describedby={againError ? "pw-confirm-error" : undefined}
+          placeholder={t("再次输入新密码")}
+          value={again}
+          onChange={(e) => {
+            const val = e.target.value;
+            setAgain(val);
+            if (againError && (!val || val === next)) setAgainError(null);
+          }}
+          onBlur={() => {
+            if (again && next && again !== next) setAgainError(t("两次输入的新密码不一致。"));
+          }}
+        />
       </div>
+      {againError ? <div id="pw-confirm-error" className="sb-field-err" role="alert">{againError}</div> : null}
+
       <SaveRow saved={false} error={null}>
         {old || next || again ? <span className="note">{t("未保存的修改")}</span> : null}
-        <button className="hob-btn" disabled={busy || !(old || next || again)} onClick={() => { setOld(""); setNext(""); setAgain(""); onDone(""); }}>{t("取消")}</button>
-        <button className="hob-btn hob-btn-primary" onClick={() => void submit()} disabled={busy || !old || !next || !again}>
+        <button type="button" className="hob-btn" disabled={busy || !(old || next || again || oldError || nextError || againError || serverError)} onClick={reset}>{t("取消")}</button>
+        <button type="submit" className="hob-btn hob-btn-primary" disabled={busy || !old || !next || !again}>
           {busy ? t("正在验证…") : t("保存")}
         </button>
       </SaveRow>
-    </>
+      {serverError ? <div className="sb-field-err" role="alert">{serverError}</div> : null}
+    </form>
   );
 }
 
@@ -1050,11 +1514,11 @@ function ThinkingPicker({
 }
 
 /** 模型能力：图片输入、推理用图标，上下文只写数字；悬停有完整说明。 */
-function CapIcons({ info }: { info: ModelInfo }) {
-  const context = contextText(info.contextWindow);
+function CapIcons({ info }: { info: Pick<ModelThinkingView, "input" | "contextWindow" | "reasoning"> }) {
+  const context = info.contextWindow ? contextText(info.contextWindow) : "";
   return (
     <span className="caps">
-      {info.input.includes("image") ? (
+      {info.input?.includes("image") ? (
         <span title={t("支持图片输入")} aria-label={t("支持图片输入")}>
           <Icon name="image" size={14} />
         </span>
@@ -1360,6 +1824,7 @@ function ProvidersSection() {
     );
   };
 
+  if (sub?.kind === "provider" && sub.id === SHARED_PROVIDER) return <GivenProvider view={view} />;
   if (sub?.kind === "provider")
     return (
       <ProviderDetail id={sub.id} view={view} onView={setView} onSaved={done} onThinking={thinkingSaved} onConnection={connectionSaved} connectionStatus={connectionStatus[sub.id]} />
@@ -1399,34 +1864,90 @@ function pluginProviderStatus(provider: PluginProviderSummary): { cls: string; t
   return { cls: "provider-status-warn", text: t("需要登录") };
 }
 
-/** 服务商页：添加服务商放在最上面，下面是已配置的服务商和 Claude 订阅。 */
+/** 服务方提供的那一家 */
+
+/** 服务方提供的那一家：只能看有哪些模型，选用哪个在「模型」页。 */
+function GivenProvider({ view }: { view: ProvidersView }) {
+  const models = view.models[SHARED_PROVIDER] ?? [];
+  return (
+    <>
+      <SubBack label={t("服务商")} />
+      <PageHead title={view.given?.name ?? t("共用模型")} desc={t("{given}并统一维护，无需填写 API Key。", { given: provided() })} />
+      <Group>
+        <div className="lbl">{t("模型")}</div>
+        {models.length ? (
+          <div className="group-card settings-card">
+            {models.map((model) => (
+              <div className="hob-row setting-row" key={model.ref}>
+                <BrandIcon size={28} brand={modelBrand(model.id, model.name)} />
+                <div className="rmain"><div className="rname">{model.name}</div></div>
+                <CapIcons info={model} />
+              </div>
+            ))}
+          </div>
+        ) : <div className="group-card"><Empty>{t("模型服务暂不可用，请稍后再试。")}</Empty></div>}
+        {models.length ? <div className="ctl"><button className="hob-btn" onClick={() => setSection("models")}>{t("选择默认模型")}</button></div> : null}
+      </Group>
+    </>
+  );
+}
+
+/** 联网搜索、图像生成、知识库里服务方提供的那一项：开着就能用，没有可设的。 */
+function GivenRow(props: { desc?: string }) {
+  return <div className="group-card settings-card"><GivenItem {...props} /></div>;
+}
+/** order 是排在自己的几家后面时的序号 */
+function GivenItem({ desc = t("无需配置即可使用"), order }: { desc?: string; order?: number }) {
+  return (
+    <div className="hob-row setting-row">
+      {order ? <span className="rorder">{order}</span> : null}
+      <div className="rmain"><div className="rname">{provided()}</div><div className="rprov">{desc}</div></div>
+      <span className="provider-status-ok">{t("已启用")}</span>
+    </div>
+  );
+}
+
+/** 服务商页：添加服务商放在最上面，下面是已配置的服务商和 Claude 订阅。服务方提供的排在最前。 */
 function ProvidersHome({ view, notice, connectionStatus }: { view: ProvidersView; notice: string | null; connectionStatus: Record<string, "connected" | "failed"> }) {
   const builtinName = (id: string) => view.builtin.find((item) => item.id === id)?.name ?? id;
   const label = (provider: ProviderView) => (provider.kind === "builtin" ? builtinName(provider.id) : provider.name);
   const pluginProviders = view.pluginProviders ?? [];
+  const { me } = useApp(), host = canHost(me);
+  const givenModels = view.models[SHARED_PROVIDER]?.length ?? 0;
 
   return (
     <>
       <PageHead title={t("服务商")} />
 
-      <Group>
-        <div className="group-card settings-card providers-list">
+      {canUseOwnKeys(me) || notice ? <Group>
+        {canUseOwnKeys(me) ? <div className="group-card settings-card providers-list">
           <button className="maddrow" onClick={() => openSub({ kind: "addProvider", title: t("添加服务商") })}>
             <Icon name="plus" size={16} />
             {t("添加服务商")}
           </button>
-          <button className="maddrow" onClick={() => openSub({ kind: "importProviders", title: t("从本机导入") })}>
+          {host ? <button className="maddrow" onClick={() => openSub({ kind: "importProviders", title: t("从本机导入") })}>
             <Icon name="doc" size={16} />
             {t("从本机导入")}
-          </button>
-        </div>
+          </button> : null}
+        </div> : null}
         {notice ? <div className="okline">{notice}</div> : null}
-      </Group>
+      </Group> : null}
 
-      {view.providers.length || pluginProviders.length ? (
+      {view.given || view.providers.length || pluginProviders.length ? (
         <Group>
           <div className="lbl">{t("已配置的服务商")}</div>
           <div className="group-card settings-card providers-list">
+            {view.given ? (
+              <button className="hob-row setting-row" onClick={() => openSub({ kind: "provider", id: SHARED_PROVIDER, title: view.given!.name })}>
+                <BrandIcon brand={null} />
+                <div className="rmain">
+                  <div className="rname">{view.given.name}</div>
+                  <div className="rprov">{t("内置")} · {t("{n} 个模型", { n: givenModels })}</div>
+                </div>
+                <span className={givenModels ? "provider-status-ok" : "note"}>{givenModels ? t("已启用") : t("暂不可用")}</span>
+                <Icon name="chev" size={15} className="rgo" />
+              </button>
+            ) : null}
             {view.providers.map((provider) => {
               const badge = providerStatusBadge(provider, connectionStatus[provider.id]);
               return (
@@ -1466,10 +1987,11 @@ function ProvidersHome({ view, notice, connectionStatus }: { view: ProvidersView
               );
             })}
           </div>
+          {canUseOwnKeys(me) ? null : <div className="note">{t("当前账号不支持添加自己的服务商。")}</div>}
         </Group>
       ) : null}
 
-      <ClaudeProviderCard />
+      {host ? <ClaudeProviderCard /> : null}
     </>
   );
 }
@@ -1541,7 +2063,7 @@ function ClaudeProviderCard() {
       <Select value={draft.plan} disabled={busy || !view} onChange={(value) => setDraft({ ...draft, plan: value as "pro" | "max" })} options={[{ value: "pro", label: "Pro" }, { value: "max", label: "Max" }]} />
       <div className="lbl sub">{t("Claude Code 程序路径")}</div>
       <div className="field"><input value={draft.executable} disabled={busy || !view} onChange={(e) => setDraft({ ...draft, executable: e.target.value })} placeholder={status?.executable || t("留空时自动查找")} /></div>
-      <div className="note">{t("用量计入你的 Claude 订阅额度，与 Claude Code 共用。Docker 镜像不支持此功能。")}</div>
+      <div className="note">{t("用量计入 Claude 订阅额度，与 Claude Code 共用。Docker 镜像不支持此功能。")}</div>
       <div className="sfoot">
         <button className="hob-btn" disabled={busy} onClick={() => void detect()}>{t("重新检测")}</button>
         {message ? <span className="note" role="status">{message}</span> : null}
@@ -2350,7 +2872,9 @@ function ProviderForm({
       onSaved(result.view, t("已保存"), true);
       return;
     }
-    patch({ models });
+    // 服务端可能给新模型补了参数，照存下来的显示
+    const saved = result.view.providers.find((provider) => provider.id === id);
+    patch({ models: saved?.kind === "custom" ? saved.models : models });
     onView?.(result.view);
     setRosterNotice(t("已保存"));
   };
@@ -2379,7 +2903,7 @@ function ProviderForm({
   const modelRow = (model: ProviderModelSetting | ModelThinkingView, editable: boolean) => {
     const info = thinkingOf(model.id);
     const open = expandedModel === model.id;
-    const summary = [model.contextWindow ? t("上下文 {size}", { size: contextText(model.contextWindow) }) : "", model.input?.includes("image") ? t("能看图") : "", model.reasoning ? t("会推理") : "", model.reasoning && info ? t("{n} 档思考", { n: info.levels.length }) : ""].filter(Boolean).join(" · ");
+    const summary = [model.contextWindow ? t("上下文 {size}", { size: contextText(model.contextWindow) }) : "", model.input?.includes("image") ? t("图像输入") : "", model.reasoning ? t("推理") : "", model.reasoning && info ? t("{n} 档思考", { n: info.levels.length }) : ""].filter(Boolean).join(" · ");
     const ref = `${draft.id}/${model.id}`;
     const isDefault =
       s.settings.settings.models.conversation.ref === ref ||
@@ -2390,7 +2914,7 @@ function ProviderForm({
       <div className="provider-model-head">
         <button type="button" className="provider-model-label" aria-expanded={open} onClick={() => setExpandedModel(open ? null : model.id)}>
           <BrandIcon size={28} brand={modelBrand(model.id, model.name, draft.id, draft.kind === "custom" ? draft.name : builtinName(draft.id))} />
-          <span className="rmain"><span className="rname">{model.name || model.id}</span><span className="rprov">{summary}</span></span>
+          <span className="rmain"><span className="rname">{model.name || model.id}</span><span className="rprov">{summary}</span>{editable && !(draft.kind === "custom" && draft.isNew) && model.reasoning && !("levels" in model) && !model.maxTokens ? <span className="rprov">{t("单次最多输出暂按 {n} 计，生成长内容时可能中断，可点开调大", { n: DEFAULT_MAX_TOKENS })}</span> : null}</span>
         </button>
         {draft.kind === "custom" && draft.isNew ? (
           <span className="ctl">
@@ -2650,7 +3174,7 @@ function ProviderForm({
             <div className="field">
               <input
                 value={draft.name}
-                placeholder={t("如「我的代理」")}
+                placeholder={t("例如「我的代理」")}
                 onChange={(e) => patch({ name: e.target.value })}
                 disabled={busy}
               />
@@ -2671,6 +3195,9 @@ function ProviderForm({
             <div className="lbl sub">{t("服务地址")}</div>
             <div className="field">
               <input
+                inputMode="url"
+                autoComplete="url"
+                spellCheck={false}
                 value={draft.baseUrl}
                 placeholder="http://127.0.0.1:8080/v1"
                 onChange={(e) => patch({ baseUrl: e.target.value })}
@@ -2884,7 +3411,7 @@ function ModelsSection() {
     void loadProviders().then((res) => {
       if (!res.ok) return;
       const pv = res.view;
-      const names: Record<string, string> = {};
+      const names: Record<string, string> = { [SHARED_PROVIDER]: pv.given?.name ?? t("共用模型") };
       for (const b of pv.builtin) names[b.id] = b.name;
       for (const p of pv.providers) if (p.kind === "custom" && p.name) names[p.id] = p.name;
       for (const pp of pv.pluginProviders ?? []) names[pp.id] = pp.name;
@@ -2907,15 +3434,16 @@ function ModelsSection() {
       </>
     );
   }
-  if (s.sub?.kind === "model") return <ModelDetail view={view} modelRef={s.sub.ref} />;
+  if (s.sub?.kind === "model") return <ModelDetail view={view} modelRef={s.sub.ref} providerNames={providerNames} />;
   if (s.sub?.kind === "addModels") return <AddModels view={view} providerNames={providerNames} />;
   return <ModelsHome view={view} providerNames={providerNames} />;
 }
 
 function modelUseState(entry: RosterEntry, info?: ModelInfo) {
   return {
-    scores: entry.scores ?? guessModelScores(info ?? { id: entry.ref.split("/").at(-1) ?? entry.ref, name: "", reasoning: false }),
-    unconfirmed: !entry.scores || entry.scoresConfirmed !== true,
+    scores: scoresOf(entry, info),
+    // 共用模型的用途归服务方写，不叫用的人确认
+    unconfirmed: !isShared(entry.ref) && (!entry.scores || entry.scoresConfirmed !== true),
   };
 }
 
@@ -2938,7 +3466,7 @@ function ModelUseEditor({ entry, info, update, collapsible = false }: { entry: R
     const next = latest.current;
     if (!saved || entry.scoresConfirmed !== true || saved.smart !== next.smart || saved.cost !== next.cost || saved.speed !== next.speed) save(next);
   };
-  if (collapsible && !expanded) return <Disclosure className="model-use-disclosure" label={t("用途说明")} count={scoreSummary(entry.scores ?? scores)} open={false} onToggle={() => setExpanded(true)} />;
+  if (collapsible && !expanded) return <Disclosure className="model-use-disclosure" label={t("用途说明")} count={scoreSummary(initial.scores)} open={false} onToggle={() => setExpanded(true)} />;
   const names = { smart: t("智能程度"), cost: t("成本"), speed: t("速度") } as const;
   const content = (
     <div className="group">
@@ -2961,10 +3489,10 @@ function ModelUseEditor({ entry, info, update, collapsible = false }: { entry: R
           </div>
         </div>
       ))}
-      <div className="field"><input value={note} onChange={(e) => setNote(e.target.value)} onBlur={() => { if (note !== entry.note) update({ note }); }} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} placeholder={t("补充说明（选填），如「中文写作特别好」")} /></div>
+      <div className="field"><input value={note} onChange={(e) => setNote(e.target.value)} onBlur={() => { if (note !== entry.note) update({ note }); }} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} placeholder={info?.note ?? t("补充说明（选填），如「中文写作特别好」")} /></div>
     </div>
   );
-  return collapsible ? <Disclosure className="model-use-disclosure" label={t("用途说明")} count={scoreSummary(entry.scores ?? scores)} open onToggle={() => setExpanded(false)}>{content}</Disclosure> : content;
+  return collapsible ? <Disclosure className="model-use-disclosure" label={t("用途说明")} count={scoreSummary(initial.scores)} open onToggle={() => setExpanded(false)}>{content}</Disclosure> : content;
 }
 
 function backgroundCategoryLabel(category: BackgroundModelCategory): string {
@@ -3035,7 +3563,7 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
         const info = byRef.get(entry.ref);
         return {
           value: entry.ref,
-          text: info?.name ?? entry.ref,
+          text: modelName(entry.ref, view.models),
           meta: info ? providerLabel(info.provider) : undefined,
           icon: <BrandIcon size={20} brand={brandForRef(entry.ref, view.models, providers)} />,
         };
@@ -3142,7 +3670,8 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
       <Group>
         <div className="lbl">{t("可用模型")}</div>
         <div className="group-card settings-card">
-          {models.roster.map((entry) => {
+          {/* 停止提供的共用模型不列出来：用的人管不了它，放回来时自己会回来 */}
+          {models.roster.filter((entry) => byRef.has(entry.ref) || !isShared(entry.ref)).map((entry) => {
             const info = byRef.get(entry.ref);
             const name = info?.name ?? entry.ref;
             const usage = modelUseState(entry, info);
@@ -3184,7 +3713,7 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
   );
 }
 
-function ModelDetail({ view, modelRef }: { view: ModelsView; modelRef: string }) {
+function ModelDetail({ view, modelRef, providerNames }: { view: ModelsView; modelRef: string; providerNames: Record<string, string> }) {
   const { models, setRoster, update, roles, feedback } = useModelSettings();
   const [confirming, setConfirming] = useState(false);
   const entry = models.roster.find((item) => item.ref === modelRef);
@@ -3198,7 +3727,7 @@ function ModelDetail({ view, modelRef }: { view: ModelsView; modelRef: string })
   return (
     <>
       <SubBack />
-      <PageHead title={info?.name ?? modelRef} desc={<span className="mono">{modelRef}</span>} />
+      <PageHead title={info?.name ?? modelRef} desc={isShared(modelRef) ? undefined : <span className="mono">{modelRef}</span>} />
       <SaveFeedback message={feedback.message} toast />
 
       <Group>
@@ -3227,7 +3756,7 @@ function ModelDetail({ view, modelRef }: { view: ModelsView; modelRef: string })
         <div className="kvcard">
           <div className="kvrow">
             <span className="k">{t("服务商")}</span>
-            <span className="v">{info?.provider ?? t("不可用")}</span>
+            <span className="v">{info ? providerNames[info.provider] ?? info.provider : t("不可用")}</span>
           </div>
           {info ? (
             <>
@@ -3289,7 +3818,7 @@ function AddModels({ view, providerNames = {} }: { view: ModelsView; providerNam
         ? models.roster.filter((entry) => entry.ref !== model.ref)
         : [
             ...models.roster,
-            { ref: model.ref, scores: guessModelScores(model), note: "", scoresConfirmed: false, ...(model.reasoning ? { thinking: fitThinking(model, "medium") } : {}) },
+            { ref: model.ref, note: "", ...(isShared(model.ref) ? {} : { scores: guessModelScores(model), scoresConfirmed: false }), ...(model.reasoning ? { thinking: fitThinking(model, "medium") } : {}) },
           ],
     );
 
@@ -3300,12 +3829,12 @@ function AddModels({ view, providerNames = {} }: { view: ModelsView; providerNam
       <SaveFeedback message={feedback.message} toast />
       {view.models.length === 0 ? (
         <Group>
-          <Empty>{t("尚无可用模型。请先在「服务商」中配置服务商并填写 API Key。")}</Empty>
-          <div className="ctl">
+          <Empty>{canUseOwnKeys(getState().me) ? t("尚无可用模型。请先在「服务商」中配置服务商并填写 API Key。") : t("模型服务暂不可用，请稍后再试。")}</Empty>
+          {canUseOwnKeys(getState().me) ? <div className="ctl">
             <button className="hob-btn" onClick={() => setSection("providers")}>
               {t("配置服务商")}
             </button>
-          </div>
+          </div> : null}
         </Group>
       ) : (
         <div className="madd-list">
@@ -3382,13 +3911,13 @@ function WorkSection() {
         <div className="lbl">{t("无响应判定时间")}</div>
         <div className="lbl sub">{t("任务")}</div>
         <div className="ctl">
-          <AutoField value={String(work.jobStallMinutes)} onEdit={feedback.clear} onSave={(value) => save({ jobStallMinutes: Number(value) })} />
+          <AutoField ariaLabel={t("任务无响应判定时间（分钟）")} value={String(work.jobStallMinutes)} onEdit={feedback.clear} onSave={(value) => save({ jobStallMinutes: Number(value) })} />
           <span className="note">{t("分钟")}</span>
         </div>
 
         <div className="lbl sub">{t("助手回复")}</div>
         <div className="ctl">
-          <AutoField value={String(work.routerStallMinutes)} onEdit={feedback.clear} onSave={(value) => save({ routerStallMinutes: Number(value) })} />
+          <AutoField ariaLabel={t("助手回复无响应判定时间（分钟）")} value={String(work.routerStallMinutes)} onEdit={feedback.clear} onSave={(value) => save({ routerStallMinutes: Number(value) })} />
           <span className="note">{t("分钟")}</span>
         </div>
         <SaveFeedback message={feedback.message} />
@@ -3497,14 +4026,14 @@ function BackgroundSection() {
 
   return (
     <>
-      <PageHead title={t("后台功能")} desc={t("这些功能不用你开口，自己在后台调用模型。关掉以后不再调用，也不会产生花费；停着的功能不占当天的次数。")} />
+      <PageHead title={t("后台功能")} desc={t("这些功能无需触发，会自动在后台调用模型。关闭后不再调用，也不产生费用；已停用的功能不占用当日次数。")} />
 
       <Group>
         <div className="hob-group">
           {featureRow(
             "feed",
             t("动态"),
-            t("助手列一份你在意的事，代码定时照清单去查，查到新东西才叫模型判断，放在动态页。"),
+            t("助手整理一份关注清单，程序定时按清单查询，查到新内容时再由模型判断，结果显示在动态页。"),
             feed.enabled,
             () => saveFeed({ enabled: !feed.enabled }),
             "feed",
@@ -3512,7 +4041,7 @@ function BackgroundSection() {
           {feed.enabled
             ? detailRow(
                 "feed-limit",
-                t("每天最多几条"),
+                t("每日条数上限"),
                 <Select
                   value={String(feed.dailyLimit)}
                   onChange={(value) => saveFeed({ dailyLimit: Number(value) })}
@@ -3527,13 +4056,13 @@ function BackgroundSection() {
           {feed.enabled
             ? detailRow(
                 "feed-search-budget",
-                t("巡查每天最多搜几次"),
+                t("每日巡查搜索上限"),
                 <Select
                   value={String(feed.searchBudget)}
                   onChange={(value) => saveFeed({ searchBudget: Number(value) })}
                   options={FEED_SEARCH_BUDGETS.map((n) => ({ value: String(n), label: String(n) }))}
                 />,
-                t("清单里的搜索词按这个次数平均分到一天里轮流查，安静时段不搜。GitHub、RSS 和网页直接去对方网站查，不算在里面。"),
+                t("关注清单中的搜索词按此次数在一天内平均轮询，安静时段不搜索。GitHub、RSS 和网页直接访问来源网站，不计入次数。"),
               )
             : null}
           {(() => {
@@ -3549,7 +4078,7 @@ function BackgroundSection() {
             if (!total) {
               return (
                 <div className="hob-row" key="feed-watch" data-feed-watch="">
-                  <div className="rmain"><div className="rprov">{t("还没有关注的东西，助手会在对话里帮你列")}</div></div>
+                  <div className="rmain"><div className="rprov">{t("暂无关注内容，助手会在对话中协助整理")}</div></div>
                 </div>
               );
             }
@@ -3564,7 +4093,7 @@ function BackgroundSection() {
           {featureRow(
             "proactive",
             t("主动联系"),
-            t("隔一段时间看一遍各处的状态，值得说的时候来找你，也可提前准备资料和草稿，结果放进动态。"),
+            t("定期检查各处状态，有值得告知的内容时主动联系，也可提前准备资料和草稿，结果放入动态。"),
             proactive.enabled,
             () => saveProactive({ enabled: !proactive.enabled }),
             "proactive",
@@ -3573,7 +4102,7 @@ function BackgroundSection() {
             <Fragment>
               {detailRow(
                 "proactive-interval",
-                t("多久看一次"),
+                t("巡查间隔"),
                 <Select
                   value={String(proactive.intervalMinutes)}
                   onChange={(value) => saveProactive({ intervalMinutes: Number(value) })}
@@ -3587,7 +4116,7 @@ function BackgroundSection() {
               )}
               {detailRow(
                 "proactive-limit",
-                t("每天最多找我几次"),
+                t("每日主动联系上限"),
                 <Select
                   value={String(proactive.dailyLimit)}
                   onChange={(value) => saveProactive({ dailyLimit: Number(value) })}
@@ -3602,7 +4131,7 @@ function BackgroundSection() {
               )}
               {detailRow(
                 "proactive-actions",
-                t("每天主动做"),
+                t("每日主动任务上限"),
                 <Select value={String(proactive.actionLimit ?? 2)}
                   onChange={(value) => saveProactive({ actionLimit: Number(value) })}
                   options={[{ value: "0", label: t("关闭") }, { value: "1", label: "1" }, { value: "2", label: "2" }, { value: "4", label: "4" }]} />,
@@ -3622,7 +4151,7 @@ function BackgroundSection() {
           {featureRow(
             "follow-up",
             t("推荐提问"),
-            t("每轮结束后想几句你可能接着说的事，显示在输入框上方。每轮结束调用一次，用推荐提问模型。"),
+            t("每轮结束后生成几条可能的后续提问，显示在输入框上方。每轮调用一次推荐提问模型。"),
             background.followUp,
             () => saveBackground({ followUp: !background.followUp }),
             "follow-up",
@@ -3630,7 +4159,7 @@ function BackgroundSection() {
           {featureRow(
             "home",
             t("首页推荐"),
-            t("从手上的事里想出几句推荐，显示在首页输入框下面。材料变了才调用模型。"),
+            t("根据进行中的事项生成推荐提问，显示在首页输入框下方。仅在内容变化时调用模型。"),
             background.homeSuggestions,
             () => saveBackground({ homeSuggestions: !background.homeSuggestions }),
             "home",
@@ -3638,7 +4167,7 @@ function BackgroundSection() {
           {featureRow(
             "sediment",
             t("任务结束提示沉淀技能"),
-            t("任务做完时在结果里提醒助手回顾、把值得的做法存成技能。关掉后不再提醒，仍可在任务详情里手动回顾。"),
+            t("任务完成时在结果中提醒助手回顾，并将有价值的做法保存为技能。关闭后不再提醒，仍可在任务详情中手动回顾。"),
             background.sedimentHint,
             () => saveBackground({ sedimentHint: !background.sedimentHint }),
           )}
@@ -3661,14 +4190,14 @@ function BackgroundSection() {
           {featureRow(
             "avatar-auto",
             t("头像自动生成"),
-            t("助手挑的头像在当前这一套里还没有图时，自动画一张。走图像生成接口，按张计费。"),
+            t("助手选择的头像在当前这套中尚无图片时，自动绘制一张。通过图像生成接口调用，按张计费。"),
             avatarAuto,
             () => void feedback.save({ general: { avatarAutoGenerate: !avatarAuto } }),
           )}
 
           <button type="button" className="hob-row" onClick={() => setSection("memory")}>
             <span className="rmain">
-              <span className="rname">{t("记忆自动记")}</span>
+              <span className="rname">{t("自动记忆")}</span>
               <span className="rprov">{t("助手把值得记的事写进长期记忆。记什么由记忆提供者决定；不记时在记忆设置里选「关闭」。")}</span>
             </span>
             <span className="hob-row-value">{t("记忆设置")}</span>
@@ -3784,7 +4313,7 @@ function PushSection() {
         <div className="lbl">{t("本机推送")}</div>
         {supported ? (
           <div className="ctl">
-            <span style={{ fontSize: 14 }}>{t("需要我回答或做完时通知我")}</span>
+            <span style={{ fontSize: "var(--fs-base)" }}>{t("需要我回答或做完时通知我")}</span>
             <span className="sp" />
             <button
               className={`tog${on ? "" : " off"}`}
@@ -3835,12 +4364,12 @@ function PushSection() {
         </div>
       </Group>
 
-      <Group>
+      {canHost(s.me) ? <Group>
         <div className="lbl">{t("推送服务联系邮箱（选填）")}</div>
-        <AutoField placeholder="name@example.com" value={s.settings.settings.push.email} onEdit={feedback.clear} onSave={(email) => feedback.save({ push: { email: email.trim() } })} />
+        <AutoField ariaLabel={t("推送服务联系邮箱（选填）")} type="email" autoComplete="email" placeholder="name@example.com" value={s.settings.settings.push.email} onEdit={feedback.clear} onSave={(email) => feedback.save({ push: { email: email.trim() } })} />
         <SaveFeedback message={feedback.message} />
         <div className="note">{t("推送服务使用此地址联系你；留空使用 Hob 的项目主页。")}</div>
-      </Group>
+      </Group> : null}
     </>
   );
 }
@@ -3941,12 +4470,13 @@ export function MemorySection() {
 
       <Group>
         <div className="lbl">{t("提供者")}</div>
-        <Seg
-          items={MEMORY_PROVIDER_PANELS.map((item) => ({ key: item.key, label: item.label() }))}
+        {/* 几个人共用的服务器上，外接记忆由管理员定；早先接好的接着用，只能换回本地 */}
+        {canHost(s?.me) || config.provider !== "local" ? <Seg
+          items={MEMORY_PROVIDER_PANELS.filter((item) => canHost(s?.me) || item.key === "local" || item.key === config.provider).map((item) => ({ key: item.key, label: item.label() }))}
           value={shown}
           onChange={(next) => void changeProvider(next)}
           disabled={busy}
-        />
+        /> : null}
         <div className="sline">{activeDesc.statusText(config)}</div>
         {activeDesc.renderStatusExtra?.(config, shown) ?? null}
         <SaveFeedback message={error ?? (saved ? t("已保存") : null)} />
@@ -3973,10 +4503,10 @@ export function MemorySection() {
   );
 }
 
-const IMAGE_SOURCE_KEYS: ImageSettings["source"][] = ["off", "openai"];
-function imageSourceLabel(source: ImageSettings["source"]): string {
-  return source === "off" ? t("关闭") : t("OpenAI 兼容接口");
-}
+type ServiceSource = ImageSettings["source"];
+/** 服务方提供着的时候没有「关闭」：要么用现成的，要么用自己的 */
+const serviceSources = (saved: ServiceSource): { key: ServiceSource; label: string }[] =>
+  [saved === "given" ? { key: "given", label: provided() } : { key: "off", label: t("关闭") }, { key: "openai", label: t("OpenAI 兼容接口") }];
 
 /** 默认尺寸：不指定就交给服务自己定。 */
 const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536", "512x512"];
@@ -4001,7 +4531,7 @@ function KnowledgeSection() {
     setModel(savedModel);
   }, [saved.source, savedBaseUrl, savedModel]);
   useEffect(() => { void loadEmbeddingKey().then((value) => setConfigured(value.keyConfigured)).catch((e: unknown) => setMessage({ ok: false, text: t("读取设置失败：{error}", { error: e instanceof Error ? e.message : String(e) }) })); }, [s.settingsTick]);
-  const form: EmbeddingSettings = source === "off" ? { source: "off" } : { source: "openai", baseUrl: normalizeBase(baseUrl), model: model.trim() };
+  const form: EmbeddingSettings = source !== "openai" ? { source: "off" } : { source: "openai", baseUrl: normalizeBase(baseUrl), model: model.trim() };
   const run = async (save: boolean) => {
     setBusy(true); setMessage(null);
     try {
@@ -4015,23 +4545,25 @@ function KnowledgeSection() {
     } catch (e) { setMessage({ ok: false, text: e instanceof Error ? e.message : String(e) }); }
     finally { setBusy(false); }
   };
+  if (!canUseOwnKeys(s.me)) return <><PageHead title={t("知识库")} desc={t("助手按含义查找知识库中的内容。")} />{saved.source === "given" ? <Group><GivenRow /></Group> : null}</>;
   return <>
     <PageHead title={t("知识库")} desc={t("配置向量模型，关闭时只按关键词查找。")} />
-    <Group><div className="lbl">{t("向量模型")}</div><Seg items={IMAGE_SOURCE_KEYS.map((key) => ({ key, label: imageSourceLabel(key) }))} value={source} onChange={(next) => { setSource(next); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} disabled={busy} /></Group>
+    <Group><div className="lbl">{t("向量模型")}</div><Seg items={serviceSources(saved.source)} value={source} onChange={(next) => { setSource(next); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} disabled={busy} /></Group>
     {source === "openai" ? <Group><div className="formcard">
-      <div className="lbl">{t("服务地址")}</div><div className="field"><input aria-label={t("服务地址")} value={baseUrl} onChange={(e) => { setBaseUrl(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} disabled={busy} placeholder="http://127.0.0.1:8080/v1" /></div>
+      <div className="lbl">{t("服务地址")}</div><div className="field"><input inputMode="url" autoComplete="url" spellCheck={false} aria-label={t("服务地址")} value={baseUrl} onChange={(e) => { setBaseUrl(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} disabled={busy} placeholder="http://127.0.0.1:8080/v1" /></div>
       <div className="lbl">{t("模型名称")}</div><div className="field"><input aria-label={t("模型名称")} value={model} onChange={(e) => { setModel(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} disabled={busy} /></div>
       <div className="lbl">{t("API Key")}</div><div className="field"><input aria-label="API Key" type="password" value={apiKey} onChange={(e) => { setApiKey(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} disabled={busy} placeholder={configured ? t("已保存，留空不变") : t("请输入 API Key")} /></div>
       <SaveRow saved={message?.text === t("已保存")} error={null} lead={<>
         <button className="hob-btn" disabled={busy} onClick={() => void run(false)}>{t("测试连接")}</button>
         {message && message.text !== t("已保存") ? <span className={message.ok ? "okline" : "badline"} role="status">{message.text}</span> : null}
       </>}><button className="hob-btn hob-btn-primary" disabled={busy} onClick={() => void run(true)}>{t("保存")}</button></SaveRow>
-    </div><div className="note">{t("建索引和查询时，文件内容和问题会发给这个接口。")}</div></Group> : <SaveRow saved={message?.text === t("已保存")} error={message?.ok === false ? message.text : null}><button className="hob-btn hob-btn-primary" disabled={busy} onClick={() => void run(true)}>{t("保存")}</button></SaveRow>}
+    </div><div className="note">{t("建立索引和查询时，文件内容和问题将发送至此接口。")}</div></Group> : source === "given" ? <div className="note">{t("无需配置即可使用。如需使用自己的服务，请选择「OpenAI 兼容接口」。")}</div> : <SaveRow saved={message?.text === t("已保存")} error={message?.ok === false ? message.text : null}><button className="hob-btn hob-btn-primary" disabled={busy} onClick={() => void run(true)}>{t("保存")}</button></SaveRow>}
   </>;
 }
 
 function ImageSection() {
   const s = useApp();
+  const fieldIds = useId();
   const saved = s.settings.settings.image;
   const [source, setSource] = useState<ImageSettings["source"]>(saved.source);
   const [baseUrl, setBaseUrl] = useState(saved.source === "openai" ? saved.baseUrl : "");
@@ -4073,7 +4605,7 @@ function ImageSection() {
           model: model.trim(),
           ...(size ? { size } : {}),
         }
-      : { source: "off" };
+      : { source };
   const dirty = JSON.stringify(form) !== JSON.stringify(saved) || apiKey.trim() !== "";
   const fingerprint = JSON.stringify({ form, apiKey: apiKey.trim() });
   useEffect(() => {
@@ -4132,28 +4664,30 @@ function ImageSection() {
     setSavedNote(true);
   };
 
+  if (!canUseOwnKeys(s.me)) return <><PageHead title={t("图像生成")} desc={t("开启了图像生成能力的助手可以在任务中生成图片。")} />{saved.source === "given" ? <Group><GivenRow /></Group> : null}</>;
   return (
     <>
       <PageHead
         title={t("图像生成")}
-        desc={t("选择图像生成方式：关闭，或使用 OpenAI 兼容接口。配置完成后，开启了图像生成能力的助手可以在任务中生成图片。")}
+        desc={saved.source === "given" ? t("开启了图像生成能力的助手可以在任务中生成图片。") : t("选择图像生成方式：关闭，或使用 OpenAI 兼容接口。配置完成后，开启了图像生成能力的助手可以在任务中生成图片。")}
       />
 
       <Group>
-        <div className="lbl">{t("生成方式")}</div>
+        <div className="lbl" id={`${fieldIds}-source`}>{t("生成方式")}</div>
         <Seg
-          items={IMAGE_SOURCE_KEYS.map((key) => ({ key, label: imageSourceLabel(key) }))}
+          items={serviceSources(saved.source)}
           value={source}
+          ariaLabelledBy={`${fieldIds}-source`}
           onChange={(key) => {
             setTest(null);
             setError(null);
             setSavedNote(false);
-            if (key === "off" && saved.source !== "off") {
+            if (key === "off" && saved.source === "openai") {
               setBusy(true);
               void saveImage({ source: "off" }).then((result) => {
                 setBusy(false);
                 if (!result.ok) { setError(result.error); return; }
-                setSource("off");
+                // 选到「关闭」还是服务方提供的，看存完以后的设置
                 setApiKey("");
                 setSavedNote(true);
               });
@@ -4166,18 +4700,23 @@ function ImageSection() {
       {source === "openai" ? (
         <Group>
           <div className="formcard">
-          <div className="lbl">{t("服务地址")}</div>
+          <label className="lbl" htmlFor={`${fieldIds}-base-url`}>{t("服务地址")}</label>
           <div className="field">
             <input
+              id={`${fieldIds}-base-url`}
+              inputMode="url"
+              autoComplete="url"
+              spellCheck={false}
               value={baseUrl}
               placeholder="http://127.0.0.1:8080/v1"
               onChange={(e) => { setBaseUrl(e.target.value); setError(null); }}
               disabled={busy}
             />
           </div>
-          <div className="lbl">{t("模型名称")}</div>
+          <label className="lbl" htmlFor={`${fieldIds}-model`}>{t("模型名称")}</label>
           <div className="field">
             <input
+              id={`${fieldIds}-model`}
               value={model}
               placeholder="gpt-image-1"
               onChange={(e) => { setModel(e.target.value); setError(null); }}
@@ -4186,19 +4725,21 @@ function ImageSection() {
           </div>
           <div className="lbl">{t("默认尺寸")}</div>
           <div className="ctl">
-            <Select className="grow" value={size} onChange={(v) => { setSize(v); setError(null); }} disabled={busy} options={[{ value: "", label: t("不指定，使用接口默认值") }, ...IMAGE_SIZES.map((item) => ({ value: item, label: item }))]} />
+            <Select className="grow" aria-label={t("默认尺寸")} value={size} onChange={(v) => { setSize(v); setError(null); }} disabled={busy} options={[{ value: "", label: t("不指定，使用接口默认值") }, ...IMAGE_SIZES.map((item) => ({ value: item, label: item }))]} />
           </div>
-          <div className="lbl">{t("API Key")}</div>
+          <label className="lbl" htmlFor={`${fieldIds}-api-key`}>{t("API Key")}</label>
           <div className="field">
             <input
+              id={`${fieldIds}-api-key`}
               type="password"
               value={apiKey}
               placeholder={keyConfigured ? t("已保存，留空不变") : "sk-…"}
+              aria-describedby={`${fieldIds}-key-note`}
               onChange={(e) => { setApiKey(e.target.value); setError(null); }}
               disabled={busy}
             />
           </div>
-          <div className="note">
+          <div className="note" id={`${fieldIds}-key-note`}>
             {t("API Key 只保存在本机，保存后不再显示。保存前会生成测试图片，可能产生费用。")}
           </div>
           {test ? (
@@ -4237,7 +4778,10 @@ function ImageSection() {
       </SaveRow>
           </div>
         </Group>
-      ) : <SaveFeedback message={error ?? (savedNote ? t("已保存") : null)} />}
+      ) : <>
+        {source === "given" ? <div className="note">{t("无需配置即可使用。如需使用自己的服务，请选择「OpenAI 兼容接口」。")}</div> : null}
+        <SaveFeedback message={error ?? (savedNote ? t("已保存") : null)} />
+      </>}
     </>
   );
 }
@@ -4326,7 +4870,9 @@ export function SkillsSection() {
       <PageHead
         title={t("技能")}
         desc={
-          showLoreSkills
+          !showLoreSkills && !canHost(getState().me)
+            ? t("所有助手均可使用以下技能，任务按需读取。助手也可修改这些技能。")
+            : showLoreSkills
             ? t("这里的技能所有助手都能用，任务按需读取。助手也能改 Hob 的技能；Lore 和本机目录里的只读，去原处改。同名时 Hob 的技能优先，其次是 Lore，最后是本机目录。")
             : t("这里的技能所有助手都能用，任务按需读取。助手也能改 Hob 的技能；本机目录里的只读，去原处改。同名时 Hob 的技能优先，其次是本机目录。")
         }
@@ -4334,11 +4880,11 @@ export function SkillsSection() {
       <Group>
         <div className="lbl">{t("Hob 的技能")}</div>
         <div className="group-card settings-card">
-          {rows(hob, t("还没有技能"))}
-          <button className="maddrow" onClick={() => openSub({ kind: "importSkills", title: t("导入技能") })}>
+          {rows(hob, t("暂无技能"))}
+          {canHost(getState().me) ? <button className="maddrow" onClick={() => openSub({ kind: "importSkills", title: t("导入技能") })}>
             <Icon name="plus" size={16} />
             {t("从其他工具导入")}
-          </button>
+          </button> : null}
         </div>
         {notice ? <div className="okline">{notice}</div> : null}
       </Group>
@@ -4350,10 +4896,10 @@ export function SkillsSection() {
             : <div className="group-card settings-card">{rows(view.skills.filter((x) => x.source === "lore"), t("Lore 中没有技能"))}</div>}
         </Group>
       ) : null}
-      <Group>
+      {canHost(getState().me) ? <Group>
         <div className="lbl">{t("本机技能")} <span className="lbl-aside">~/.agents/skills</span></div>
         <div className="group-card settings-card">{rows(view.skills.filter((x) => x.source === "common"), t("目录中没有技能"))}</div>
-      </Group>
+      </Group> : null}
       {error ? <div className="badline" role="alert">{error}</div> : null}
     </>
   );
@@ -4504,7 +5050,7 @@ function searchDesc(name: SearchProviderName): string {
     case "ollama": return t("Ollama 的网页搜索");
     case "openai": return t("使用 OpenAI Responses API 原生联网搜索，可复用已有 OpenAI 服务商");
     case "deepseek": return t("使用 DeepSeek 原生网页搜索与网页抓取（Markdown）");
-    case "webrouter": return t("免 API Key 的网页搜索，需要本机装有 uv；查询先发给 Nimble，失败时换下一个免 Key 后端");
+    case "webrouter": return hasAccount(getState().me) ? t("免 API Key 的网页搜索；查询先发给 Nimble，失败时换下一个免 Key 后端") : t("免 API Key 的网页搜索，需要本机装有 uv；查询先发给 Nimble，失败时换下一个免 Key 后端");
   }
 }
 
@@ -4543,6 +5089,12 @@ function SearchSection() {
     finally { setBusy(false); }
   };
   const enabled = providers.filter((p) => p.enabled);
+  const given = view?.given;
+  const givenDesc = given && [
+    enabled.length ? t("以上服务商均不可用时使用") : t("无需配置即可使用"),
+    given.used === undefined ? "" : given.perDay === undefined ? t("今日已用 {used} 次", { used: given.used }) : t("今日已用 {used} 次，每日上限 {max} 次", { used: given.used, max: given.perDay }),
+  ].filter(Boolean).join(t("，"));
+  const givenRow = given ? <GivenRow desc={givenDesc} /> : null;
   const move = (name: SearchProviderName, delta: number) => {
     const order = enabled.map((p) => p.name);
     const index = order.indexOf(name);
@@ -4577,6 +5129,7 @@ function SearchSection() {
     if (SEARCH_INFO[p.name].keyless) return t("无需 Key");
     return configured(p.name) ? t("已配置 Key") : p.baseUrl ? t("已填服务地址") : t("未配置");
   };
+  if (!canUseOwnKeys(s.me)) return <><PageHead title={t("联网搜索")} desc={t("助手和任务通过此服务搜索网页、读取正文。")} />{givenRow ? <Group>{givenRow}</Group> : null}{notice ? <div className="badline">{notice}</div> : null}</>;
   return (
     <>
       <PageHead title={t("联网搜索")} desc={t("助手和任务通过这里的服务商搜索网页、读取正文。可以启用多个，按顺序使用，前一个失败时自动换下一个。")} />
@@ -4595,8 +5148,10 @@ function SearchSection() {
                 <button className="hob-icon-btn rmove" title={t("下移")} disabled={busy || index === enabled.length - 1} onClick={() => move(p.name, 1)}><Icon name="down" size={15} /></button>
               </div>
             ))}
+            {given ? <GivenItem desc={givenDesc} order={enabled.length + 1} /> : null}
           </div>
-        ) : <div className="note">{t("尚未启用服务商，助手和任务暂时不能联网搜索。")}</div>}
+        ) : givenRow ?? (view ? <div className="note">{t("尚未启用服务商，助手和任务暂时无法联网搜索。")}</div> : null)}
+        {given ? <div className="note">{enabled.length ? t("优先使用自己的服务商。停用自己的服务商后，将仅使用内置的联网搜索。") : t("如需使用自己的服务商，请在下方启用任意一项。启用后优先使用自己的服务商。")}</div> : null}
         {notice ? <div className="badline">{notice}</div> : null}
       </Group>
       <Group>
@@ -4719,7 +5274,7 @@ function OpenAISearchDetail({
       <PageHead title="OpenAI" desc={searchDesc("openai")} />
       <Group>
         <div className="ctl">
-          <span style={{ fontSize: 14 }}>{t("启用")}</span>
+          <span style={{ fontSize: "var(--fs-base)" }}>{t("启用")}</span>
           <span className="sp" />
           <button
             className={`tog${provider.enabled ? "" : " off"}`}
@@ -4842,7 +5397,7 @@ function SearchProviderDetail({ provider, configured, busy, save }: { provider: 
       <PageHead title={info.label} desc={searchDesc(provider.name)} />
       <Group>
         <div className="ctl">
-          <span style={{ fontSize: 14 }}>{t("启用")}</span>
+          <span style={{ fontSize: "var(--fs-base)" }}>{t("启用")}</span>
           <span className="sp" />
           <button className={`tog${provider.enabled ? "" : " off"}`} aria-label={t("{name}启用", { name: info.label })} aria-pressed={provider.enabled}
             disabled={busy || (!provider.enabled && !ready)} onClick={() => void apply({ ...provider, enabled: !provider.enabled })} />
@@ -4854,7 +5409,7 @@ function SearchProviderDetail({ provider, configured, busy, save }: { provider: 
           {info.url ? (
             <>
               <div className="lbl">{t("服务地址")}</div>
-              <div className="field"><input value={url} onChange={(e) => { setUrl(e.target.value); setTest(null); setError(null); }} placeholder="http://127.0.0.1:8888" disabled={busy} /></div>
+              <div className="field"><input inputMode="url" autoComplete="url" spellCheck={false} value={url} onChange={(e) => { setUrl(e.target.value); setTest(null); setError(null); }} placeholder="http://127.0.0.1:8888" disabled={busy} /></div>
             </>
           ) : null}
           {info.keyless ? <div className="note">{t("不需要 API Key。")}</div> : (
@@ -4889,7 +5444,7 @@ export function AboutView({ about }: { about: AboutInfo | null }) {
   const update = about.update;
   return (
     <>
-      <PageHead title={t("关于")} desc={t("Hob 的版本与数据目录。")} />
+      <PageHead title={t("关于")} desc={about.home ? t("Hob 的版本与数据目录。") : t("Hob 的版本。")} />
       <div className="kvcard">
         <div className="kvrow">
           <span className="k">{t("Hob 版本")}</span>
@@ -4921,10 +5476,10 @@ export function AboutView({ about }: { about: AboutInfo | null }) {
             </span>
           </div>
         ) : null}
-        <div className="kvrow">
+        {about.home ? <div className="kvrow">
           <span className="k">{t("数据目录")}</span>
           <span className="v">{about.home}</span>
-        </div>
+        </div> : null}
         <LinkRow icon="github" label="GitHub" value="FFatTiger/hob" href={REPO_URL} />
       </div>
     </>
@@ -4937,6 +5492,6 @@ function AboutSection() {
   useEffect(() => {
     void loadAbout().then(setAbout);
   }, []);
-  const current = about ? { ...about, ...(s.update ? { update: s.update } : {}) } : null;
+  const current = about ? { ...about, ...(s.update ? { update: s.update } : {}), ...(canHost(s.me) ? {} : { home: "" }) } : null;
   return <AboutView about={current} />;
 }

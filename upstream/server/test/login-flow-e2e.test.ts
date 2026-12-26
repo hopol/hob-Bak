@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ import { passkeySessions } from "../src/passkey.ts";
 import { call, makeHob, text, waitFor, type TestHob } from "./helpers.ts";
 import { startFakeDesktopd } from "./fixtures/fake-desktopd.mjs";
 import { startFakeSites } from "./fixtures/fake-sites.mjs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "./stored-files.ts";
 
 const chromePath = process.env.HOB_TEST_CHROME ?? [
   "/usr/bin/google-chrome",
@@ -566,11 +567,13 @@ describeE2E("第一阶段纯代码登录推进、回查与原任务恢复端到�
     expect(blankAppr.login?.flow?.phase).toBe("submitted");
     expect([blankEvent, blankAppr.login?.fillLogin?.result ?? ""].join(" ")).not.toMatch(FORBIDDEN_SUCCESS_RE);
 
-    // 4. 死按钮（无进展）：只点一次，绝不死循环重试
+    // 4. 未写 method 的 SPA 死按钮表单：只允许安全填写（autoSubmit: false），绝不自动提交或触发点击
     clearLoginScreenCache(hob.runtime, "hob");
     await goto("http://auth-flow.example.test/login-dead");
     await login({ site: "auth-flow.example.test" });
-    expect(pending()).toHaveLength(0);
+    expect(pending().at(-1)?.login?.fillLogin?.scope).toEqual({ methods: ["password", "totp"], autoSubmit: false });
+    const { approval: deadAppr } = await approve({ key: "B" });
+    expect(deadAppr.login?.flow).toMatchObject({ phase: "needs_assistant", reason: "filled_only" });
     expect(await page.evaluate(() => (window as unknown as { __deadClicks: number }).__deadClicks)).toBe(0);
     expectNoSecrets();
   }, 90_000);

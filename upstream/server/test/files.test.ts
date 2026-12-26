@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { resizeImage } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
@@ -24,6 +24,32 @@ async function appWithCookie(runtime: HobRuntime, home: string) {
   const app = createApp(runtime, { home });
   return { app, cookie: await signIn(app) };
 }
+
+describe("GET /api/files 发大文件", () => {
+  it("边读边发，不整个读进内存；长度照实说，truncate=1 只给前 1 MB，空文件也行", async () => {
+    const hob = makeHob();
+    try {
+      const { app, cookie } = await appWithCookie(hob.runtime, hob.home);
+      const work = join(hob.home, "assistants", "hob", "jobs", "t-aaaa", "work");
+      mkdirSync(work, { recursive: true });
+      const get = (name: string, more = "") => app.request(`/api/files?path=${encodeURIComponent(join(work, name))}${more}`, { headers: { cookie } });
+      writeFileSync(join(work, "订单.txt"), "第一行\n");
+      truncateSync(join(work, "订单.txt"), 1900 * 1024 * 1024);
+      const before = process.memoryUsage().arrayBuffers;
+      const response = await get("订单.txt");
+      expect(response.headers.get("content-length")).toBe(String(1900 * 1024 * 1024));
+      const reader = response.body!.getReader();
+      expect(Buffer.from((await reader.read()).value!).toString("utf8")).toContain("第一行");
+      expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(50 * 1024 * 1024);
+      await reader.cancel();
+      writeFileSync(join(work, "记录.txt"), "a".repeat(3 * 1024 * 1024));
+      expect((await (await get("记录.txt", "&truncate=1")).arrayBuffer()).byteLength).toBe(1024 * 1024);
+      expect((await (await get("记录.txt")).arrayBuffer()).byteLength).toBe(3 * 1024 * 1024);
+      writeFileSync(join(work, "空.txt"), "");
+      expect(await (await get("空.txt")).text()).toBe("");
+    } finally { hob.close(); }
+  });
+});
 
 describe("GET /api/files 的安全规则", () => {
   it("符号链接指出 HOB_HOME 的 → 403，目录里的正常文件照常", async () => {
@@ -73,6 +99,26 @@ describe("GET /api/files 的安全规则", () => {
         const meta = await app.request(`/api/files/meta?path=${encodeURIComponent(join(hob.home, rel))}`, { headers: { cookie } });
         expect(meta.status, rel).toBe(403);
       }
+    } finally {
+      hob.close();
+    }
+  });
+
+  it("历史 files/pages/*.html 仍可只读预览并标记 page: true，带隔离 CSP", async () => {
+    const hob = makeHob();
+    try {
+      const { app, cookie } = await appWithCookie(hob.runtime, hob.home);
+      const legacyPage = join(hob.home, "assistants", "hob", "files", "pages", "22222222-2222-2222-2222-222222222222.html");
+      mkdirSync(dirname(legacyPage), { recursive: true });
+      writeFileSync(legacyPage, "<!doctype html><html><body><h1>历史页面</h1></body></html>");
+      const meta = await app.request(`/api/files/meta?path=${encodeURIComponent(legacyPage)}`, { headers: { cookie } });
+      expect(meta.status).toBe(200);
+      expect((await meta.json()) as { kind?: string; page?: boolean }).toMatchObject({ kind: "html", page: true });
+      const response = await app.request(`/api/files?path=${encodeURIComponent(legacyPage)}&inline=1`, { headers: { cookie } });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-security-policy")).toBe("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox");
+      expect(response.headers.get("content-disposition")).toMatch(/^inline;/);
+      expect(await response.text()).toContain("<h1>历史页面</h1>");
     } finally {
       hob.close();
     }

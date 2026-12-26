@@ -112,14 +112,15 @@ describe.skipIf(!CHROME)("极简云桌面「保持运行」对照版（真实浏
       expect(await page.locator(".desktop-keep-tag").count()).toBe(1);
       await page.keyboard.press("Escape");
 
-      // 切到临时屏「文档站核查」：不允许开启保持运行，「更多」菜单只有「关闭临时屏」
+      // 切到临时屏「文档站核查」：不允许开启保持运行，「更多」菜单有「转为长期屏幕」与「关闭临时屏」
       await page.locator(".desktop-bar button.desktop-open").click();
       await page.locator(".select-popup button", { hasText: "文档站核查" }).click();
       expect(await page.locator(".desktop-keep-tag").count()).toBe(0);
       await page.locator(".desktop-more-btn").click();
       await page.waitForSelector("#desktop-more-menu");
       expect(await page.locator('#desktop-more-menu button[role="menuitemcheckbox"]').count()).toBe(0);
-      expect(await page.locator("#desktop-more-menu .amenu-sep").count()).toBe(0);
+      expect(await page.locator("#desktop-more-menu .amenu-sep").count()).toBe(1);
+      expect(await page.locator('#desktop-more-menu button[role="menuitem"]', { hasText: "转为长期屏幕" }).count()).toBe(1);
       expect(await page.locator('#desktop-more-menu button[role="menuitem"]', { hasText: "关闭临时屏" }).count()).toBe(1);
 
       // 删除确认语义原样保留
@@ -315,7 +316,7 @@ describe.skipIf(!CHROME)("极简云桌面「保持运行」对照版（真实浏
         const tabLabel = locale === "en" ? "Staging Console" : "项目演示后台";
         await mobilePage.locator(".now-screen-tab", { hasText: tabLabel }).click();
         const fullLabel = locale === "en" ? "View cloud desktop full screen" : "全屏查看云桌面";
-        await mobilePage.locator(`.now-desk button[aria-label="${fullLabel}"]`).click();
+        await mobilePage.locator(`.now-desk .now-btn[aria-label="${fullLabel}"]`).click();
         await mobilePage.waitForSelector(".desktop-overlay .desktop-more-btn");
 
         const layout = await mobilePage.locator(".desktop-overlay").evaluate((root) => {

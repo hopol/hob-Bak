@@ -1,7 +1,6 @@
 import { strict as assert } from "node:assert";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -21,6 +20,7 @@ import { saveTotpFromPage } from "../src/totp-setup.ts";
 import { URI_MATCH_BASE_DOMAIN, URI_MATCH_EXACT, URI_MATCH_HOST, URI_MATCH_NEVER, URI_MATCH_REGEX, URI_MATCH_STARTS_WITH } from "../src/uri-match.ts";
 import { registerAddPasskeyTool, registerFillNewPasswordTool, registerLoginTool, registerSave2faTool } from "../src/worker-tools.ts";
 import { makeHob, waitFor } from "./helpers.ts";
+import { readFileSync } from "./stored-files.ts";
 
 /** 一把 P-256 私钥（PKCS#8，base64）：测试里当通行密钥的 keyValue。 */
 const PKCS8 = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "der", type: "pkcs8" }).toString("base64");
@@ -36,7 +36,7 @@ function fakeLoginDom(url:()=>string, mode:string, fill:(index:number,value:stri
     evaluate:async(fn:Function,arg?:any)=>{
       if(fn.toString().includes("innerText")) return "";
       if(arg?.kind) {fill(arg.index,arg.value);return true;}
-      return fields.length?[{ref:"form",fields,submitters:[{ref:"btn",safe:true}],safe:true,signature:"signature"}]:[];
+      return fields.length?[{ref:"form",hasForm:true,nativeSubmitSafe:true,unsafe:false,fields,submitters:[{ref:"btn",safe:true,explicitUnsafe:false}],signature:"signature"}]:[];
     },
   };
   return page;
@@ -415,7 +415,7 @@ describe("login safety boundaries", () => {
 
 describe("验证码页：存了两步验证密钥、插件开了代填才由 Hob 算出验证码填，其余请用户自己填并说明原因", () => {
   const TOTP = "JBSWY3DPEHPK3PXP";
-  const otpPage = (url: string): PageInfo => ({ url, pageUrl: url, host: new URL(url).hostname, port: "", frameUrl: url, frameOrdinal: 0, inputs: [], otpIndex: 0 });
+  const otpPage = (url: string): PageInfo => ({ url, pageUrl: url, host: new URL(url).hostname, port: "", frameUrl: url, frameOrdinal: 0, inputs: [], otpIndex: 0, submitMode: "native" });
   const logins = [
     { id: "bank", name: "Example 银行", username: "lin@example.com", uris: ["https://bank.example.org/"], hasTotp: true },
     { id: "bank-no-totp", name: "Example 银行（没存密钥）", username: "lin2@example.com", uris: ["https://bank.example.org/"], hasTotp: false },
@@ -988,6 +988,8 @@ describe("多屏幕登录解耦与隔离（票 427）", () => {
       const candidate = { provider: "vault", providerName: "测试密码库", id: "v-router", name: "Example 论坛", username: "lin@example.com", uris: ["https://forum.example.net/"] };
       const origPlugins = hob.runtime.plugins;
       (hob.runtime as any).plugins = {
+        store: origPlugins.store, // 没有这两样会话打不开，卡片放不进对话
+        hooks: origPlugins.hooks,
         hasCredentialProvider: () => true,
         hasPasswordGenerator: () => true,
         displayName: () => "测试密码库",
@@ -1011,20 +1013,23 @@ describe("多屏幕登录解耦与隔离（票 427）", () => {
         expect(loginAppr.login?.screenId).toBe(sessionEp.id);
         expect(desktopScreenUsers(hob.runtime)).toEqual({ [sessionEp.id]: [{ assistantId: "hob", place: {} }] });
 
-        await addPasskeyTool.execute("c2", { site: "forum.example.net" });
-        const pkAppr = hob.runtime.store.approvals().find((a) => a.login?.fillLogin?.passkey?.register)!;
-        expect(pkAppr.login?.screenId).toBe(sessionEp.id);
-
-        await newPwTool.execute("c3", { username: "lin@example.com" });
-        const npAppr = hob.runtime.store.approvals().find((a) => a.login?.fillNewPassword)!;
-        expect(npAppr.login?.screenId).toBe(sessionEp.id);
-
-        // 审批完成后会话临时屏仍存活，不擅自销毁
+        // 审批完成后会话临时屏仍存活，不擅自销毁（先答复再发后续审批，避免同会话新审批覆盖旧审批）
         const answered = await answerApproval(hob.runtime, loginAppr.id, { key: "B" });
         expect(answered.status).toBe(200);
         expect(hob.runtime.desktopScreens.resolve(sessionEp.id)).toBeDefined();
         expect(filledSecretsFor(hob.runtime, sessionEp.id)).toContain("RouterSecret#427");
         expect(filledSecretsFor(hob.runtime, "hob")).toEqual([]);
+
+        await addPasskeyTool.execute("c2", { site: "forum.example.net" });
+        const pkAppr = hob.runtime.store.approvals().find((a) => a.login?.fillLogin?.passkey?.register)!;
+        expect(pkAppr.login?.screenId).toBe(sessionEp.id);
+        expect(pkAppr.status).toBe("pending");
+
+        await newPwTool.execute("c3", { username: "lin@example.com" });
+        const npAppr = hob.runtime.store.approvals().find((a) => a.login?.fillNewPassword)!;
+        expect(npAppr.login?.screenId).toBe(sessionEp.id);
+        expect(hob.runtime.store.approval(pkAppr.id)?.status).toBe("expired");
+        expect(npAppr.status).toBe("pending");
 
         // Worker 工具动态读取活跃 DesktopToolSession.screenId（含 switchScreen 后），并传入 ownerJobId
         const workerEp = await hob.runtime.desktopScreens.createScreen({ assistantId: "hob", kind: "ephemeral", name: "任务屏1" });

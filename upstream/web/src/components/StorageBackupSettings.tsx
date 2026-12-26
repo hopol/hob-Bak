@@ -16,7 +16,7 @@ import {
   CLEANUP_JOB_MAX_GB_MAX,
   cleanupSettings,
 } from "../../../shared/cleanup.ts";
-import { t } from "../../../shared/i18n.ts";
+import { currentLocale, t } from "../../../shared/i18n.ts";
 import type {
   BackupArchiveInfo,
   BackupCategory,
@@ -31,6 +31,7 @@ import type {
   StorageCategoryKey,
   StorageStats,
 } from "../../../shared/types.ts";
+import { canHost } from "../account.ts";
 import { Icon } from "../icons.tsx";
 import {
   cancelBackupRestore,
@@ -52,6 +53,7 @@ import {
   useApp,
 } from "../store.ts";
 import { fmtBytes, fmtWhen } from "../util.ts";
+import { DialogShell } from "./DialogShell.tsx";
 import { SaveMessage, useSaveMessage } from "./SaveMessage.tsx";
 import { Group, PageHead, SaveRow, Seg } from "./SettingsParts.tsx";
 
@@ -77,6 +79,7 @@ function categoryLabel(key: StorageCategoryKey): string {
     case "settings": return t("设置和密钥");
     case "assistantWork": return t("助手工作目录");
     case "jobWork": return t("任务工作目录");
+    case "desktop": return t("云桌面");
     case "cache": return t("缓存");
     case "backups": return t("迁移留下的旧备份");
     case "other": return t("其他");
@@ -219,7 +222,7 @@ function backupSummaryText(view: BackupView): string {
   if (view.status.lastSuccessAt) {
     parts.push(t("上次成功 {when}", { when: fmtAgo(view.status.lastSuccessAt) }));
   } else {
-    parts.push(t("还没有备份记录"));
+    parts.push(t("暂无备份记录"));
   }
   if (view.status.nextRunAt) {
     parts.push(t("下次 {when}", { when: fmtWhen(view.status.nextRunAt) }));
@@ -299,6 +302,7 @@ export function StorageBackupSettingsSection() {
   const cleanup = cleanupSettings(s.settings.settings);
   const [cleanupSaveMessage, setCleanupSaveMessage] = useSaveMessage();
   const cleanupRequest = useRef(0);
+  const [confirmCleanupOpen, setConfirmCleanupOpen] = useState(false);
 
   const [view, setView] = useState<BackupView | null>(null);
   const [draft, setDraft] = useState<BackupSettings>(DEFAULT_BACKUP_SETTINGS);
@@ -357,7 +361,10 @@ export function StorageBackupSettingsSection() {
     void loadStorage();
   }, []);
 
+  // 几个人共用的服务器由管理员统一备份，磁盘也是大家的
+  const host = canHost(s.me);
   useEffect(() => {
+    if (!host) return;
     let live = true;
     void loadBackup()
       .then((v) => {
@@ -1267,7 +1274,7 @@ export function StorageBackupSettingsSection() {
       </div>
 
       {/* 4. 备份哪些 */}
-      <div className="lbl">{t("备份哪些")}</div>
+      <div className="lbl">{t("备份内容")}</div>
       <div className="plist sb-scope-list">
         {BACKUP_SCOPE_ITEMS.map((key) => {
           const checked = isBackupCategory(key)
@@ -1338,7 +1345,7 @@ export function StorageBackupSettingsSection() {
       {!targetReady ? (
         <>
           <div className="note">
-            {t("还没有设置备份目标。")}
+            {t("尚未设置备份目标。")}
           </div>
           <div className="ctl" style={{ marginTop: "10px" }}>
             <button type="button" className="hob-btn" onClick={openBackupForm}>
@@ -1469,7 +1476,7 @@ export function StorageBackupSettingsSection() {
 
   return (
     <>
-      <PageHead title={t("存储与备份")} />
+      <PageHead title={host ? t("存储与备份") : t("存储")} />
 
       {storageError ? <div className="badline" role="status">{storageError}</div> : null}
       {loadError ? <div className="badline" role="status">{t("读取备份设置失败：{error}", { error: loadError })}</div> : null}
@@ -1482,6 +1489,8 @@ export function StorageBackupSettingsSection() {
             <div className="storage-summary-main">
               {!stats ? (
                 <div className="note">{t("正在后台统计存储占用…")}</div>
+              ) : !host ? (
+                <div className="storage-disk-title"><span>{t("共占用 {size}", { size: fmtBytes(usageRows.reduce((sum, row) => sum + row.bytes, 0)) })}</span></div>
               ) : stats.diskError ? (
                 <>
                   <div className="badline">{t("无法读取磁盘容量：{error}", { error: stats.diskError })}</div>
@@ -1525,7 +1534,7 @@ export function StorageBackupSettingsSection() {
       </Group>
 
       {/* 2. 备份 */}
-      <Group>
+      {host ? <Group>
         <div ref={backupSectionRef} className="lbl">{t("备份")}</div>
 
         {view?.pendingRestore ? (
@@ -1647,7 +1656,7 @@ export function StorageBackupSettingsSection() {
             {restoreOpen ? renderRestorePanel() : null}
           </>
         )}
-      </Group>
+      </Group> : null}
 
       {/* 3. 自动清理 */}
       <Group>
@@ -1796,7 +1805,7 @@ export function StorageBackupSettingsSection() {
               type="button"
               className="hob-btn"
               disabled={cleaning}
-              onClick={() => void runStorageCleanup()}
+              onClick={() => setConfirmCleanupOpen(true)}
             >
               {cleaning ? t("正在清理…") : t("立即清理")}
             </button>
@@ -1820,6 +1829,49 @@ export function StorageBackupSettingsSection() {
           </div>
         ) : null}
       </Group>
+      {confirmCleanupOpen ? (
+        <DialogShell
+          label={t("确认立即清理")}
+          title={t("确认立即清理")}
+          className="sb-cleanup-dialog"
+          onClose={() => setConfirmCleanupOpen(false)}
+          onSubmit={(event) => {
+            event.preventDefault();
+            setConfirmCleanupOpen(false);
+            void runStorageCleanup();
+          }}
+          actions={(
+            <>
+              <button type="button" className="hob-btn" onClick={() => setConfirmCleanupOpen(false)}>
+                {t("取消")}
+              </button>
+              <button type="submit" className="hob-btn hob-btn-danger">
+                {t("确认清理")}
+              </button>
+            </>
+          )}
+        >
+          <div className="sb-cleanup-confirm-body">
+            <p>
+              {(() => {
+                const targets: string[] = [];
+                if (cleanup.jobWork) targets.push(t("任务工作目录中的到期或超额中间产物"));
+                if (cleanup.cache) targets.push(t("超过 30 天未使用的缓存或超额缓存"));
+                if (cleanup.migrationBackups) targets.push(t("迁移完成超过 30 天的旧备份"));
+                return targets.length
+                  ? t("将按当前规则立即清理：{targets}。", { targets: targets.join(currentLocale() === "en" ? ", " : "、") })
+                  : t("当前未勾选任何自动清理类别，本次不会删除文件。");
+              })()}
+            </p>
+            <p className="note">
+              {t("将保留：任务记录与报告、已登记的交付文件、设为保留工作目录的任务、进行中的任务、应用目录、助手工作目录、对话记录、知识库，以及近期或无标记的迁移备份。")}
+            </p>
+            <p className="note">
+              {t("删除后无法撤销，实际释放空间以清理完成结果为准。")}
+            </p>
+          </div>
+        </DialogShell>
+      ) : null}
     </>
   );
 }

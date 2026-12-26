@@ -12,11 +12,13 @@ import { SetNavHead } from "./SettingsParts.tsx";
 import { isPreviewImage } from "../image-group.ts";
 import { Icon, type IconName } from "../icons.tsx";
 import { readStoredKnowledgeView, storeKnowledgeView, type KnowledgeView } from "../knowledge-view.ts";
+import { canUseOwnKeys } from "../account.ts";
 import {
   closeKnowledge, createKnowledgeCollection, deleteKnowledgeCollection, deleteKnowledgeEntry,
   fileUrl, jumpToItem, loadKnowledge, openFilePreview, openJob, patchKnowledgeEntry,
   photoUrl, renameKnowledgeCollection, setKnowledgeFilter, uploadKnowledge, useApp, type State,
   patchAssistant, reindexKnowledge, openSettings, setSection, setNotice,
+  getState,
 } from "../store.ts";
 import { fmtBytes, fmtWhen } from "../util.ts";
 import { FilePreviewOverlay } from "./FilePreview.tsx";
@@ -220,26 +222,31 @@ export function KnowledgeViewToggle({ view, onChange }: { view: KnowledgeView; o
   );
 }
 
-function Filters({ knowledge, assistants, uploading, upload, view, onViewChange }: { knowledge: KnowledgeState; assistants: AssistantSummary[]; uploading: boolean; upload: (files: File[]) => void; view: KnowledgeView; onViewChange: (view: KnowledgeView) => void }) {
-  const [search, setSearch] = useState(knowledge.q);
-  const [composing, setComposing] = useState(false);
+function Filters({ knowledge, assistants, search, onSearchChange, onCompositionStart, onCompositionEnd, uploading, upload, view, onViewChange }: {
+  knowledge: KnowledgeState;
+  assistants: AssistantSummary[];
+  search: string;
+  onSearchChange: (next: string, composing: boolean) => void;
+  onCompositionStart: () => void;
+  onCompositionEnd: (next: string) => void;
+  uploading: boolean;
+  upload: (files: File[]) => void;
+  view: KnowledgeView;
+  onViewChange: (view: KnowledgeView) => void;
+}) {
   const input = useRef<HTMLInputElement>(null);
   const collection = knowledge.collections.some((c) => c.id === knowledge.category);
-  useEffect(() => {
-    if (composing || search === knowledge.q) return;
-    const timer = window.setTimeout(() => setKnowledgeFilter({ q: search }), 250);
-    return () => window.clearTimeout(timer);
-  }, [search, composing, knowledge.q]);
   return (
     <div className="knowledge-filters">
       <label className="knowledge-search">
         <Icon name="search" size={16} />
         <input
+          aria-label={t("搜索知识库")}
           placeholder={t("搜索知识库")}
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          onCompositionStart={() => setComposing(true)}
-          onCompositionEnd={(e) => { setSearch(e.currentTarget.value); setComposing(false); }}
+          onChange={(e) => onSearchChange(e.target.value, Boolean((e.nativeEvent as InputEvent | undefined)?.isComposing))}
+          onCompositionStart={onCompositionStart}
+          onCompositionEnd={(e) => onCompositionEnd(e.currentTarget.value)}
         />
       </label>
       <Select aria-label={t("类型")} value={knowledge.kind} onChange={(value) => setKnowledgeFilter({ kind: value as KnowledgeGroup | "" })} options={groupKinds.map(([value, key]) => ({ value, label: knowledgeKindLabel(key) }))} />
@@ -289,7 +296,7 @@ export function EntryRow({ entry, collections, assistants, selected, category, v
   const group = knowledgeGroup(entry.kind);
   const assistant = assistants.find((item) => item.id === entry.source?.assistantId);
   const source = entry.source;
-  const index = entry.index?.state === "queued" || entry.index?.state === "indexing" ? t("正在建索引…") : entry.index?.state === "failed" ? t("未能建索引：{error}", { error: entry.index.error || t("未知原因") }) : entry.index?.state === "unsupported" ? t("这类文件还不能建索引") : "";
+  const index = entry.index?.state === "queued" || entry.index?.state === "indexing" ? t("正在建索引…") : entry.index?.state === "failed" ? t("未能建索引：{error}", { error: entry.index.error || t("未知原因") }) : entry.index?.state === "unsupported" ? t("此类文件暂不支持建立索引") : "";
   const meta = [entry.origin === "upload" ? t("上传") : assistant?.name, fmtWhen(entry.updatedAt), fmtBytes(entry.size), entry.versions?.length ? t("第 {n} 版", { n: entry.versions.length + 1 }) : "", index].filter(Boolean).join(" · ");
   const compactMeta = [fmtWhen(entry.updatedAt), fmtBytes(entry.size)].filter(Boolean).join(" · ");
   const tags = entry.collections
@@ -418,7 +425,7 @@ export function EntryRow({ entry, collections, assistants, selected, category, v
   );
 }
 
-export function EntryList({ knowledge, assistants, previewPath, upload, onUploadClick, view = "list" }: { knowledge: KnowledgeState; assistants: AssistantSummary[]; previewPath?: string; upload: (files: File[]) => void; onUploadClick: () => void; view?: KnowledgeView }) {
+export function EntryList({ knowledge, assistants, previewPath, upload, onUploadClick, onResetFilters, view = "list" }: { knowledge: KnowledgeState; assistants: AssistantSummary[]; previewPath?: string; upload: (files: File[]) => void; onUploadClick: () => void; onResetFilters?: () => void; view?: KnowledgeView }) {
   const collection = knowledge.collections.some((c) => c.id === knowledge.category);
   const filtered = Boolean(knowledge.q || knowledge.kind || knowledge.assistantId);
   return (
@@ -437,13 +444,13 @@ export function EntryList({ knowledge, assistants, previewPath, upload, onUpload
         <DelayedSkeleton kind="list" count={5} />
       ) : !knowledge.entries.length ? (
         filtered ? (
-          <FilterEmpty onReset={() => setKnowledgeFilter({ q: "", kind: "", assistantId: "" })} />
+          <FilterEmpty onReset={() => (onResetFilters ? onResetFilters() : setKnowledgeFilter({ q: "", kind: "", assistantId: "" }))} />
         ) : knowledge.category === "output" ? (
-          <EmptyState icon="doc" title={t("还没有助手产出")} action={{ label: t("去对话看看"), onClick: closeKnowledge }} />
+          <EmptyState icon="doc" title={t("暂无助手产出")} action={{ label: t("去对话看看"), onClick: closeKnowledge }} />
         ) : knowledge.category === "chat" ? (
-          <EmptyState icon="doc" title={t("还没有对话上传的文件")} action={{ label: t("去对话看看"), onClick: closeKnowledge }} />
+          <EmptyState icon="doc" title={t("暂无对话上传的文件")} action={{ label: t("去对话看看"), onClick: closeKnowledge }} />
         ) : (
-          <EmptyState icon="archive" title={t("还没有资料")} action={{ label: t("上传文件"), onClick: onUploadClick }} />
+          <EmptyState icon="archive" title={t("暂无资料")} action={{ label: t("上传文件"), onClick: onUploadClick }} />
         )
       ) : null}
       {knowledge.entries.length ? (
@@ -477,7 +484,7 @@ export function CollectionStatus({ collection, collections, assistants, embeddin
   return <div className="knowledge-status">
     <div>{bound.length ? t("供 {assistants} 使用", { assistants: bound.map((a) => a.name).join(t("、")) }) : <strong>{t("尚未有助手使用此知识库")}</strong>} · <button onClick={(e) => menu.toggle(collection.id, e.currentTarget)}>{bound.length ? t("修改") : t("选择助手")}</button></div>
     {menu.menu && createPortal(<div className="amenu knowledge-popup" ref={menu.box}><AssistantChoices collectionId={collection.id} collections={collections} assistants={assistants} busy={busy} setBusy={setBusy} /></div>, document.body)}
-    <div>{t("已建索引 {indexed}/{total}", { indexed: collection.indexed ?? 0, total: collection.count - (collection.unsupported ?? 0) })}{(collection.failed ?? 0) > 0 ? <> · {t("{n} 个失败", { n: collection.failed ?? 0 })} · <IndexRetry id={collection.id} busy={busy} setBusy={setBusy} /></> : null}{!embedding ? <> · {t("仅按关键词搜索")} · <button onClick={() => { openSettings(); setSection("knowledge"); }}>{t("前往设置向量模型")}</button></> : null}</div>
+    <div>{t("已建索引 {indexed}/{total}", { indexed: collection.indexed ?? 0, total: collection.count - (collection.unsupported ?? 0) })}{(collection.failed ?? 0) > 0 ? <> · {t("{n} 个失败", { n: collection.failed ?? 0 })} · <IndexRetry id={collection.id} busy={busy} setBusy={setBusy} /></> : null}{!embedding ? <> · {t("仅按关键词搜索")}{canUseOwnKeys(getState().me) ? <> · <button onClick={() => { openSettings(); setSection("knowledge"); }}>{t("前往设置向量模型")}</button></> : null}</> : null}</div>
   </div>;
 }
 
@@ -488,7 +495,66 @@ export function Knowledge({ narrow, leaving }: { narrow: boolean; leaving: boole
   const preview = top?.kind === "file" ? top : null;
   const [uploading, setUploading] = useState(false);
   const [view, setView] = useState<KnowledgeView>(() => readStoredKnowledgeView());
+  const [search, setSearch] = useState(knowledge.q);
+  const composingRef = useRef(false);
+  const searchTimerRef = useRef<number | null>(null);
+  const lastQRef = useRef(knowledge.q);
   const emptyUploadInput = useRef<HTMLInputElement>(null);
+
+  const clearPendingSearch = () => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+  };
+
+  const scheduleSearch = (next: string) => {
+    clearPendingSearch();
+    if (next === lastQRef.current) return;
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
+      lastQRef.current = next;
+      setKnowledgeFilter({ q: next });
+    }, 250);
+  };
+
+  useEffect(() => clearPendingSearch, []);
+
+  useEffect(() => {
+    if (knowledge.q === lastQRef.current) return;
+    lastQRef.current = knowledge.q;
+    if (composingRef.current) return;
+    clearPendingSearch();
+    setSearch(knowledge.q);
+  }, [knowledge.q]);
+
+  const handleSearchChange = (next: string, eventComposing: boolean) => {
+    setSearch(next);
+    if (composingRef.current || eventComposing) {
+      clearPendingSearch();
+      return;
+    }
+    scheduleSearch(next);
+  };
+
+  const handleCompositionStart = () => {
+    composingRef.current = true;
+    clearPendingSearch();
+  };
+
+  const handleCompositionEnd = (next: string) => {
+    composingRef.current = false;
+    setSearch(next);
+    scheduleSearch(next);
+  };
+
+  const handleResetFilters = () => {
+    clearPendingSearch();
+    composingRef.current = false;
+    lastQRef.current = "";
+    setSearch("");
+    setKnowledgeFilter({ q: "", kind: "", assistantId: "" });
+  };
   const changeView = (next: KnowledgeView) => {
     setView(next);
     storeKnowledgeView(next);
@@ -529,10 +595,21 @@ export function Knowledge({ narrow, leaving }: { narrow: boolean; leaving: boole
       ) : null}
       <Categories collections={knowledge.collections} selected={knowledge.category} narrow={narrow} />
       <section className="knowledge-main">
-        <Filters knowledge={knowledge} assistants={s.assistants} uploading={uploading} upload={upload} view={view} onViewChange={changeView} />
+        <Filters
+          knowledge={knowledge}
+          assistants={s.assistants}
+          search={search}
+          onSearchChange={handleSearchChange}
+          onCompositionStart={handleCompositionStart}
+          onCompositionEnd={handleCompositionEnd}
+          uploading={uploading}
+          upload={upload}
+          view={view}
+          onViewChange={changeView}
+        />
         <input ref={emptyUploadInput} type="file" multiple hidden onChange={(e) => { upload(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
         {knowledge.collections.find((c) => c.id === knowledge.category) ? <CollectionStatus collection={knowledge.collections.find((c) => c.id === knowledge.category)!} collections={knowledge.collections} assistants={s.assistants} embedding={s.settings.settings.knowledge?.embedding.source === "openai"} /> : null}
-        <EntryList knowledge={knowledge} assistants={s.assistants} previewPath={preview?.path} upload={upload} onUploadClick={() => emptyUploadInput.current?.click()} view={view} />
+        <EntryList knowledge={knowledge} assistants={s.assistants} previewPath={preview?.path} upload={upload} onUploadClick={() => emptyUploadInput.current?.click()} onResetFilters={handleResetFilters} view={view} />
       </section>
       {!narrow && preview ? <aside className="knowledge-preview"><FilePreviewOverlay embedded /></aside> : null}
     </main>

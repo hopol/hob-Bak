@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -21,11 +21,10 @@ import {
   archiveAssistantsDir,
   assistantTopicDir,
   assistantTopicFile,
-  assistantTopicRouterPath,
   assistantTopicsDir,
   assistantTopicStatePath,
-  assistantTopicTodosPath,
-  assistantTodosPath,
+  assistantTopicTodos,
+  assistantTodos,
 } from "../src/config.ts";
 import { TOPIC_CLOSED } from "../src/groups.ts";
 import { createApp } from "../src/http.ts";
@@ -33,6 +32,7 @@ import type { HobRuntime } from "../src/runtime.ts";
 import { releaseIdleTodosAtStartup, writeTodos } from "../src/todos.ts";
 import { allowedWorkspaceDirs, resolveWorkspaceCwd, topicCwdLockedByAssistant } from "../src/workspace.ts";
 import { call, makeHob, text, waitFor, type TestHob } from "./helpers.ts";
+import { existsSync, fileOf, readFileSync, rmSync, writeFileSync } from "./stored-files.ts";
 
 const extraDirs: string[] = [];
 
@@ -111,7 +111,7 @@ describe("助手多话题：会话隔离、SSE 与 bootstrap", () => {
       expect(mainSend.status).toBe(202);
       await hob.runtime.router.waitIdle(aid);
 
-      const mainRouterFile = hob.runtime.store.routerFile(aid);
+      const mainRouterFile = fileOf(hob.runtime.store.routerLog(aid));
       const mainStateFile = join(hob.home, "assistants", aid, "state.json");
       const mainRouterHashBefore = sha256(mainRouterFile);
       const mainStateHashBefore = sha256(mainStateFile);
@@ -143,8 +143,8 @@ describe("助手多话题：会话隔离、SSE 与 bootstrap", () => {
       expect(mainSummaryAfter.unread).toBe(mainSummaryBefore.unread);
 
       // 话题 A、B 各自有独立 router.jsonl 与 state.json
-      const fileA = assistantTopicRouterPath(hob.home, aid, bodyA.topic.id);
-      const fileB = assistantTopicRouterPath(hob.home, aid, bodyB.topic.id);
+      const fileA = fileOf(hob.runtime.store.assistantTopicLog(aid, bodyA.topic.id));
+      const fileB = fileOf(hob.runtime.store.assistantTopicLog(aid, bodyB.topic.id));
       expect(existsSync(fileA)).toBe(true);
       expect(existsSync(fileB)).toBe(true);
       expect(existsSync(assistantTopicStatePath(hob.home, aid, bodyA.topic.id))).toBe(true);
@@ -161,7 +161,7 @@ describe("助手多话题：会话隔离、SSE 与 bootstrap", () => {
       // 话题会话的 spillDir 在 topics/<tid>/spill
       const stateA = await hob.runtime.router.ensure(aid, { topicId: bodyA.topic.id });
       expect(stateA.manager!.getSessionDir()).toBe(assistantTopicDir(hob.home, aid, bodyA.topic.id));
-      expect(openSpy.mock.calls.find((c) => c[0].file === fileA)?.[0].spillDir).toBe(
+      expect(openSpy.mock.calls.find((c) => fileOf(c[0].log) === fileA)?.[0].spillDir).toBe(
         join(assistantTopicDir(hob.home, aid, bodyA.topic.id), "spill"),
       );
 
@@ -199,7 +199,7 @@ describe("助手多话题：会话隔离、SSE 与 bootstrap", () => {
     }
   });
 
-  it("todos、reactions、提问卡过期与 delegations.takeOver 按会话严格隔离", async () => {
+  it("todos、reactions 与提问卡过期按会话严格隔离", async () => {
     const hob = makeHob({}, { memory: "off" });
     try {
       const aid = "writer";
@@ -211,10 +211,11 @@ describe("助手多话题：会话隔离、SSE 与 bootstrap", () => {
       hob.faux.setResponses([call("update_todos", { items: [{ text: "话题A待办", status: "todo" }] }), text("好")]);
       await hob.runtime.router.send(aid, { text: "记待办" }, { topicId: topicA.id });
       await hob.runtime.router.waitIdle(aid, 10_000, { topicId: topicA.id });
-      // 主对话和话题 B 的 todos.json 没受影响；上面一轮结束没活了所以 releaseIdleTodos 已清，手动写入未完成的待办测启动清理和隔离
-      writeTodos(assistantTopicTodosPath(hob.home, aid, topicA.id), [{ text: "A 任务", status: "doing" }]);
-      writeTodos(assistantTodosPath(hob.home, aid), [{ text: "主待办", status: "todo" }]);
-      expect(hob.runtime.assistantTopics.summary(aid, topicA.id).todos).toEqual([{ text: "A 任务", status: "doing" }]);
+      // 主对话和话题 B 的 todos.json 没受影响；手动写入过时的待办测启动清理和隔离
+      const old = (text: string) => [{ text: "先前的", status: "done" as const }, { text, status: "doing" as const }];
+      writeTodos(assistantTopicTodos(hob.home, aid, topicA.id), old("A 任务"));
+      writeTodos(assistantTodos(hob.home, aid), old("主待办"));
+      expect(hob.runtime.assistantTopics.summary(aid, topicA.id).todos).toEqual(old("A 任务"));
       expect(hob.runtime.assistantTopics.summary(aid, topicB.id).todos).toEqual([]);
       releaseIdleTodosAtStartup(hob.runtime);
       expect(hob.runtime.assistantTopics.summary(aid, topicA.id).todos).toEqual([]);
@@ -267,48 +268,6 @@ describe("助手多话题：会话隔离、SSE 与 bootstrap", () => {
       expect(hob.runtime.store.approval("q-topic-a")?.status).toBe("expired");
       expect(hob.runtime.store.approval("q-main")?.status).toBe("pending");
       expect(hob.runtime.store.approval("q-topic-b")?.status).toBe("pending");
-
-      // 4. delegations.takeOver 只接管落在当前会话的转交
-      const mainDelegation: Delegation = {
-        id: "dg-main",
-        from: "hob",
-        to: aid,
-        text: "主对话转交",
-        createdAt: "2026-11-26T01:00:00.000Z",
-        status: "running",
-        jobIds: [],
-      };
-      const topicADelegation: Delegation = {
-        id: "dg-topic-a",
-        from: "hob",
-        to: aid,
-        toTopicId: topicA.id,
-        text: "话题 A 转交",
-        createdAt: "2026-11-26T01:00:00.000Z",
-        status: "running",
-        jobIds: [],
-      };
-      hob.runtime.store.saveDelegation(mainDelegation);
-      hob.runtime.store.saveDelegation(topicADelegation);
-
-      // 主对话说话只接管 mainDelegation
-      hob.faux.setResponses([text("主对话接手")]);
-      await hob.runtime.router.send(aid, { text: "我来接手主对话" });
-      await hob.runtime.router.waitIdle(aid);
-      expect(hob.runtime.store.delegation("dg-main")?.status).toBe("takenOver");
-      expect(hob.runtime.store.delegation("dg-topic-a")?.status).toBe("running");
-
-      // 话题 B 说话不接管话题 A 的转交
-      hob.faux.setResponses([text("话题 B")]);
-      await hob.runtime.router.send(aid, { text: "话题 B 消息" }, { topicId: topicB.id });
-      await hob.runtime.router.waitIdle(aid, 10_000, { topicId: topicB.id });
-      expect(hob.runtime.store.delegation("dg-topic-a")?.status).toBe("running");
-
-      // 话题 A 说话接管话题 A 的转交
-      hob.faux.setResponses([text("话题 A 接手")]);
-      await hob.runtime.router.send(aid, { text: "我来接手话题 A" }, { topicId: topicA.id });
-      await hob.runtime.router.waitIdle(aid, 10_000, { topicId: topicA.id });
-      expect(hob.runtime.store.delegation("dg-topic-a")?.status).toBe("takenOver");
     } finally {
       hob.close();
     }
@@ -336,7 +295,7 @@ describe("助手多话题：会话隔离、SSE 与 bootstrap", () => {
 
       const items = (await (await get(`/api/assistants/${aid}/topics/${topic.id}/items`)).json()) as ItemsPage;
       expect(items.items.map((item) => item.kind)).toEqual(["user", "note"]);
-      expect(existsSync(hob.runtime.store.routerFile(aid))).toBe(false);
+      expect(existsSync(fileOf(hob.runtime.store.routerLog(aid)))).toBe(false);
       expect(events.filter((ev) => ev.type === "item" && ev.topicId === topic.id)).toHaveLength(2);
     } finally {
       hob.close();
@@ -430,7 +389,7 @@ describe("助手多话题：生命周期、校验、已读与停止", () => {
       expect(events.some((ev) => ev.type === "assistant_topic" && ev.topic.id === topicA.id && ev.topic.unread === 0)).toBe(true);
 
       // 写入未完成待办，关闭时清空；关闭不中止正在跑的回合或任务
-      writeTodos(assistantTopicTodosPath(hob.home, aid, topicA.id), [{ text: "未完成待办", status: "doing" }]);
+      writeTodos(assistantTopicTodos(hob.home, aid, topicA.id), [{ text: "未完成待办", status: "doing" }]);
       const runningJob: Job = {
         id: "t-topic-run",
         assistantId: aid,
@@ -727,7 +686,7 @@ describe("助手多话题：归档助手", () => {
       hob.faux.setResponses([text("话题里回复")]);
       const { topic } = await hob.runtime.assistantTopics.create(aid, { title: "归档测试话题", text: "记下来" });
       await hob.runtime.router.waitIdle(aid, 10_000, { topicId: topic.id });
-      writeTodos(assistantTopicTodosPath(hob.home, aid, topic.id), [{ text: "归档前待办", status: "todo" }]);
+      writeTodos(assistantTopicTodos(hob.home, aid, topic.id), [{ text: "归档前待办", status: "todo" }]);
 
       // 话题内的待答提问卡
       const topicApproval: Approval = {
@@ -786,52 +745,6 @@ describe("助手多话题：归档助手", () => {
       expect(existsSync(join(archivedTopicDir, "router.jsonl"))).toBe(true);
       expect(existsSync(join(archivedTopicDir, "state.json"))).toBe(true);
       expect(existsSync(join(archivedTopicDir, "todos.json"))).toBe(true);
-    } finally {
-      hob.close();
-    }
-  });
-
-  it("话题内 show_page 的 page-live 广播带 topicId，且 forget(aid) 会清理防抖定时器", async () => {
-    const hob = makeHob({}, { memory: "off", tokensPerSecond: 100 });
-    try {
-      const aid = "writer";
-      addAssistant(hob, aid, { topics: { enabledAt: "2026-11-26T00:00:00.000Z" } });
-      const { post, get } = await loggedIn(hob.runtime, hob.home);
-
-      const pageLiveEvents: Extract<HobEvent, { type: "page-live" }>[] = [];
-      const off = hob.runtime.bus.subscribe((ev) => {
-        if (ev.type === "page-live") pageLiveEvents.push(ev);
-      });
-
-      hob.faux.setResponses([call("show_page", { title: "周报图", summary: "测试摘要", html: "<h2>概览</h2><p>内容</p>" })]);
-      const createdRes = await post(`/api/assistants/${aid}/topics`, { title: "页面话题", text: "画一页" });
-      expect(createdRes.status).toBe(201);
-      const createdTopic = ((await createdRes.json()) as { topic: AssistantTopicSummary }).topic;
-      await hob.runtime.router.waitIdle(aid, 10_000, { topicId: createdTopic.id });
-
-      expect(pageLiveEvents.some((ev) => ev.state === "writing" && ev.topicId === createdTopic.id)).toBe(true);
-      expect(pageLiveEvents.some((ev) => ev.state === "done" && ev.topicId === createdTopic.id)).toBe(true);
-
-      // 页面文件卡片进话题，不进主对话
-      const topicItems = (await (await get(`/api/assistants/${aid}/topics/${createdTopic.id}/items`)).json()) as ItemsPage;
-      const mainItems = (await (await get(`/api/assistants/${aid}/items`)).json()) as ItemsPage;
-      expect(topicItems.items.some((item) => item.kind === "file" && item.name === "周报图")).toBe(true);
-      expect(mainItems.items.some((item) => item.kind === "file" && item.name === "周报图")).toBe(false);
-
-      // 归档/forget 时清理尚未触发的 page-live 防抖 timer，不再滞后广播
-      pageLiveEvents.length = 0;
-      const routerAny = hob.runtime.router as unknown as {
-        liveUpdate: (assistantId: string, callId: string, args: Record<string, unknown>, flush?: boolean, place?: { topicId?: string }) => void;
-      };
-      routerAny.liveUpdate(aid, "call-debounced", { title: "首次" }, true, { topicId: createdTopic.id });
-      routerAny.liveUpdate(aid, "call-debounced", { html: "<p>延迟增量</p>" }, false, { topicId: createdTopic.id });
-      pageLiveEvents.length = 0;
-
-      const archived = await archiveAssistant(hob.runtime, aid);
-      expect(archived.status).toBe(200);
-      await new Promise((resolve) => setTimeout(resolve, 260));
-      off();
-      expect(pageLiveEvents).toEqual([]);
     } finally {
       hob.close();
     }

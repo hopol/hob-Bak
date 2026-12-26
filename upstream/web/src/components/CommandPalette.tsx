@@ -2,11 +2,12 @@
 // 本地实时过滤助手、群、话题、任务、定时任务与常用命令，并防抖检索历史消息全文。
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { t } from "../../../shared/i18n.ts";
+import { t, tIn } from "../../../shared/i18n.ts";
 import type { HistoryMatch, Theme } from "../../../shared/types.ts";
 import { conversations, pinList } from "../home.ts";
 import { Icon } from "../icons.tsx";
 import { useLeave } from "../motion.ts";
+import { useModal } from "./use-modal.ts";
 import { Avatar } from "../sprites.tsx";
 import {
   closePanelPages,
@@ -21,6 +22,7 @@ import {
   openPlugins,
   openRoutine,
   openSettings,
+  openSettingsSection,
   openStars,
   searchHistory,
   select,
@@ -87,7 +89,7 @@ function matchesWords(words: string[], label: string, keywords: string): boolean
 
 export function buildLocalPaletteItems(
   s: Pick<State, "assistants" | "assistantTopics" | "groups" | "jobs" | "routines" | "theme" | "page">
-    & Partial<Pick<State, "sel" | "gsel" | "tsel" | "groupPrefs" | "approvals" | "sideCollapsed" | "sideCrowded" | "sideOverride" | "collapsed">>,
+    & Partial<Pick<State, "sel" | "gsel" | "tsel" | "approvals" | "delegations" | "sideCollapsed" | "sideCrowded" | "sideOverride" | "collapsed">>,
   rawQuery: string,
 ): PaletteItem[] {
   const q = rawQuery.trim().toLocaleLowerCase();
@@ -99,7 +101,7 @@ export function buildLocalPaletteItems(
   const jobs = Object.values(s.jobs ?? {});
   const routines = s.routines ?? [];
   const mac = isMacPlatform();
-  const pins = pinList(conversations(assistants, groups, s.groupPrefs ?? {}, s.approvals ?? {}, assistantTopics), "");
+  const pins = pinList(conversations(assistants, groups, s.approvals ?? {}, assistantTopics, s.delegations ?? {}), "");
   const pinShortcut = new Map<string, string>();
   pins.slice(0, 9).forEach((entry, index) => {
     pinShortcut.set(`${entry.kind}:${entry.id}`, `Alt ${index + 1}`);
@@ -319,6 +321,13 @@ export function buildLocalPaletteItems(
       run: () => openKnowledge(),
     },
     {
+      id: "cmd:passwords",
+      label: tIn("设置", "密码"),
+      keywords: "passwords vault logins",
+      icon: <span className="cmdk-ico"><Icon name="lock" size={15} /></span>,
+      run: () => openSettingsSection("passwords"),
+    },
+    {
       id: "cmd:plugins",
       label: t("插件"),
       keywords: "plugins",
@@ -388,9 +397,11 @@ export function CommandPalette() {
   const [active, setActive] = useState(0);
   const [msgState, setMsgState] = useState<MessageSearchState | null>(null);
   const [msgRetry, setMsgRetry] = useState(0);
+  const maskRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const leave = useLeave(open, 165);
+  useModal({ ref: maskRef, active: open, onClose: () => setOpen(false), initialFocus: inputRef });
 
   const openPalette = () => {
     setQuery("");
@@ -466,7 +477,7 @@ export function CommandPalette() {
 
   const localItems = useMemo(
     () => (leave.mounted ? buildLocalPaletteItems(s, query) : []),
-    [leave.mounted, s.assistants, s.assistantTopics, s.groups, s.groupPrefs, s.approvals, s.jobs, s.routines, s.theme, s.page, s.sel, s.gsel, s.sideCollapsed, s.sideCrowded, s.sideOverride, s.collapsed, query],
+    [leave.mounted, s.assistants, s.assistantTopics, s.groups, s.approvals, s.jobs, s.routines, s.theme, s.page, s.sel, s.gsel, s.sideCollapsed, s.sideCrowded, s.sideOverride, s.collapsed, query],
   );
 
   const messageItems = useMemo<PaletteItem[]>(() => {
@@ -555,6 +566,7 @@ export function CommandPalette() {
 
   return createPortal(
     <div
+      ref={maskRef}
       className={`cmdk-mask${leave.leaving ? " leaving" : ""}`}
       role="dialog"
       aria-modal="true"

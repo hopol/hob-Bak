@@ -9,6 +9,8 @@ import { publicDelegation, type StoredDelegation } from "./store.ts";
 /** 转交状态由接手助手的回合、任务、群话题和审批共同决定。 */
 export class DelegationManager {
   recovering = false;
+  /** 用户没点卡片、直接打字回应了提问的转交：读到那句话的一轮还没开始，先不收尾。 */
+  readonly answering = new Set<string>();
   private delivering = new Set<string>();
 
   constructor(private readonly runtime: HobRuntime) {
@@ -31,11 +33,14 @@ export class DelegationManager {
     files: string[] = [],
     signal?: AbortSignal,
     fromTopicId?: string,
-    options?: { externalDriven?: boolean },
+    options?: { externalDriven?: boolean; fromGroupId?: string },
   ): Promise<Delegation> {
     const source = this.runtime.store.assistant(from);
     const target = this.runtime.store.assistant(to);
     if (!source || !target || from === to) throw new Error("目标助手不存在或不能转交给自己。");
+    const fromGroupId = options?.fromGroupId || undefined;
+    const sourceGroup = fromGroupId ? this.runtime.store.group(fromGroupId) : undefined;
+    if (fromGroupId && !sourceGroup) throw new Error(`群不存在：${fromGroupId}`);
     signal?.throwIfAborted();
     const externalDriven = Boolean(options?.externalDriven);
     const stored: StoredDelegation = {
@@ -48,14 +53,19 @@ export class DelegationManager {
       status: "running",
       jobIds: [],
       approvalIds: [],
-      ...(fromTopicId ? { fromTopicId } : {}),
+      ...(fromGroupId ? { fromGroupId } : fromTopicId ? { fromTopicId } : {}),
       ...(externalDriven ? { externalDriven: true } : {}),
     };
     const delegation = publicDelegation(stored);
     this.runtime.store.saveDelegation(stored);
-    const fromPlace = fromTopicId ? { topicId: fromTopicId } : undefined;
+    const fromPlace = !fromGroupId && fromTopicId ? { topicId: fromTopicId } : undefined;
     try {
-      await this.runtime.router.addItem(from, { kind: "delegation", delegationId: delegation.id }, fromPlace);
+      if (fromGroupId) {
+        this.runtime.groups.appendItem(fromGroupId, from, { kind: "delegation", delegationId: delegation.id });
+        this.publishGroup(fromGroupId);
+      } else {
+        await this.runtime.router.addItem(from, { kind: "delegation", delegationId: delegation.id }, fromPlace);
+      }
       signal?.throwIfAborted();
       await this.runtime.router.addForwarded(to, text, delegation.id, from, files);
       signal?.throwIfAborted();
@@ -67,10 +77,27 @@ export class DelegationManager {
     const relayDetails = files.length || externalDriven
       ? { ...(files.length ? { files } : {}), ...(externalDriven ? { externalDriven: true } : {}) }
       : undefined;
-    void this.runtime.router.relay(to, `转自「${source.name}」：${text}`, delegation.id, relayDetails, text).catch((error: unknown) => {
+    let relayPrefix = `转自「${source.name}」：`;
+    if (sourceGroup) {
+      if (sourceGroup.parentId) {
+        const hostName = this.runtime.store.group(sourceGroup.parentId)?.name ?? sourceGroup.parentId;
+        relayPrefix = `转自群「${hostName}」话题「${sourceGroup.name}」的「${source.name}」：`;
+      } else {
+        relayPrefix = `转自群「${sourceGroup.name}」综合的「${source.name}」：`;
+      }
+    }
+    void this.runtime.router.relay(to, `${relayPrefix}${text}`, delegation.id, relayDetails, text).catch((error: unknown) => {
       this.turnEnded(delegation.id, error instanceof Error ? error.message : String(error), true);
     });
     return delegation;
+  }
+
+  private publishGroup(groupId: string | undefined): void {
+    if (!groupId) return;
+    const group = this.runtime.store.group(groupId);
+    if (!group) return;
+    this.runtime.groups.publish(groupId);
+    if (group.parentId) this.runtime.groups.publish(group.parentId);
   }
 
   retry(record: Delegation): Promise<Delegation> {
@@ -81,20 +108,33 @@ export class DelegationManager {
       if (forwarded?.kind === "user") files = forwarded.files;
     }
     const stored = this.runtime.store.internalDelegation(record.id);
-    return this.start(record.from, record.to, record.text, files, undefined, record.fromTopicId, stored?.externalDriven ? { externalDriven: true } : undefined);
+    const options = stored?.externalDriven || record.fromGroupId
+      ? {
+          ...(stored?.externalDriven ? { externalDriven: true } : {}),
+          ...(record.fromGroupId ? { fromGroupId: record.fromGroupId } : {}),
+        }
+      : undefined;
+    return this.start(record.from, record.to, record.text, files, undefined, record.fromGroupId ? undefined : record.fromTopicId, options);
   }
 
-  takeOver(to: string, place?: Place): void {
-    const { store, bus } = this.runtime;
-    const targetTopicId = place?.topicId || undefined;
-    for (const record of store.internalDelegations()) {
-      if (record.to !== to || (record.toTopicId || undefined) !== targetTopicId || record.reportedAt || (record as StoredDelegation).pendingResult || record.status === "interrupted") continue;
-      const now = new Date().toISOString();
-      const delegation: StoredDelegation = { ...record, status: "takenOver", endedAt: now, pendingResult: `转交给「${store.assistant(to)?.name ?? to}」的事已被用户接手。交接说明：${record.text}` };
-      store.saveDelegation(delegation);
-      bus.emit({ type: "delegation", delegation: publicDelegation(delegation) });
-      this.deliverResult(delegation);
+  /** 用户停掉它（在哪一边停都一样）：接手的助手这一轮、它派的任务、在等的提问都停下，结果只告诉发起的助手一句。 */
+  async stop(id: string): Promise<boolean> {
+    const { store, router, jobs } = this.runtime, record = store.internalDelegation(id);
+    if (!record || record.reportedAt || record.pendingResult || !["running", "waiting"].includes(record.status)) return false;
+    const place = record.toTopicId ? { topicId: record.toTopicId } : undefined, working = router.currentDelegation(record.to, place) === id;
+    const told = `用户停止了转交给「${store.assistant(record.to)?.name ?? record.to}」的事，不用再接着办，也不用重新转交。原请求：${record.text}`;
+    const delegation: StoredDelegation = { ...record, status: "interrupted", endedAt: new Date().toISOString(), pendingResult: told };
+    store.saveDelegation(delegation);
+    this.runtime.bus.emit({ type: "delegation", delegation: publicDelegation(delegation) });
+    this.publishGroup(delegation.fromGroupId);
+    this.deliverResult(delegation);
+    if (working) {
+      router.clearCurrentDelegation(record.to, place);
+      await router.stop(record.to, place);
     }
+    if (record.approvalIds?.some((approvalId) => store.approval(approvalId)?.status === "pending")) router.expirePendingApprovals(record.to, place);
+    for (const jobId of record.jobIds) if (["queued", "running", "waiting"].includes(store.job(jobId)?.status ?? "")) await jobs.stop(jobId);
+    return true;
   }
 
   addJob(id: string, jobId: string): void {
@@ -156,7 +196,6 @@ export class DelegationManager {
       record.reportedAt ||
       record.pendingResult ||
       record.status === "interrupted" ||
-      record.status === "takenOver" ||
       record.status === "returned" ||
       record.turnFinished
     ) {
@@ -212,9 +251,9 @@ export class DelegationManager {
     if (!record || record.reportedAt || record.status === "interrupted") return;
     if (record.pendingResult) { this.deliverResult(record); return; }
     const jobs = record.jobIds.map((jobId) => store.job(jobId));
-    const waiting = jobs.some((job) => job?.status === "waiting") || store.approvals().some((approval) => approval.status === "pending" && (record.approvalIds?.includes(approval.id) || (approval.jobId && record.jobIds.includes(approval.jobId))));
+    const waiting = jobs.some((job) => job?.status === "waiting") || store.pendingApprovals().some((approval) => approval.status === "pending" && (record.approvalIds?.includes(approval.id) || (approval.jobId && record.jobIds.includes(approval.jobId))));
     const topics = Object.values(record.topics ?? {});
-    const active = topics.includes("pending") || jobs.some((job) => job && ["queued", "running", "waiting"].includes(job.status));
+    const active = this.answering.has(id) || topics.includes("pending") || jobs.some((job) => job && ["queued", "running", "waiting"].includes(job.status));
     const failed = topics.includes("failed") || record.turnFailed || jobs.some((job) => !job || job.status === "stuck" || job.status === "failed");
     const status = record.status === "returned" ? "returned" : waiting ? "waiting" : !record.turnFinished || active ? "running" : failed ? "stuck" : "done";
     const complete = record.turnFinished && !active && !waiting;
@@ -230,23 +269,73 @@ export class DelegationManager {
       const name = store.assistant(record.to)?.name ?? record.to;
       const message = record.status === "returned"
         ? `转交给「${name}」的事已退回：${record.reply}。原请求：${record.text}\n交回内容：${record.returnedText ?? record.text}\n「${name}」已退回过一次。`
-        : `转交给「${name}」的事已结束：${record.reply || "（没有回复）"}`;
+        : record.turnFailed
+          ? `转交给「${name}」的事没有办完，中途出错停下了。\n${record.reply}`
+          : `转交给「${name}」的事已结束：${record.reply || "（没有回复）"}`;
       next.pendingResult = `${message}\n${reports.join("\n")}`;
     }
     store.saveDelegation(next);
     bus.emit({ type: "delegation", delegation: publicDelegation(next) });
+    this.publishGroup(next.fromGroupId);
     if (next.pendingResult) this.deliverResult(next);
+  }
+
+  private markReported(id: string, expectedPending: string): void {
+    const current = this.runtime.store.internalDelegation(id);
+    if (!current || current.reportedAt || current.pendingResult !== expectedPending) return;
+    const { pendingResult: _pending, ...rest } = current;
+    const next = { ...rest, reportedAt: new Date().toISOString() };
+    this.runtime.store.saveDelegation(next);
+    this.runtime.bus.emit({ type: "delegation", delegation: publicDelegation(next) });
+    this.publishGroup(next.fromGroupId);
   }
 
   private deliverResult(record: StoredDelegation): void {
     if (!record.pendingResult || this.delivering.has(record.id)) return;
     this.delivering.add(record.id);
     const urgent = record.status === "stuck" || record.status === "interrupted";
+    const files = filterSafeFiles(record.resultFiles, this.runtime.home);
+    if (record.fromGroupId) {
+      const live = this.runtime.store.group(record.fromGroupId);
+      if (!live) {
+        console.error(`群转交结果无法投递（群 ${record.fromGroupId} 已归档或不存在，delegation=${record.id}），标记已结束`);
+        this.markReported(record.id, record.pendingResult);
+        this.delivering.delete(record.id);
+        return;
+      }
+      const recipient = live.members.includes(record.from) ? record.from : live.ownerId;
+      const deliveryId = `delegation:${record.id}`;
+      const expectedPending = record.pendingResult;
+      void (async () => {
+        if (this.runtime.router.hasDeliveredEvent(recipient, { groupId: live.id }, deliveryId)) {
+          this.markReported(record.id, expectedPending);
+          return;
+        }
+        const name = this.runtime.store.assistant(record.to)?.name ?? record.to;
+        if (live.parentId && live.closedAt) {
+          this.runtime.groups.reopenForResult(live.id, t("「{name}」交回了转交的结果，话题已重新打开", { name }));
+        }
+        await this.runtime.groups.deliverEvent(live.id, recipient, expectedPending, "", {
+          workDone: true,
+          userInitiated: false,
+          ...(record.externalDriven ? { externalDriven: true } : {}),
+          bypassBusy: urgent,
+          ...(files.length ? { files } : {}),
+          deliveryId,
+          onDelivered: () => this.markReported(record.id, expectedPending),
+        });
+        if (this.runtime.router.hasDeliveredEvent(recipient, { groupId: live.id }, deliveryId)) {
+          this.markReported(record.id, expectedPending);
+        } else {
+          console.error(`群转交结果投递未完成（delegation=${record.id}, group=${live.id}），保留待投递状态`);
+        }
+      })().catch((error) => console.error("群转交结果投递失败：", error)).finally(() => this.delivering.delete(record.id));
+      return;
+    }
     const fromPlace = record.fromTopicId ? { topicId: record.fromTopicId } : undefined;
-    const files = record.status === "takenOver" ? undefined : filterSafeFiles(record.resultFiles, this.runtime.home);
     const deliverPromise = record.externalDriven
-      ? this.runtime.router.delegationResult(record.from, record.id, record.pendingResult, urgent, fromPlace, files?.length ? files : undefined, true)
-      : files?.length
+      ? this.runtime.router.delegationResult(record.from, record.id, record.pendingResult, urgent, fromPlace, files.length ? files : undefined, true)
+      : files.length
         ? this.runtime.router.delegationResult(record.from, record.id, record.pendingResult, urgent, fromPlace, files)
         : this.runtime.router.delegationResult(record.from, record.id, record.pendingResult, urgent, fromPlace);
     void deliverPromise.then((received) => {
@@ -254,12 +343,7 @@ export class DelegationManager {
         console.error(`转交结果投递未完成（delegation=${record.id}, from=${record.from}），保留待投递状态`);
         return;
       }
-      const current = this.runtime.store.internalDelegation(record.id);
-      if (!current || current.reportedAt || current.pendingResult !== record.pendingResult) return;
-      const { pendingResult: _pending, ...rest } = current;
-      const next = { ...rest, reportedAt: new Date().toISOString() };
-      this.runtime.store.saveDelegation(next);
-      this.runtime.bus.emit({ type: "delegation", delegation: publicDelegation(next) });
+      this.markReported(record.id, record.pendingResult!);
     }).catch((error) => console.error("转交结果投递失败：", error)).finally(() => this.delivering.delete(record.id));
   }
 
@@ -288,6 +372,31 @@ export class DelegationManager {
       this.runtime.store.saveDelegation(next);
       this.runtime.bus.emit({ type: "delegation", delegation: publicDelegation(next) });
       const name = this.runtime.store.assistant(record.to)?.name ?? record.to;
+      if (record.fromGroupId) {
+        const live = this.runtime.store.group(record.fromGroupId);
+        if (!live) continue;
+        const recipient = live.members.includes(record.from) ? record.from : live.ownerId;
+        this.publishGroup(live.id);
+        void (async () => {
+          if (live.parentId && live.closedAt) {
+            this.runtime.groups.reopenForResult(live.id, t("「{name}」交回了转交的结果，话题已重新打开", { name }));
+          }
+          await this.runtime.groups.deliverEvent(
+            live.id,
+            recipient,
+            `转交给「${name}」的事因服务重启中断`,
+            "",
+            {
+              workDone: true,
+              userInitiated: false,
+              bypassBusy: true,
+              ...(record.externalDriven ? { externalDriven: true } : {}),
+              deliveryId: `delegation-interrupted:${record.id}`,
+            },
+          );
+        })().catch((error) => console.error("群中断转交通知投递失败：", error));
+        continue;
+      }
       const fromPlace = record.fromTopicId ? { topicId: record.fromTopicId } : undefined;
       void (async () => {
         if (record.fromTopicId) {

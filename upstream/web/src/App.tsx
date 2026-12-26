@@ -6,6 +6,7 @@ import { Chat, ChatPage } from "./components/Chat.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { DropFiles } from "./components/DropFiles.tsx";
 import { FilePreviewOverlay } from "./components/FilePreview.tsx";
+import { NewGroupDialog } from "./components/GroupCreate.tsx";
 import { JobOverlay } from "./components/JobDetail.tsx";
 import { TurnOverlay } from "./components/TurnDetail.tsx";
 import { Login } from "./components/Login.tsx";
@@ -24,12 +25,13 @@ import { assistantSidebarFor, groupSidebarFor } from "./topics.ts";
 import { useLayerMotion, useLeave } from "./motion.ts";
 import { applyUpdate } from "./pwa.ts";
 import { gonePages, layerList, pageKey, panelAssistant, panelDesk, type GonePage } from "./panel-stack.ts";
-import { setSideCrowded, backPanel, closeLoginDesktop, finishLoginDesktop, panelLogin, goHome, loadDesktopWidth, loadSideWidth, openAssistant, openGroup, saveDesktopWidth, saveSideWidth, shallow, start, tick, togglePanel, toggleSideCollapsed, useAppSelect, type NoticeItem, type PanelPage, type State } from "./store.ts";
+import { setSideCrowded, backPanel, closeLoginDesktop, ensureVisibleChatLoaded, finishLoginDesktop, panelLogin, goHome, loadDesktopWidth, loadSideWidth, openAssistant, openGroup, saveDesktopWidth, saveSideWidth, shallow, start, tick, togglePanel, toggleSideCollapsed, useAppSelect, type NoticeItem, type PanelPage, type State } from "./store.ts";
 import { conversations, pinList } from "./home.ts";
 import { isEditableElement, resolveDesktopShortcut } from "./shortcuts.ts";
 import { pageOverlayNeeded, sideCrowded, sideHiddenOf, type PanelMode } from "./side-fit.ts";
 import { clampSideWidth, SIDE_WIDTH_DEFAULT, SIDE_WIDTH_MAX, SIDE_WIDTH_MIN, sideWidthForKey } from "./sidebar-resize.ts";
 import { isNarrow, updateStatusColor } from "./theme.ts";
+import { closeDesktopFullscreen, closeGroupCreate, useDesktopFullscreen, useGroupCreateState } from "./ui-state.ts";
 import { useDesktopScreens } from "./desktop-screens.ts";
 import { Avatar, AvatarSeriesProvider } from "./sprites.tsx";
 
@@ -179,8 +181,8 @@ function pickAppShell(s: State) {
     assistants: s.assistants ?? EMPTY_LIST,
     assistantTopics: s.assistantTopics ?? EMPTY_LIST,
     groups: s.groups ?? EMPTY_LIST,
-    groupPrefs: s.groupPrefs ?? EMPTY_MAP,
     approvals: s.approvals ?? EMPTY_MAP,
+    delegations: s.delegations ?? EMPTY_MAP,
   };
 }
 
@@ -197,6 +199,8 @@ export function App() {
 function AppShell() {
   const s = useAppSelect(pickAppShell, shallow);
   const desktop = useDesktopScreens();
+  const groupCreate = useGroupCreateState();
+  const desktopFullscreen = useDesktopFullscreen();
   const [narrow, setNarrow] = useState(isNarrow);
   const [viewport, setViewport] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }));
   const chat = useLeave(s.mobile === "chat" && Boolean(s.sel ?? s.gsel), 240);
@@ -266,6 +270,23 @@ function AppShell() {
       />
     </Suspense>
   ) : null;
+  // 跨 768 断点共享的建群对话框与全屏云桌面：放进两种布局共用的节点，缩放/转屏不卸载
+  const sharedModals = (
+    <>
+      {groupCreate.open ? <NewGroupDialog onClose={() => closeGroupCreate(false)} /> : null}
+      {desktopFullscreen ? (
+        <Suspense fallback={null}>
+          <LoginDesktop
+            key={`fs:${desktopFullscreen.screenId}:${desktopFullscreen.mode}`}
+            initialScreen={desktopFullscreen.screenId}
+            takeOver={desktopFullscreen.mode === "take"}
+            usedBy={desktopFullscreen.usedBy}
+            onClose={closeDesktopFullscreen}
+          />
+        </Suspense>
+      ) : null}
+    </>
+  );
 
 
   useEffect(() => {
@@ -280,6 +301,10 @@ function AppShell() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  useEffect(() => {
+    if (!narrow && s.phase === "ready") ensureVisibleChatLoaded();
+  }, [narrow, s.phase, s.gsel, s.sel, s.tsel, s.hasNewTopic]);
 
   // “进行中 · N 分钟”要自己走
   useEffect(() => {
@@ -315,7 +340,7 @@ function AppShell() {
         event.preventDefault();
         goHome();
       } else if (action.kind === "pin") {
-        const pins = pinList(conversations(s.assistants, s.groups, s.groupPrefs, s.approvals, s.assistantTopics), "");
+        const pins = pinList(conversations(s.assistants, s.groups, s.approvals, s.assistantTopics, s.delegations), "");
         const picked = pins[action.index];
         if (!picked) return;
         event.preventDefault();
@@ -326,7 +351,7 @@ function AppShell() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [s.phase, s.page, s.sel, s.gsel, s.viewer, s.textReader, s.desktopLogin, s.assistants, s.assistantTopics, s.groups, s.groupPrefs, s.approvals, narrow]);
+  }, [s.phase, s.page, s.sel, s.gsel, s.viewer, s.textReader, s.desktopLogin, s.assistants, s.assistantTopics, s.groups, s.approvals, s.delegations, narrow]);
 
   // 桌面左栏与云桌面右栏都支持拖拽调宽，双击拖拽线恢复默认
   const sidestack = useRef<HTMLDivElement>(null);
@@ -476,7 +501,7 @@ function AppShell() {
     </div>
   ) : s.updateReady ? (
     <button type="button" className="upd" onClick={() => void applyUpdate()}>
-      {t("有新版本，点击更新")}
+      {t("有新版本，立即更新")}
     </button>
   ) : null;
 
@@ -511,21 +536,25 @@ function AppShell() {
   );
 
   if (narrow) {
+    const mobileLayersOpen = !overlayActive && mobileLayers.length > 0;
+    const listInactive = overlayActive || s.mobile !== "list" || sheet.mounted || mobileLayersOpen;
+    const topicsInactive = overlayActive || s.mobile !== "topics" || topicsPane.leaving || sheet.mounted || mobileLayersOpen;
+    const chatInactive = overlayActive || s.mobile !== "chat" || chat.leaving || sheet.mounted || mobileLayersOpen;
     return (
       <>
         <div className="mapp" inert={overlayActive} aria-hidden={overlayActive || undefined}>
-          <div className={`mpane list${s.mobile === "list" ? "" : " back"}`}>
+          <div className={`mpane list${s.mobile === "list" ? "" : " back"}`} inert={listInactive} aria-hidden={listInactive || undefined}>
             <MobileRoot />
           </div>
           {topicsPane.mounted && topicsTarget.current ? (
-            <div className={`mpane topics${topicsPane.leaving ? " out" : s.mobile === "chat" ? " back" : ""}`}>
+            <div className={`mpane topics${topicsPane.leaving ? " out" : s.mobile === "chat" ? " back" : ""}`} inert={topicsInactive} aria-hidden={topicsInactive || undefined}>
               {topicsTarget.current.kind === "group"
                 ? <MobileTopics groupId={topicsTarget.current.id} selectedId={topicsSelected.current} leaving={topicsPane.leaving} />
                 : <MobileAssistantTopics assistantId={topicsTarget.current.id} leaving={topicsPane.leaving} />}
             </div>
           ) : null}
           {chat.mounted ? (
-            <div className={`mpane chat${chat.leaving ? " out" : ""}`}>
+            <div className={`mpane chat${chat.leaving ? " out" : ""}`} inert={chatInactive} aria-hidden={chatInactive || undefined}>
               <ChatPage />
             </div>
           ) : null}
@@ -537,6 +566,7 @@ function AppShell() {
         {showDrop ? drop : null}
         {toast}
         {loginOverlay}
+        {sharedModals}
         {commandPalette}
       </>
     );
@@ -563,7 +593,7 @@ function AppShell() {
           <Sidebar />
         </div>
         {groupSide.mounted && sideTarget.current ? (
-          <div className={`sidepane grp${groupSide.leaving ? " out" : ""}${sideStill.current ? " still" : ""}`}>
+          <div className={`sidepane grp${groupSide.leaving ? " out" : ""}${sideStill.current ? " still" : ""}`} inert={groupSide.leaving} aria-hidden={groupSide.leaving || undefined}>
             {sideTarget.current.kind === "group"
               ? <GroupSidebar groupId={sideTarget.current.id} selectedId={sideSelected.current.gsel} leaving={groupSide.leaving} />
               : <AssistantSidebar assistantId={sideTarget.current.id} selectedSel={sideSelected.current.sel} selectedTopicId={sideSelected.current.tsel} isNewTopic={sideSelected.current.hasNewTopic} leaving={groupSide.leaving} />}
@@ -628,6 +658,7 @@ function AppShell() {
       {showDrop ? drop : null}
       {toast}
       {loginOverlay}
+      {sharedModals}
       {commandPalette}
     </div>
   );

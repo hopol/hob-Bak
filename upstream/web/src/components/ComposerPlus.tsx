@@ -7,7 +7,7 @@ import { readGroupDefaultModel } from "../../../shared/group-models.ts";
 import type { AssistantSummary, AssistantTopicSummary, GroupSummary, ModelInfo, ModelPick, ModelSettings, TopicConfigView } from "../../../shared/types.ts";
 import { Icon } from "../icons.tsx";
 import { BrandIcon, brandForRef } from "../brand-icons.tsx";
-import { fitThinking, rosterOptions } from "../model-list.ts";
+import { fitThinking, modelName, rosterOptions, usableRoster } from "../model-list.ts";
 import {
   assistantSessionKey,
   loadAssistantTopicConfig,
@@ -19,7 +19,7 @@ import {
   setNotice,
   useApp,
 } from "../store.ts";
-import { useMenu } from "./use-menu.ts";
+import { menuItemsIn, useMenu } from "./use-menu.ts";
 
 type Role = "conversation" | "work" | "default";
 
@@ -43,7 +43,7 @@ export function composerModelHelper(params: {
   const { g, a, topic, parentGroup, topicConfig, models, settings } = params;
   const isGroupTopic = Boolean(g?.parentId);
   const isAssistantTopic = Boolean(!g && a && topic);
-  const nameOf = (ref: string) => models?.find((model) => model.ref === ref)?.name ?? ref;
+  const nameOf = (ref: string) => modelName(ref, models ?? undefined);
   const own = (role: Role): ModelPick | undefined => {
     if (role === "default") {
       if (isGroupTopic) return g!.overrides !== undefined ? readGroupDefaultModel(g!.overrides.models) : readGroupDefaultModel(g!.models);
@@ -147,12 +147,36 @@ export function ComposerPlus({
 }) {
   const s = useApp();
   const input = useRef<HTMLInputElement>(null);
-  const menu = useMenu("left");
+  const lastRoleRef = useRef<Role | null>(null);
   const [models, setModels] = useState<ModelInfo[] | null>(null);
   // 首页是照片、文件、对话模型、任务模型；点模型那行换成那一种的模型列表
   const [page, setPage] = useState<"main" | Role>("main");
+  const pageRef = useRef<"main" | Role>("main");
+  pageRef.current = page;
+  const menu = useMenu("left", {
+    onEscape: () => {
+      if (pageRef.current === "main") return false;
+      lastRoleRef.current = pageRef.current;
+      setPage("main");
+      return true;
+    },
+  });
   const photos = useRef<HTMLInputElement>(null);
   useEffect(() => { void loadModels().then((view) => setModels(view?.models ?? null)); }, []);
+  useEffect(() => {
+    if (!menu.menu) return;
+    const raf = requestAnimationFrame(() => {
+      const box = menu.box.current;
+      if (!box) return;
+      if (page === "main" && lastRoleRef.current) {
+        const target = box.querySelector<HTMLElement>(`[data-role-item="${lastRoleRef.current}"]`);
+        lastRoleRef.current = null;
+        if (target) { target.focus(); return; }
+      }
+      menuItemsIn(box)[0]?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [menu.menu, page]);
   const isGroupTopic = Boolean(g?.parentId);
   const isAssistantTopic = Boolean(!g && a && topic);
   const topicKey = isAssistantTopic ? assistantSessionKey(a!.id, topic!.id) : "";
@@ -161,7 +185,7 @@ export function ComposerPlus({
     if (a && topic && !g) void loadAssistantTopicConfig(a.id, topic.id);
   }, [a?.id, topic?.id, g?.id]);
   const settings = s.settings.settings.models;
-  const roster = settings.roster.filter((entry) => models?.some((model) => model.ref === entry.ref));
+  const roster = usableRoster(settings.roster, models ?? undefined);
   const switchable = Boolean(models && roster.length > 1 && (g || a));
 
   const parentGroup = isGroupTopic ? s.groups.find((item) => item.id === g!.parentId) : undefined;
@@ -210,12 +234,12 @@ export function ComposerPlus({
             <button role="menuitem" onClick={pickPhotos}><span className="pm-ic"><Icon name="image" size={19} /></span><span>{t("照片")}</span></button>
             <button role="menuitem" onClick={pickFiles}><span className="pm-ic"><Icon name="file" size={19} /></span><span>{t("文件")}</span></button>
             {roles.map(([role, icon, label]) => (
-              <button key={role} role="menuitem" onClick={() => setPage(role)}><span className="pm-ic"><Icon name={icon} size={19} /></span><span>{label}</span><small>{currentRef(role) ? <BrandIcon plain size={16} brand={brandForRef(currentRef(role), models ?? [], s.settings.settings.providers)} /> : null}<span>{current(role)}</span></small><Icon name="chev" size={15} /></button>
+              <button key={role} data-role-item={role} role="menuitem" onClick={() => { lastRoleRef.current = role; setPage(role); }}><span className="pm-ic"><Icon name={icon} size={19} /></span><span>{label}</span><small>{currentRef(role) ? <BrandIcon plain size={16} brand={brandForRef(currentRef(role), models ?? [], s.settings.settings.providers)} /> : null}<span>{current(role)}</span></small><Icon name="chev" size={15} /></button>
             ))}
           </> : <>
-            <button className="pm-back" onClick={() => setPage("main")}><span className="pm-ic"><Icon name="left" size={19} /></span><span>{roles.find(([role]) => role === page)![2]}</span></button>
+            <button role="menuitem" className="pm-back" onClick={() => setPage("main")}><span className="pm-ic"><Icon name="left" size={19} /></span><span>{roles.find(([role]) => role === page)![2]}</span></button>
             {/* 模型多了只滚列表，返回那行留在顶上 */}
-            <div className="pm-list">{[{ value: "", label: follow(page) }, ...rosterOptions(roster, own(page)?.ref, nameOf)].map((option) => (
+            <div className="pm-list">{[{ value: "", label: follow(page) }, ...rosterOptions(roster, own(page)?.ref, models ?? undefined)].map((option) => (
               <button key={option.value || "follow"} role="menuitemradio" aria-checked={option.value === (own(page)?.ref ?? "")} onClick={() => void choose(page, option.value)}>
                 <BrandIcon size={28} brand={brandForRef(option.value || inheritedRef(page), models ?? [], s.settings.settings.providers)} />
                 <span>{option.label}</span>
