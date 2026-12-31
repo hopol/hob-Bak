@@ -17,7 +17,7 @@ export function CardButtons({ card, label, onClick, children }: { card: CardActi
 }
 
 /** 服务端画好的二维码，自带白底，深色模式也扫得出来。 */
-function Qr({ svg, label }: { svg: string; label: string }) {
+export function Qr({ svg, label }: { svg: string; label: string }) {
   return <div className="ch-qr-frame" role="img" aria-label={label} dangerouslySetInnerHTML={{ __html: svg }} />;
 }
 

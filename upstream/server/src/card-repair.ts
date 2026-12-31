@@ -22,7 +22,7 @@ export function degradedCards(text: string, stopReason?: string): number[] {
 }
 
 /**
- * 让写这条回复的助手用「整理」模型（没单独选时跟随该对话的对话模型）把坏掉的卡片逐张重写，换回原文里原来的位置，前后的文字不动。
+ * 让写这条回复的助手用「整理」模型（没单独选时跟随任务执行模型）把坏掉的卡片逐张重写，换回原文里原来的位置，前后的文字不动。
  * 返回修好后的全文；一张也没修成（没配模型、调用失败、重写的还是坏的）返回 null，调用方照原文显示。
  */
 export async function repairCards(runtime: HobRuntime, assistantId: string, text: string, indices: readonly number[], place?: Place): Promise<string | null> {

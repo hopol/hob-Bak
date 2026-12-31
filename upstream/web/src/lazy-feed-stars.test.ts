@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
   deleteStar: vi.fn(),
   items: vi.fn(),
   profile: vi.fn(),
+  routine: vi.fn(),
   markRead: vi.fn(),
 }));
 
@@ -34,6 +35,7 @@ vi.mock("./theme.ts", () => ({
 }));
 
 let store: typeof import("./store.ts");
+let handlers: { onReconnect: () => void };
 
 beforeAll(async () => {
   vi.stubGlobal("location", { search: "", hash: "" });
@@ -76,13 +78,12 @@ beforeEach(() => {
     delegations: [],
     routines: [],
     approvals: [],
-    homeSuggestions: [],
     settings: { revision: 1, settings: baseSettings },
     feedUnreadCount: 3,
   });
   api.groups.mockResolvedValue([]);
   api.apps.mockResolvedValue({ apps: [] });
-  api.events.mockReturnValue(() => undefined);
+  api.events.mockImplementation((on) => { handlers = on; return () => undefined; });
   api.visibility.mockResolvedValue(undefined);
   api.items.mockResolvedValue({
     items: [
@@ -295,5 +296,21 @@ describe("feed / stars 懒加载与精准星标状态", () => {
     expect(store.getState().feedError).toContain("网络波动");
     await store.ensureHomeFeed();
     expect(api.feed).toHaveBeenCalledTimes(1);
+  });
+
+  it("首屏的定时任务是瘦身版：打开时取全的；重连又收到瘦身版，正开着的那条不丢正文", async () => {
+    const full = { id: "r-1", assistantId: "hob", name: "日报", instruction: "整理昨天的进展", schedules: ["0 9 * * *"], active: true, createdAt: "2026-01-01", runs: [] };
+    api.bootstrap.mockResolvedValue({ ...(await api.bootstrap()), routines: [{ ...full, lean: true, instruction: "" }] });
+    api.routine.mockResolvedValue({ routine: full });
+    await store.start();
+    handlers.onReconnect();
+    await vi.waitFor(() => expect(store.getState().routines[0]).toMatchObject({ lean: true, instruction: "" }));
+    store.openRoutine("r-1");
+    await store.loadRoutine("r-1");
+    api.routine.mockReturnValue(new Promise(() => undefined));
+    handlers.onReconnect();
+    await vi.waitFor(() => expect(api.routine).toHaveBeenCalledTimes(2));
+    expect(store.getState().routines[0]).toMatchObject({ instruction: "整理昨天的进展" });
+    expect(store.getState().routines[0]!.lean).toBeUndefined();
   });
 });

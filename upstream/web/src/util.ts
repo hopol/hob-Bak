@@ -1,22 +1,12 @@
 // 时间与 cron 的显示/解析。界面文字用中文，时间格式照设计稿（今天 10:05 / 昨天 17:05 / 10月30日 09:00）。
 import { cronText as cronIn, timePointText as timePointIn } from "../../shared/cron-text.ts";
 import { fmtDuration } from "../../shared/activity-text.ts";
-import { currentLocale, t } from "../../shared/i18n.ts";
+import { currentLocale, sendName, t } from "../../shared/i18n.ts";
 import type { Locale } from "../../shared/i18n.ts";
 import type { RoutineRun } from "../../shared/types.ts";
 
-export { fmtDuration };
+export { fmtDuration, sendName };
 
-/**
- * 名字嵌进中文句子：中文名直接连着写，英文名和前后的汉字之间留一个空格（「给 Hob 发消息」「给服务器发消息」）。
- * tail=false：后面紧跟标点或句子结束，不留后空格。
- */
-export function sendName(name: string, tail = true): string {
-  // 中英文之间补空格是中文排版的规矩，英文句子里的空格由译文自己带
-  if (currentLocale() === "en") return name;
-  const latin = (c: string | undefined) => Boolean(c && /[A-Za-z0-9]/.test(c));
-  return `${latin(name[0]) ? " " : ""}${name}${tail && latin(name.at(-1)) ? " " : ""}`;
-}
 const WEEK = ["日", "一", "二", "三", "四", "五", "六"];
 
 export function clock(d: Date): string {
@@ -52,8 +42,8 @@ function dayLabel(d: Date, diff: number, time: string, locale?: Locale): string 
   return `${monthDay(d, locale)} ${time}`;
 }
 
-/** 2027-01-23 → 2027年1月23日，就是这一天，不按时区换算 */
-export const fmtDay = (day: string): string => monthDay(new Date(`${day}T00:00`), undefined, true);
+/** 2027-01-23 → 2027年1月23日，就是这一天，不按时区换算；带时刻的按本地是哪一天写 */
+export const fmtDay = (day: string): string => monthDay(new Date(day.includes("T") ? day : `${day}T00:00`), undefined, true);
 
 /** 对话里用的完整时间：今天 10:05 / 昨天 17:05 / 10月30日 09:00 */
 export function fmtWhen(iso: string, now = new Date(), locale?: Locale): string {

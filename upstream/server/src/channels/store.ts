@@ -42,6 +42,10 @@ export interface Destination {
   chat?: ChatRef;
   /** chat 是私聊 */
   private?: true;
+  /** 借用别人接着的线路发出，或回复借用消息的轮次 */
+  borrowed?: true;
+  /** 定时任务等程序主动指定线路的轮次：不显示半截草稿和正在做什么 */
+  auto?: true;
 }
 
 interface ChannelMap {
@@ -83,6 +87,10 @@ export interface ChannelPost {
   itemId?: string;
   /** 收到的消息 */
   from?: "user";
+  /** 借用别人接着的线路发出的消息 */
+  borrowed?: true;
+  /** 群成员发言人 id（借用或回溯时识别是谁发的） */
+  speaker?: string;
   /** 助手给这条消息点的表情 */
   reacted?: string;
   /** 这条回复之前对话里的灰色提示，放在开头 */
@@ -185,7 +193,7 @@ export class ChannelStore {
 
   setDestination(node: OwnerNode, next: Destination, at: string): void {
     const key = nodeKey(node), old = this.map.destinations[key];
-    if (old?.to === next.to && old.chat?.chatId === next.chat?.chatId && old.chat?.threadId === next.chat?.threadId) return;
+    if (old?.to === next.to && old.chat?.chatId === next.chat?.chatId && old.chat?.threadId === next.chat?.threadId && Boolean(old?.borrowed) === Boolean(next.borrowed)) return;
     this.map.destinations[key] = { ...next, since: old?.to === next.to ? old.since : at };
     this.saveMap();
   }
@@ -292,5 +300,10 @@ export class ChannelStore {
   /** 这条线路上还没发完的，从旧到新。 */
   waiting(lineId: string): ChannelPost[] {
     return [...this.posts.values()].filter((post) => post.line === lineId && post.todo).sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  /** 这条线路上的全部记录，按记录顺序（旧到新）。 */
+  postsOfLine(lineId: string): ChannelPost[] {
+    return [...this.posts.values()].filter((post) => post.line === lineId);
   }
 }

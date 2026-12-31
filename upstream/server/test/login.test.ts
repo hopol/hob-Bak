@@ -13,7 +13,6 @@ import { DesktopToolSession, desktopScreenUsers, filledSecretsFor } from "../src
 import { ADD_PASSKEY_DESCRIPTION, credentialCandidates, decideLogin, fillLoginPage, hostsMatch, inspectCurrentPage, loginCard, matchingCandidates, pageInfo, prepareLogin, preparePasskeyAdd, rememberAutoLogin, savedUriFor, type PageInfo } from "../src/login.ts";
 import { PasskeySession, passkeySessions, stopPasskeySessions } from "../src/passkey.ts";
 import { readLoginAuto, saveLoginAuto } from "../src/login-auto.ts";
-import { answerLoginCapture } from "../src/login-capture.ts";
 import { generateSaveAndFill } from "../src/new-password.ts";
 import { writeSecret } from "../src/secrets.ts";
 import { saveTotpFromPage } from "../src/totp-setup.ts";
@@ -61,11 +60,11 @@ describe("通行密钥页：存了通行密钥、插件开了「使用通行密�
     },
   }) as any;
 
-  it("开关关着：页面上没有账号密码框、登录存了通行密钥 → 自己登录卡，卡上和回模型的那句都说清开关在哪，不让人白找登录框", async () => {
+  it("开关关着：不出卡，告诉助手存着通行密钥、开关在哪，先看页面上有没有别的方式", async () => {
     const hob = makeHob();
     try {
       const prepared = await decideLogin(makeRuntime(hob), "hob", "passkey.example.org", undefined, page("https://passkey.example.org/login"), {action:"passkey"});
-      expect(prepared).toMatchObject({kind:"self",detail:expect.stringContaining("使用通行密钥")});
+      expect(prepared).toMatchObject({kind:"message",text:expect.stringMatching(/「设置 → 密码 → 使用通行密钥」[^]*别的方式/)});
     } finally { hob.close(); }
   });
 
@@ -90,7 +89,7 @@ describe("通行密钥页：存了通行密钥、插件开了「使用通行密�
     } finally { hob.close(); }
   });
 
-  it("登录没存通行密钥：隐式触发时不走这条路（照旧回「没有账号密码框」），助手明说 passkey 时自己登录卡并指路 add_passkey", async () => {
+  it("登录没存通行密钥：隐式触发时不走这条路（照旧回「没有账号密码框」），助手明说 passkey 时说清没存", async () => {
     const hob = makeHob();
     try {
       const implicit = await decideLogin(makeRuntime(hob, { usesPasskeys: true, logins: [logins[1]] }), "hob", "passkey.example.org", undefined, page("https://passkey.example.org/login"));
@@ -98,7 +97,7 @@ describe("通行密钥页：存了通行密钥、插件开了「使用通行密�
       if (implicit.kind !== "message") throw new Error("unreachable");
       expect(implicit.text).toContain("check_action");
       const explicit = await decideLogin(makeRuntime(hob, { usesPasskeys: true, logins: [logins[1]] }), "hob", "passkey.example.org", undefined, page("https://passkey.example.org/login"), { action:"passkey" });
-      expect(explicit).toMatchObject({kind:"self",detail:expect.stringContaining("通行密钥")});
+      expect(explicit).toMatchObject({kind:"message",text:expect.stringContaining("通行密钥")});
     } finally { hob.close(); }
   });
 
@@ -115,7 +114,7 @@ describe("通行密钥页：存了通行密钥、插件开了「使用通行密�
       plugins.usesPasskeys = () => false;
       const names = buildRouterTools(hob.runtime, "hob").map((tool) => tool.name);
       expect(names).toContain("add_passkey");
-      expect(Object.keys(buildRouterTools(hob.runtime,"hob").find(t=>t.name==="login")!.parameters.properties)).toEqual(["site","reason","account","action","form","usernameField","codeField","submitter","submit"]);
+      expect(Object.keys(buildRouterTools(hob.runtime,"hob").find(t=>t.name==="login")!.parameters.properties)).toEqual(["site", "reason", "account", "password", "action","form","usernameField","codeField","submitter","submit"]);
       const tool = buildRouterTools(hob.runtime, "hob").find((item) => item.name === "add_passkey")!;
       expect(tool.description).toBe(ADD_PASSKEY_DESCRIPTION);
       expect(Object.keys(tool.parameters.properties)).toEqual(["site", "account"]);
@@ -166,7 +165,7 @@ describe("通行密钥页：存了通行密钥、插件开了「使用通行密�
       const prepared = await prepareLogin(runtime, "hob", "passkey.example.org",undefined,{action:"passkey"});
       expect(prepared.kind === "failed" ? prepared.text : prepared.kind).toBe("message");
       if (prepared.kind !== "message") throw new Error("unreachable");
-      expect(prepared.text).toBe("已按你之前的允许，用 lin@example.com 的通行密钥登录 passkey.example.org：Hob 把通行密钥挂到了这个页面上（2 分钟内有效）。现在去点页面上的登录或验证按钮，网站发起验证时由 Hob 回应；验证完或 2 分钟后 Hob 会把通行密钥摘掉，没等到验证会告诉你。");
+      expect(prepared.text).toBe("已按你之前的允许，用 lin@example.com 的通行密钥登录 passkey.example.org：Hob 把通行密钥挂到了这个页面上（2 分钟内有效）。现在去点页面上的登录或验证按钮，网站发起验证时由 Hob 回应；页面在这之前自己弹过验证、还在等的，先刷新再点；验证完或 2 分钟后 Hob 会把通行密钥摘掉，没等到验证会告诉你。");
       // 挂上了：开了 WebAuthn、建了认证器、装了这把钥匙；还挂着（等网站回应）
       expect(sent.slice(0, 3)).toEqual(["WebAuthn.enable", "WebAuthn.addVirtualAuthenticator", "WebAuthn.addCredential"]);
       expect(passkeySessions(runtime)).toHaveLength(1);
@@ -207,7 +206,7 @@ describe("login safety boundaries", () => {
       const tool = buildRouterTools(hob.runtime, "hob").find((tool) => tool.name === "login")!;
       expect(tool).toBeDefined();
       expect(tool.parameters.properties).toEqual({ site: expect.anything(), reason: expect.anything() });
-      expect(tool.description).toBe("请用户在云桌面里登录一个网站：会出一张卡，用户登录完会告诉你；共享登录屏幕之间共用登录态，独立登录屏幕各自单独保存。site 写哪个网站，reason 一句话写为什么要登录。");
+      expect(tool.description).toBe("要填密码的网站，请用户在云桌面里登录：会出一张卡，用户登录完会告诉你；共享登录屏幕之间共用登录态，独立登录屏幕各自单独保存。site 写哪个网站，reason 一句话写为什么要登录。");
       expect(buildRouterTools(hob.runtime, "hob").some((tool) => tool.name === "login")).toBe(true);
     } finally { hob.close(); }
   });
@@ -328,7 +327,7 @@ describe("login safety boundaries", () => {
     }
   });
 
-  it("updates existing same-site same-username login in entry approval and login capture instead of creating duplicates", async () => {
+  it("updates existing same-site same-username login in entry approval instead of creating duplicates", async () => {
     const hob = makeHob();
     const values = ["", ""];
     const fakePage = fakeLoginDom(()=>"https://registry.example.test/packages/demo/settings","both",(index,value)=>{values[index]=value});
@@ -430,11 +429,11 @@ describe("验证码页：存了两步验证密钥、插件开了代填才由 Hob
     },
   }) as any;
 
-  it("开关关着：请用户自己填，原因里说在哪个插件的设置里开", async () => {
+  it("开关关着：不出卡，告诉助手开关在哪", async () => {
     const hob = makeHob();
     try {
       const prepared = await decideLogin(makeRuntime(hob), "hob", "bank.example.org", undefined, otpPage("http://bank.example.org/verify"), {action:"totp"});
-      expect(prepared).toMatchObject({kind:"self",detail:expect.stringContaining("代填两步验证码")});
+      expect(prepared).toMatchObject({kind:"message",text:expect.stringContaining("「设置 → 密码 → 代填两步验证码」")});
       expect(JSON.stringify(prepared)).not.toContain(TOTP);
     } finally { hob.close(); }
   });
@@ -453,9 +452,9 @@ describe("验证码页：存了两步验证密钥、插件开了代填才由 Hob
     const hob = makeHob();
     try {
       const noSecret = await decideLogin(makeRuntime(hob, { fillsTotp: true, logins: [logins[1]] }), "hob", "bank.example.org", undefined, otpPage("http://bank.example.org/verify"), {action:"totp"});
-      expect(noSecret).toMatchObject({kind:"self",detail:expect.stringContaining("没有存两步验证密钥")});
+      expect(noSecret).toMatchObject({kind:"message",text:expect.stringContaining("没有存两步验证密钥")});
       const none = await decideLogin(makeRuntime(hob, { fillsTotp: true, logins: [] }), "hob", "bank.example.org", undefined, otpPage("http://bank.example.org/verify"), {action:"totp"});
-      expect(none).toMatchObject({kind:"self",detail:expect.stringContaining("没有保存")});
+      expect(none).toMatchObject({kind:"message",text:expect.stringContaining("密码库里没有")});
       const mismatch = await decideLogin(makeRuntime(hob, { fillsTotp: true }), "hob", "bank.example.org", undefined, otpPage("http://bank-example.net.verify-login.io/verify"), {action:"totp"});
       expect(mismatch.kind).toBe("mismatch");
     } finally { hob.close(); }
@@ -1329,7 +1328,7 @@ describe("多屏幕登录解耦与隔离（票 427）", () => {
       expect((await answerApproval(hob.runtime, "q-switched-session", { key: "B" })).status).toBe(409);
       expect(seenScreens).toEqual([]);
 
-      // 会话切回主屏后在独立屏挂起卡上点「我自己登录」：保留原 screenA.id，不串主屏；重复候选在独立屏下自动去重且正常填表
+      // 会话切回主屏后在独立屏挂起卡上点「去网页上登录」：保留原 screenA.id，不串主屏；重复候选在独立屏下自动去重且正常填表
       hob.runtime.store.saveApproval({
         id: "q-iso-self-switch",
         assistantId: "hob",

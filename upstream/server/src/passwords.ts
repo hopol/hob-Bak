@@ -18,6 +18,7 @@ import type {
 } from "../../shared/types.ts";
 import { loginKeys } from "../../shared/passwords.ts";
 import { userDb, type UserDb } from "./db.ts";
+import { signIns } from "./sign-ins.ts";
 import { sandboxFor } from "./sandbox/index.ts";
 import { openChecked, realInside } from "./sandbox/workspace.ts";
 import { parseTotpSecret, totpAt } from "./totp.ts";
@@ -637,7 +638,7 @@ export async function listPasswords(home: string, nowMs: number = Date.now()): P
   logins.sort((a, b) => a.name.localeCompare(b.name, "zh-CN") || a.username.localeCompare(b.username, "zh-CN"));
   deleted.sort((a, b) => (b.deletedAt ?? "").localeCompare(a.deletedAt ?? "") || a.name.localeCompare(b.name, "zh-CN"));
   const folders = [...folderSet].sort((a, b) => a.localeCompare(b, "zh-CN"));
-  return { logins, deleted, folders };
+  return { logins, deleted, folders, signIns: signIns(home) };
 }
 
 /** 凭据协议读密（供 MCP credentials_secret 用：含 passkeys 私钥，只在 Hob 填写/认证时经过内存）。 */

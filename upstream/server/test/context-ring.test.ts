@@ -76,7 +76,7 @@ describe("执行过程的上下文进度条与压缩态（489）", () => {
       await state.session!.compact();
 
       const compacting = activities.find((activity) => activity?.state === "compacting");
-      expect(compacting?.label).toBe("正在压缩上下文…");
+      expect(compacting?.label).toBe("正在整理前面的对话…");
       // 空闲会话压缩结束：状态行收起
       expect(activities.at(-1)).toBeNull();
       // 压缩后比例刷新（拿得到就带）
@@ -108,8 +108,8 @@ describe("执行过程的上下文进度条与压缩态（489）", () => {
         return status === "waiting" || status === "stuck" || status === "failed" || status === "done";
       }, 30_000);
 
-      // 活动流里有一行「正在压缩上下文…」（进行中状态行 / 正在做显示它）；连着重试不重复刷
-      const lines = hob.runtime.store.job(job.id)!.activity.filter((line) => line.text === "正在压缩上下文…");
+      // 活动流里有一行「正在整理前面的对话…」（进行中状态行 / 正在做显示它）；连着重试不重复刷
+      const lines = hob.runtime.store.job(job.id)!.activity.filter((line) => line.text === "正在整理前面的对话…");
       expect(lines.length).toBeGreaterThanOrEqual(1);
       expect(lines.at(-1)?.verb).toBe("说");
       // 压缩态先 true 后收起；比例拿得到就是 0–100 的数字

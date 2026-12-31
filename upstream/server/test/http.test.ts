@@ -39,6 +39,37 @@ describe("助手说明接口", () => {
   });
 });
 
+describe("列表和首屏的瘦身版", () => {
+  it("lean=1 只带列表画得到的，全的在详情里；不带这个参数的照旧给全", async () => {
+    const hob = makeHob();
+    try {
+      const { app, cookie } = await appWithCookie(hob.runtime, hob.home);
+      const get = async (path: string) => { const res = await app.request(path, { headers: { cookie } }); expect(res.status).toBe(200); return res.json(); };
+      const { store } = hob.runtime, now = new Date().toISOString(), long = "很长的正文。".repeat(200);
+      const line = (n: number) => ({ at: now, verb: "跑" as const, text: `第 ${n} 行` });
+      store.saveJob({ id: "t-lean", assistantId: "hob", title: "测试", instruction: long, summary: long, status: "done", createdAt: now, endedAt: now, stats: { reads: 0, commands: 0, edits: 0 }, activity: [1, 2, 3].map(line) });
+      store.saveRoutine({ id: "r-lean", assistantId: "hob", name: "日报", instruction: long, schedules: ["0 9 * * *"], active: false, createdAt: now, runs: [{ at: now, jobId: "t-lean", status: "done" }, { at: now, jobId: "t-old", status: "done" }], check: { script: "echo 1", then: "job" } });
+      for (const [id, endedAt] of [["dg-live", undefined], ["dg-new", now], ["dg-old", "2020-01-01T00:00:00.000Z"]] as const) store.saveDelegation({ id, from: "hob", to: "hob", text: long, createdAt: now, status: endedAt ? "done" : "running", jobIds: [], ...(endedAt ? { endedAt } : {}) });
+
+      const [lean, full] = [await get("/api/bootstrap?lean=1"), await get("/api/bootstrap")];
+      const routine = lean.routines.find((one: { id: string }) => one.id === "r-lean");
+      expect(routine).toMatchObject({ lean: true, name: "日报", instruction: "", check: { script: "", then: "job" } });
+      expect(routine.runs).toHaveLength(1);
+      expect(lean.delegations.map((one: { id: string }) => one.id).sort()).toEqual(["dg-live", "dg-new"]);
+      expect(full.routines.find((one: { id: string }) => one.id === "r-lean")).toMatchObject({ instruction: long, check: { script: "echo 1" } });
+      expect(full.delegations).toHaveLength(3);
+      expect((await get("/api/routines/r-lean")).routine).toMatchObject({ instruction: long, check: { script: "echo 1" } });
+      expect((await app.request("/api/routines/r-none", { headers: { cookie } })).status).toBe(404);
+
+      const job = (await get("/api/jobs?lean=1")).jobs[0];
+      expect(job).toMatchObject({ lean: true, title: "测试", instruction: "", activity: [line(3)] });
+      expect(job.summary).toHaveLength(200);
+      expect((await get("/api/jobs")).jobs[0]).toMatchObject({ instruction: long, summary: long });
+      expect((await get("/api/jobs/t-lean/transcript")).job.instruction).toBe(long);
+    } finally { hob.close(); }
+  });
+});
+
 describe("全局规则", () => {
   it("文件缺失时读取为空且不重建，提示词仍可构建", async () => {
     const hob = makeHob();

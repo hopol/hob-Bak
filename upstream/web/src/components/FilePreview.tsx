@@ -427,7 +427,7 @@ export function CsvView({ text, tsv }: { text: string; tsv: boolean }) {
 }
 
 /** 带引号的 CSV 单元格也能拆对：几行手写，不引依赖。 */
-function parseDelimited(text: string, delim: string): string[][] {
+export function parseDelimited(text: string, delim: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";

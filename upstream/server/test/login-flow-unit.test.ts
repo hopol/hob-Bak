@@ -302,7 +302,7 @@ describe("后到结果回送原任务、单次唤醒去重、接管中止与失�
       flow.dispose();
 
       hob.runtime.store.saveApproval({
-        id: "q-capture-pending",
+        id: "q-self-pending",
         source: "router",
         assistantId: "hob",
         title: "需要登录：journal.example.org",
@@ -314,17 +314,11 @@ describe("后到结果回送原任务、单次唤醒去重、接管中止与失�
           site: "journal.example.org",
           reason: "自己登录",
           screenId: "hob",
-          capture: {
-            host: "journal.example.org",
-            username: "u@example.org",
-            providers: [{ provider: "vault", providerName: "测试密码库" }],
-            state: "pending",
-          },
         },
       });
       hob.runtime.bus.emit({ type: "desktop-control", screen: "hob", taken: false });
       await new Promise((resolve) => setTimeout(resolve, 650));
-      expect(hob.runtime.store.approval("q-capture-pending")?.status).toBe("pending");
+      expect(hob.runtime.store.approval("q-self-pending")?.status).toBe("pending");
     } finally {
       unwatch();
       hob.close();

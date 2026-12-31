@@ -342,18 +342,18 @@ it("助手给用户的话点表情：换成飞书自己的名字，没有的报�
   await expect(conn.react!("om_7", "🛶")).rejects.toThrow("🛶");
 });
 
-it("卡片：表单一次填完交上来，漏填弹提示，原消息换成结果；提示过了时限就发一条", async () => {
+it("卡片：表单一次填完交上来，填得不对弹提示，原消息换成结果；提示过了时限就发一条", async () => {
   await setup();
-  hob!.faux.setResponses([text('<card title="订座"><text>靠窗</text><input name="who" label="名字" required /><date name="day" label="哪天" /><choice name="seat" label="位置" options="窗边|里间" allow-custom /><choice name="more" label="另外要" options="蜡烛|插座" multiple /><toggle name="kid" label="有孩子" /><button submit variant="danger">就订这个</button><button url="https://a.example/menu">看菜单</button></card>'), text("订好了")]);
+  hob!.faux.setResponses([text('<card title="订座"><text>靠窗</text><input name="who" label="人数" type="number" required /><date name="day" label="哪天" /><choice name="seat" label="位置" options="窗边|里间" allow-custom /><choice name="more" label="另外要" options="蜡烛|插座" multiple /><toggle name="kid" label="有孩子" /><button submit variant="danger">就订这个</button><button url="https://a.example/menu">看菜单</button></card>'), text("订好了")]);
   fake.say("帮我订座");
   await until(() => fake.sent().length);
   expect(JSON.parse(fake.sent()[0]!.body.content.replace(/c-\w+(?=\.a0)/g, "c-1"))).toMatchSnapshot();
-  const form = { f_who: "", f_day: "2026-03-05 +0800", f_seat: "__custom__", f_seat__custom: "门口", f_more: ["插座"], f_kid: true };
-  expect(await fake.press("就订这个", form)).toEqual({ toast: { type: "info", content: expect.stringContaining("名字") } });
-  expect(await fake.press("就订这个", { ...form, f_who: "小满" })).toEqual({});
+  const form = { f_who: "几个人", f_day: "2026-03-05 +0800", f_seat: "__custom__", f_seat__custom: "门口", f_more: ["插座"], f_kid: true };
+  expect(await fake.press("就订这个", form)).toEqual({ toast: { type: "info", content: expect.stringContaining("人数") } });
+  expect(await fake.press("就订这个", { ...form, f_who: "17" })).toEqual({});
   await until(() => fake.texts().includes("订好了"));
   const record = hob!.runtime.store.cards().at(-1)!;
-  expect(record.result!.values).toMatchObject({ who: "小满", day: "2026-03-05", seat: "__custom__", seat__custom: "门口", more: ["插座"], kid: true });
+  expect(record.result!.values).toMatchObject({ who: 17, day: "2026-03-05", seat: "__custom__", seat__custom: "门口", more: ["插座"], kid: true });
   const done = fake.sent().find((call) => call.method === "PATCH")!;
   expect(all(done.content.body).filter((item) => item.behaviors?.[0].type === "callback")).toEqual([]);
   expect(await fake.press("就订这个")).toEqual({ toast: { type: "info", content: "该卡片已提交。" } });

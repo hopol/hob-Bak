@@ -1,8 +1,10 @@
-// 列出从别的设备能打开 Hob 的候选地址（供接入电脑命令和卡片选用）。
+// 列出从别的设备能打开 Hob 的候选地址（供接入电脑的命令和卡片、手机登录的二维码选用）。
 import { isIP } from "node:net";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
+import type { Context } from "hono";
 import type { HobAddress, HobAddressKind } from "../../shared/computers.ts";
 import { t } from "../../shared/i18n.ts";
+import { forwardedPrefix, requestOrigin } from "./apps.ts";
 import { checkAddress } from "./computers/cli-connect.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { isPublicAddress } from "./sandbox/public-address.ts";
@@ -102,7 +104,13 @@ export function hobAddresses(runtime: HobRuntime, current?: string, options: Hob
   return items.sort((a, b) => rankOf(a) - rankOf(b));
 }
 
-/** 挑出接入电脑用的地址；requested 不在候选里或没有可用地址时抛错。 */
+/** 用户现在打开 Hob 用的地址 */
+export function openedAddress(c: Context): string | undefined {
+  const origin = requestOrigin(c.req.raw);
+  return origin && `${origin.origin}${forwardedPrefix(c.req.header("x-forwarded-prefix"))}`;
+}
+
+/** 挑出给别的设备用的地址；requested 不在候选里或没有可用地址时抛错。 */
 export function pickHobAddress(
   runtime: HobRuntime,
   current?: string,
@@ -111,7 +119,7 @@ export function pickHobAddress(
 ): { address: string; addresses: HobAddress[] } {
   const addresses = hobAddresses(runtime, current, options);
   if (addresses.length === 0) {
-    throw new Error(t("当前打开 Hob 的地址不能用于接入电脑，请改用 https 地址或 IP 地址打开 Hob 后重试。"));
+    throw new Error(t("当前打开 Hob 的地址不能在其他设备上使用，请改用 https 地址或 IP 地址打开 Hob 后重试。"));
   }
   if (requested !== undefined) {
     const trimmed = requested.trim().replace(/\/+$/, "");

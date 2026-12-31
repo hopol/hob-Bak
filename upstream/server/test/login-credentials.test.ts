@@ -750,7 +750,7 @@ describe("候选排序与来源复用安全边界（不扩大授权、页签、�
 
   });
 
-  it("findMatchingCredential 严格限定在单个目标库内查找，且遇故障不抛出未捕获异常", async () => {
+  it("findMatchingCredential 严格限定在单个目标库内查找，读不到时说清原因，不当成没存过", async () => {
     const hob = makeHob(); hobs.push(hob);
     const runtime = {
       ...hob.runtime,
@@ -766,8 +766,8 @@ describe("候选排序与来源复用安全边界（不扩大授权、页签、�
       },
     } as any;
 
-    // 查 bitwarden 失败时返回 undefined，不串去返回 vault 的条目
-    expect(await findMatchingCredential(runtime, "hob", "bitwarden", "https://forum.example.net/login", "forum.example.net", "lin@example.com")).toBeUndefined();
+    // 查 bitwarden 失败时不串去返回 vault 的条目，也不说没有：照着存会多出一条重复的
+    expect(await findMatchingCredential(runtime, "hob", "bitwarden", "https://forum.example.net/login", "forum.example.net", "lin@example.com").catch((error: Error) => error.message)).toBe("Bitwarden 已锁定，请解锁后再保存。");
     // 查 vault 正常命中
     expect(await findMatchingCredential(runtime, "hob", "vault", "https://forum.example.net/login", "forum.example.net", "lin@example.com")).toMatchObject({ id: "v-1" });
   });
@@ -988,14 +988,13 @@ describe("B+C 组合回归：未配置 / 读取关闭 / 锁定 / 通行密钥无
     expect(decision.text).toContain("TempBW");
     expect(decision.text).toContain("已锁定");
 
-    // 对照：TempBW 恢复正常且确实无记录时，交接卡说明未保存。
+    // 对照：TempBW 恢复正常且确实无记录时，告诉助手没有保存，让它换别的方式。
     installFakeBitwarden(hob, { id: "temp-bw", displayName: "TempBW", mode: "ok", logins: [] });
     await host.reload("temp-bw");
     const healthyDecision = await decideLogin(hob.runtime, "hob", "http://phish.example.test/passkey-only", undefined, passkeyOnlyPage,{action:"passkey"});
-    expect(healthyDecision.kind).toBe("self");
-    if (healthyDecision.kind !== "self") throw new Error("unreachable");
-    expect(healthyDecision.detail).toContain("没有保存");
-    expect(healthyDecision.detail).not.toContain("已锁定");
+    if (healthyDecision.kind !== "message") throw new Error(healthyDecision.kind);
+    expect(healthyDecision.text).toContain("密码库里没有");
+    expect(healthyDecision.text).not.toContain("已锁定");
   });
 
   it("selectEntryProviders 按 显式指定 > general.passwordsSaveTo > 自带 vault 排序，并在设定插件不可用时回退 vault", async () => {

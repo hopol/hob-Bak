@@ -1,5 +1,7 @@
 // 群的话题：桌面左栏的二级页、手机的话题列表、开话题对话框。
 // 行怎么分组、头像取谁在 ../topics.ts，左栏话题行的待办标签在 ./status-meta.tsx，这里只管画。
+import { AgentTag } from "../brand-icons.tsx";
+import { asksUser } from "../../../shared/activity-text.ts";
 import { t } from "../../../shared/i18n.ts";
 import { memo, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -15,11 +17,11 @@ import {
   closeAssistantTopic,
   closeTopic,
   goHome,
+  jumpToJob,
   leaveTopicList,
   openAssistantMain,
   openAssistantTopic,
   openGroupHome,
-  openJob,
   openNewAssistantTopic,
   openGroupSheet,
   openAssistantSheet,
@@ -102,7 +104,7 @@ function groupPlaceWaiting(
   delegations: State["delegations"] | undefined,
 ): boolean {
   for (const ap of Object.values(approvals ?? {})) {
-    if (ap.status === "pending" && ap.source !== "job" && ap.groupId === groupId) return true;
+    if (ap.status === "pending" && asksUser(ap) && ap.groupId === groupId) return true;
   }
   for (const dg of Object.values(delegations ?? {})) {
     if (dg.status === "waiting" && dg.fromGroupId === groupId) return true;
@@ -432,7 +434,7 @@ function buildAssistantFlags(
   const waitingTopics = new Set<string>();
   const busyTopics = new Set<string>();
   for (const ap of Object.values(approvalsMap ?? {})) {
-    if (ap.status !== "pending" || ap.assistantId !== assistantId || ap.groupId || ap.source === "job") continue;
+    if (ap.status !== "pending" || ap.assistantId !== assistantId || ap.groupId || !asksUser(ap)) continue;
     if (ap.topicId) waitingTopics.add(ap.topicId);
     else mainWaiting = true;
   }
@@ -622,13 +624,13 @@ export function PlaceJobs({ ids, where = true }: { ids: string[]; where?: boolea
       {jobs.map((job) => {
         const a = s.assistants.find((x) => x.id === job.assistantId);
         const place = s.groups.find((g) => g.id === job.groupId);
-        const parts = [a?.name ?? job.assistantId, where ? (place?.parentId ? t("「{name}」", { name: place.name }) : t("综合")) : "", `${JOB_STATUS[job.status].text} ${fmtElapsed(job.startedAt ?? job.createdAt)}`].filter(Boolean);
+        const parts = [a?.name ?? job.assistantId, where ? (place?.parentId ? t("「{name}」", { name: place.name }) : t("综合")) : "", job.retrying ?? `${JOB_STATUS[job.status].text} ${fmtElapsed(job.startedAt ?? job.createdAt)}`].filter(Boolean);
         return (
-          <button key={job.id} className="gm-row" onClick={() => openJob(job.id)}>
+          <button key={job.id} className="gm-row" onClick={() => void jumpToJob(job.id)}>
             {a ? <Avatar assistantId={a.id} sprite={a.sprite} size={30} /> : null}
             <span>
               <strong>{job.title}</strong>
-              <small>{parts.join(" · ")}</small>
+              <small>{job.agent ? <><AgentTag agent={job.agent} /> · </> : null}{parts.join(" · ")}</small>
             </span>
             <Icon name="chev" size={13} />
           </button>
@@ -753,7 +755,7 @@ export function ClosedTopic({ g }: { g: GroupSummary | AssistantTopicSummary }) 
         <div className="comp closed-comp">
           <div className="closed-main">
             <strong>{t("这个话题已关闭")}</strong>
-            {g.closeNote ? <span className="closed-note">{g.closeNote}</span> : null}
+            {g.closeNote ? <span className="closed-note">{plainText(g.closeNote)}</span> : null}
             {error ? <span className="badline">{t("重新打开失败：{error}", { error })}</span> : null}
           </div>
           <button

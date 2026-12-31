@@ -6,10 +6,8 @@ import { applySettingsPatch } from "../src/settings-areas.ts";
 import { makeHob } from "./helpers.ts";
 import { fileOf, writeFileSync } from "./stored-files.ts";
 
-// collectFacts 是 homeMaterial 的第一步。监视实际调用边界，避免同模块导出 spy
-// 拦不到内部 homeMaterial 调用而产生假通过；allItems 同时覆盖后续会话扫描。
 describe("设置只重载受影响的模块", () => {
-  it("超过 500 条的会话开启首页推荐，普通 HTTP 保存不扫描材料且在 100ms 内返回", async () => {
+  it("超过 500 条的会话，普通 HTTP 保存不扫描材料且在 100ms 内返回", async () => {
     const hob = makeHob({ port: 31503 }, { followUpSuggestions: true, models: [{ id: "faux-1" }, { id: "faux-2" }] });
     try {
       const timestamp = new Date().toISOString();
@@ -24,7 +22,7 @@ describe("设置只重载受影响的模块", () => {
       await hob.runtime.models.get();
       const material = vi.spyOn(hob.runtime.proactive, "collectFacts");
       const items = vi.spyOn(hob.runtime.router, "allItems");
-      const reload = vi.spyOn(hob.runtime.homeSuggestions, "reload");
+      const reload = vi.spyOn(hob.runtime.ideas, "reload");
       const routines = vi.spyOn(hob.runtime.routines, "reload");
       const app = createApp(hob.runtime, { home: hob.home });
       const login = await app.request("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: "test" }) });
@@ -52,32 +50,28 @@ describe("设置只重载受影响的模块", () => {
     } finally { hob.close(); }
   });
 
-  it("开关和时区实际变化才重载；关闭不扫描，开启及改时区重算；相同值、失败不触发", async () => {
+  it("开关和时区实际变化才重载；相同值、失败不触发", async () => {
     const hob = makeHob({ port: 31503 }, { followUpSuggestions: true });
     try {
       const ctx = { runtime: hob.runtime, home: hob.home, releaseSessions: vi.fn() };
       const save = (patch: SettingsPatch) => applySettingsPatch(ctx, hob.runtime.settings.get().revision, patch);
       const material = vi.spyOn(hob.runtime.proactive, "collectFacts");
-      const reload = vi.spyOn(hob.runtime.homeSuggestions, "reload");
+      const reload = vi.spyOn(hob.runtime.ideas, "reload");
       const routines = vi.spyOn(hob.runtime.routines, "reload");
       const clear = vi.spyOn(hob.runtime.router, "clearAllSuggestions");
       const pump = vi.spyOn(hob.runtime.jobs, "pump");
       const plugins = vi.spyOn(hob.runtime.plugins, "reload");
-      await save({ general: { background: { homeSuggestions: true } } });
+      await save({ general: { background: { ideas: true } } });
       expect(reload).not.toHaveBeenCalled();
-      await save({ general: { background: { homeSuggestions: false, followUp: false } } });
+      await save({ general: { background: { ideas: false, followUp: false } } });
       expect(reload).toHaveBeenCalledTimes(1);
-      expect(material).not.toHaveBeenCalled();
       expect(clear).toHaveBeenCalledTimes(1);
-      await save({ general: { background: { homeSuggestions: false, followUp: false } } });
+      await save({ general: { background: { ideas: false, followUp: false } } });
       expect(clear).toHaveBeenCalledTimes(1);
-      await save({ general: { background: { homeSuggestions: true } } });
+      await save({ general: { background: { ideas: true } } });
       expect(reload).toHaveBeenCalledTimes(2);
-      await vi.waitFor(() => expect(material).toHaveBeenCalledTimes(1));
-      await vi.waitFor(() => expect(hob.runtime.homeSuggestions.running).toBe(false));
       await save({ general: { timezone: "UTC" } });
-      expect(reload).toHaveBeenCalledTimes(3);
-      await vi.waitFor(() => expect(material).toHaveBeenCalledTimes(2));
+      expect(reload).toHaveBeenCalledTimes(2);
       expect(routines).toHaveBeenCalledTimes(1);
       await save({ general: { timezone: "UTC", proxy: hob.runtime.settings.settings.general.proxy, noProxy: hob.runtime.settings.settings.general.noProxy } });
       await save({ models: { work: hob.runtime.settings.settings.models.work } });
@@ -88,14 +82,14 @@ describe("设置只重载受影响的模块", () => {
       expect(pump).toHaveBeenCalledTimes(1);
       await expect(applySettingsPatch(ctx, -1, { general: { timezone: "Europe/Paris" } })).rejects.toMatchObject({ status: 409 });
       await expect(save({ general: { timezone: "invalid" } })).rejects.toThrow();
-      expect(reload).toHaveBeenCalledTimes(3);
+      expect(reload).toHaveBeenCalledTimes(2);
     } finally { hob.close(); }
   });
 
   it("主助手的设置工具也走依赖判断", async () => {
     const hob = makeHob({ port: 31503 }, { followUpSuggestions: true });
     try {
-      const reload = vi.spyOn(hob.runtime.homeSuggestions, "reload");
+      const reload = vi.spyOn(hob.runtime.ideas, "reload");
       const material = vi.spyOn(hob.runtime.proactive, "collectFacts");
       const update = buildRouterTools(hob.runtime, "hob").find(tool => tool.name === "update_settings")!;
       const result = await update.execute("settings-test", { area: "appearance", changes: { theme: "dark" } });

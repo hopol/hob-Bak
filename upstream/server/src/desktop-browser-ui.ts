@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { WebSocket } from "ws";
 import { chromium, type Browser, type CDPSession, type Page } from "playwright-core";
 import { t } from "../../shared/i18n.ts";
 import type {
@@ -9,7 +10,7 @@ import type {
   BrowserPermissionName,
   FillLoginCandidate,
 } from "../../shared/types.ts";
-import { disconnectScreenBrowserRelays, pageFunction, parseBrowserOpenUrl } from "./desktop-tools.ts";
+import { cleanReloadDesktopBrowserScreen, DESKTOP_CLEAN_RELOAD_CAPABILITY, disconnectScreenBrowserRelays, pageFunction, parseBrowserOpenUrl } from "./desktop-tools.ts";
 import { credentialCandidates } from "./login.ts";
 import { passkeysAvailable } from "./passkey.ts";
 import type { HobRuntime } from "./runtime.ts";
@@ -73,20 +74,21 @@ export interface BrowserUiApprovalSpec {
 }
 
 export const DESKTOP_BROWSER_UI_DESCRIPTION =
-  "查看或处理云桌面浏览器原生界面（FedCM 联合登录、网页权限、HTTP 基本认证），或在需要用户亲手操作浏览器（过验证码、选账号、点允许、确认付款页等）时发出「在浏览器打开」交接卡。" +
-  "action=handoff 发出「在浏览器打开」交接卡，用 task 写一句话说明要用户做什么，可带 url 和 screen，用户在云桌面点「完成」后交回继续；" +
+  "处理云桌面浏览器自己弹出的窗口：FedCM 联合登录、网页权限、HTTP 基本认证。" +
   "inspect 查看当前页面是否有 FedCM 弹窗、已触发的 HTTP 401 认证、权限状态与失效提示、摄像头/麦克风设备数量与通行密钥提示；" +
-  "request_fedcm / dismiss_fedcm / request_permission / request_http_auth 分别用于发起批准卡或关闭 FedCM 弹窗（批准卡是让用户知情并替用户点选的入口，并非技术安全边界，browser 工具的 `run-code` 仍可直接访问 CDP；无密码库匹配条目的 HTTP 401 会直接出交接卡请用户在云桌面亲手填并核实已离开 401）。" +
-  "网站 JS 对话框和普通文件框仍用 browser 工具的 dialog-accept / upload；各原生界面与交接细节见技能「Hob 使用手册」（hob-guide）的云桌面与填写登录一篇。";
+  "request_fedcm / dismiss_fedcm / request_permission / request_http_auth 分别用于发起批准卡或关闭 FedCM 弹窗（批准卡是让用户知情并替用户点选的入口，并非技术安全边界，browser 工具的 `run-code` 仍可直接访问 CDP）。" +
+  "handoff 出一张「在浏览器打开」卡，请用户在浏览器里点一下，他点「完成」后你接着办，可带 url、screen 和 reload。" +
+  "网站 JS 对话框和普通文件框仍用 browser 工具的 dialog-accept / upload；做法见技能「登录网站」（hob-login）。";
 
 export const DESKTOP_BROWSER_UI_PARAMS = Type.Object({
   action: Type.Union(
     (["inspect", "handoff", "request_fedcm", "dismiss_fedcm", "request_permission", "request_http_auth"] as const).map((v) => Type.Literal(v)),
     { description: "操作：inspect / handoff / request_fedcm / dismiss_fedcm / request_permission / request_http_auth。" },
   ),
-  task: Type.Optional(Type.String({ description: "action=handoff 必填：一句话写清要用户在浏览器里做什么（如「拖动滑块完成验证」「确认付款信息后点提交」）。" })),
+  task: Type.Optional(Type.String({ description: "action=handoff 必填：一句话写清要用户点的那一下。前后的步骤，包括打开页面、登录和填写，由你来做。" })),
   url: Type.Optional(Type.String({ description: "action=handoff 可选：点「在浏览器打开」时要在目标屏幕打开的 http(s) 网址。" })),
   screen: Type.Optional(Type.String({ description: "action=handoff 可选：目标屏幕 id，不填则用当前屏幕。" })),
+  reload: Type.Optional(Type.Boolean({ description: "action=handoff 可选：默认 false，保留页面上正在填的内容；设为 true 时在断开自动化连接后尝试零 CDP 干净重载目标页。" })),
   reason: Type.Optional(Type.String({ description: "为什么要执行此身份或权限操作（request_* 必填，一句话，显示在批准卡上）。" })),
   permissions: Type.Optional(
     Type.Array(
@@ -100,6 +102,7 @@ export const DESKTOP_BROWSER_UI_PARAMS = Type.Object({
 
 let permissionHoldMsOverride: number | undefined;
 let idleMonitorMsOverride: number | undefined;
+let handoffWaitMsOverride: number | undefined;
 const HANDOFF_DISCONNECT_REASON = "已交给用户在云桌面处理，等用户点「完成」后再继续。";
 
 export function permissionHoldMs(): number {
@@ -257,6 +260,7 @@ export function buildBrowserHandoffSpec(
     url?: string;
     screenId?: string;
     verifyHttpAuthUrl?: string;
+    reload?: boolean;
     browserUi?: BrowserNativeUiApproval;
   },
 ): BrowserUiApprovalSpec {
@@ -266,6 +270,7 @@ export function buildBrowserHandoffSpec(
     ...(options?.url ? { url: options.url } : {}),
     ...(options?.screenId ? { screenId: options.screenId } : {}),
     ...(options?.verifyHttpAuthUrl ? { verifyHttpAuthUrl: options.verifyHttpAuthUrl } : {}),
+    ...(options?.reload ? { reload: true } : {}),
   };
   return {
     title: t("在浏览器打开"),
@@ -439,10 +444,11 @@ const defaultBrowserConnector: BrowserConnector = async (runtime, screenId) => {
 let browserConnector: BrowserConnector = defaultBrowserConnector;
 
 /** 仅用于单测注入假 Browser 或缩短权限过期/空闲回收计时。 */
-export function setBrowserUiTestHooks(hooks?: { connector?: BrowserConnector; permissionHoldMs?: number; idleMonitorMs?: number }): void {
+export function setBrowserUiTestHooks(hooks?: { connector?: BrowserConnector; permissionHoldMs?: number; idleMonitorMs?: number; handoffWaitMs?: number }): void {
   browserConnector = hooks?.connector ?? defaultBrowserConnector;
   permissionHoldMsOverride = hooks?.permissionHoldMs;
   idleMonitorMsOverride = hooks?.idleMonitorMs;
+  handoffWaitMsOverride = hooks?.handoffWaitMs;
 }
 
 class ScreenBrowserMonitor {
@@ -890,6 +896,51 @@ export async function handleHttpAuthOnCurrentPage(
   }
 }
 
+/** 浏览器里开着哪些网页（标签页 → 标题和网址）。只问浏览器要清单，不连到页面上，页面察觉不到。 */
+async function openTabs(runtime: HobRuntime, screenId: string): Promise<Map<string, string> | undefined> {
+  try {
+    const { url, token } = runtime.desktop.connection();
+    const ws = new WebSocket(`${url.replace(/^http/, "ws").replace(/\/$/, "")}/cdp/${screenId}`, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 3000 });
+    try {
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timeout")), 4000);
+        ws.once("error", reject).once("close", () => reject(new Error("closed"))).once("open", () => ws.send(JSON.stringify({ id: 1, method: "Target.getTargets" })));
+        ws.on("message", (data) => {
+          const { id, result } = JSON.parse(String(data)) as { id?: number; result?: { targetInfos?: Array<{ targetId: string; type: string; title: string; url: string }> } };
+          if (id !== 1) return;
+          clearTimeout(timer);
+          resolve(result?.targetInfos && new Map(result.targetInfos.filter((x) => x.type === "page").map((x) => [x.targetId, `「${x.title}」${x.url.split("#")[0]}`])));
+        });
+      });
+    } finally { ws.on("error", () => {}).close(); }
+  } catch { return undefined; }
+}
+
+const HANDOFF_WAIT_MS = 12_000;
+/** 每块屏幕上次「页面自己往前走了」是什么时候：刚说过一次就不再等，助手再交就直接出卡。 */
+const movedOnAt = new WeakMap<HobRuntime, Map<string, number>>();
+
+/**
+ * 有的页面只要没有程序连着，过几秒自己就往前走了（正在跳转、正在检查浏览器）。
+ * 出卡之前先松开手看一会儿：走了就让助手接着做，没走再请用户。
+ */
+async function pageMovedOn(runtime: HobRuntime, screenId: string, before: Map<string, string> | undefined, waitMs = HANDOFF_WAIT_MS): Promise<string | undefined> {
+  const seen = movedOnAt.get(runtime) ?? new Map<string, number>();
+  movedOnAt.set(runtime, seen);
+  if (!before?.size || Date.now() - (seen.get(screenId) ?? 0) < 120_000) return undefined;
+  let last = "";
+  for (const end = Date.now() + waitMs; Date.now() < end;) {
+    await new Promise((resolve) => setTimeout(resolve, waitMs / 8));
+    const now = await openTabs(runtime, screenId);
+    if (!now) return undefined;
+    const moved = [...now].filter(([id, page]) => before.has(id) && before.get(id) !== page).map(([, page]) => page).join("、");
+    // 连着两次看到同一个新样子才算数，跳转途中的不算
+    if (moved && moved === last) { seen.set(screenId, Date.now()); return moved; }
+    last = moved;
+  }
+  return undefined;
+}
+
 export type BrowserUiPrepareResult =
   | { kind: "message"; text: string }
   | { kind: "failed"; text: string }
@@ -925,9 +976,37 @@ export async function prepareDesktopBrowserUi(
       }
       targetScreenId = meta.id;
     }
+    const reload = params.reload === true;
     releaseIdleScreenBrowserMonitor(runtime, targetScreenId);
     disconnectScreenBrowserRelays(runtime, targetScreenId, HANDOFF_DISCONNECT_REASON);
-    return { kind: "approval", spec: buildBrowserHandoffSpec(task, { url: targetUrl, screenId: targetScreenId }) };
+    const before = await openTabs(runtime, targetScreenId);
+    let reloadNote = "";
+    if (reload && !targetUrl) {
+      const reloaded = await cleanReloadDesktopBrowserScreen(runtime, targetScreenId);
+      if (reloaded.reloaded) {
+        reloadNote = "（已零 CDP 干净重载当前页）";
+      } else if (reloaded.unsupported) {
+        reloadNote = `（当前云桌面镜像不支持 ${DESKTOP_CLEAN_RELOAD_CAPABILITY}，未执行零 CDP 干净重载；已正常发出交接卡）`;
+      } else {
+        const detail = reloaded.error ?? reloaded.reason ?? "未知原因";
+        reloadNote = `（零 CDP 干净重载未执行：${detail}；已正常发出交接卡）`;
+      }
+    } else if (reload && targetUrl) {
+      if (runtime.desktopScreens.isHealthLoaded?.() && !runtime.desktopScreens.hasCapability?.(DESKTOP_CLEAN_RELOAD_CAPABILITY)) {
+        reloadNote = `（当前云桌面镜像不支持 ${DESKTOP_CLEAN_RELOAD_CAPABILITY}，打开目标页后将跳过零 CDP 干净重载；已正常发出交接卡）`;
+      } else {
+        reloadNote = "（用户点击「在浏览器打开」后，将在关闭 CDP 连接后尝试零 CDP 干净重载目标页）";
+      }
+    }
+    const moved = await pageMovedOn(runtime, targetScreenId, before, handoffWaitMsOverride);
+    if (moved) return { kind: "message", text: `松开浏览器等了几秒，页面自己往前走了，现在是${moved}。没有给用户出卡，重新看一眼页面，接着办。` };
+    const spec = buildBrowserHandoffSpec(task, {
+      url: targetUrl,
+      screenId: targetScreenId,
+      ...(reload && targetUrl ? { reload: true } : {}),
+    });
+    if (reloadNote) spec.endTurn = `${spec.endTurn}${reloadNote}`;
+    return { kind: "approval", spec };
   }
 
   if (action === "inspect") return { kind: "message", text: formatBrowserNativeUiState(await inspectBrowserNativeUi(runtime, assistantId, screenId)) };

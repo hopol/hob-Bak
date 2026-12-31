@@ -3,9 +3,10 @@
 // 两边的头部（我的 / 搜索框 / 新建）各自保留。
 import { memo, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { AgentTag } from "../brand-icons.tsx";
 import { activityParts } from "../../../shared/activity-text.ts";
 import { t } from "../../../shared/i18n.ts";
-import type { AssistantSummary, AssistantTopicSummary, GroupSummary, Job } from "../../../shared/types.ts";
+import type { AssistantSummary, GroupSummary, Job } from "../../../shared/types.ts";
 import { plainText } from "../../../shared/plain-text.ts";
 import { isFollowUpRoutine } from "../../../shared/proactive.ts";
 import { assistantEndedMark, homeGroups, placeText, type AssistantRowData, type ConversationEntry } from "../home.ts";
@@ -14,7 +15,7 @@ import { Icon } from "../icons.tsx";
 import { ChannelBadge } from "../channel-icons.tsx";
 import { Avatar, type AvatarMark } from "../sprites.tsx";
 import { useRows } from "../motion.ts";
-import { assistantSessionKey, closePanelPages, getState, openAssistant, openAssistantTopic, openJob, openJobs, openRoutine, select, selectGroup, setHomeFilter, setHomeOrder, shallow, useAppSelect, type State } from "../store.ts";
+import { closePanelPages, jumpToJob, newAssistant, openAssistant, openAssistantTopic, openJobs, openRoutine, select, selectGroup, setHomeFilter, setHomeOrder, shallow, useAppSelect, type State } from "../store.ts";
 import { cronText, fmtElapsed, fmtList } from "../util.ts";
 import { useAssistantMenu } from "./AssistantMenu.tsx";
 import { useRowToPin, type PinDragTarget } from "./PinDrag.ts";
@@ -182,7 +183,7 @@ export function AssistantRow({
           <span className="tm">{fmtList(a.last?.at)}</span>
         </div>
         <div className="l2">
-          <div className="pv">{a.last ? `${where}${plainText(a.last.text)}` : a.duty}</div>
+          <div className="pv">{a.last ? `${where}${plainText(a.last.text)}` : (!a.primary && a.duty) || t("可以直接告诉我要做什么")}</div>
           <UnreadCount n={a.unread} />
         </div>
       </div>
@@ -201,24 +202,7 @@ export function AssistantRow({
 /** 进行中的任务：哪个助手的、在哪个群（话题），正在做哪一步（最近一行活动）。 */
 function liveText(job: Job, owner: AssistantSummary | undefined, groups: GroupSummary[]): string {
   const last = job.activity.at(-1);
-  return [owner?.name, placeText(groups, job.groupId), last ? activityParts(last).join(" ") : ""].filter(Boolean).join(" · ");
-}
-
-/**
- * 点首页的任务行：先进这个任务所在的地方——群里派的进那个群（话题），助手话题进那个话题，否则进助手的对话，
- * 手机上就是对话页；再展开任务详情。都不在了就只开详情。
- */
-export function openJobRow(job: Job, owner: AssistantSummary | undefined, groups: GroupSummary[], assistantTopics: AssistantTopicSummary[]) {
-  const before = getState();
-  const currentKey = before.gsel ?? (before.sel ? assistantSessionKey(before.sel, before.tsel) : null);
-  const targetKey = job.groupId ?? assistantSessionKey(job.assistantId, job.topicId);
-  const switching = targetKey !== currentKey;
-  closePanelPages();
-  if (job.groupId && groups.some((g) => g.id === job.groupId)) void selectGroup(job.groupId, true, false, true);
-  else if (job.topicId && assistantTopics.some((topic) => topic.id === job.topicId && topic.assistantId === job.assistantId)) void openAssistantTopic(job.assistantId, job.topicId, true);
-  else if (owner) void select(job.assistantId);
-  const approval = Object.values(before.approvals).find((item) => item.status === "pending" && item.jobId === job.id);
-  openJob(job.id, undefined, switching, approval?.id);
+  return [owner?.name, placeText(groups, job.groupId), job.retrying ?? (last ? activityParts(last).join(" ") : "")].filter(Boolean).join(" · ");
 }
 
 /**
@@ -246,7 +230,7 @@ function JobRow({
   return (
     <button className="list-row home-row job" onClick={onClick}>
       <Face owner={owner} size={size} moving={moving} />
-      <span className="nm">{job.routineId ? <Icon name="clock" size={14} /> : null}{job.title}</span>
+      <span className="nm">{job.routineId ? <Icon name="clock" size={14} /> : null}<AgentTag agent={job.agent} named={false} />{job.title}</span>
       <span className="tm">{time}</span>
       <span className="pv">{plainText(text)}</span>
       <StatusTag meta={jobStatusMeta(job, s.jobs)} />
@@ -335,7 +319,7 @@ export const HomeSections = memo(function HomeSections({ size = 42, markSel = fa
 
   return (
     <>
-      {!g.searching ? <HomeFilters filter={filter} /> : null}
+      {!g.searching && !g.few ? <HomeFilters filter={filter} /> : null}
 
       {(filter === "all" || filter === "assistants") && g.attention.length ? (
         <Section title={t("等你处理")}>
@@ -343,7 +327,13 @@ export const HomeSections = memo(function HomeSections({ size = 42, markSel = fa
         </Section>
       ) : null}
 
-      {(filter === "all" || filter === "assistants") && (g.rows.length || g.hidden.length) ? (
+      {g.few && !g.searching ? (
+        <div className="home-few">
+          <ConversationRows rows={g.rows} size={size} assistantId={markSel ? s.sel ?? undefined : undefined} groupId={markSel ? s.gsel ?? undefined : undefined} reorder={false} allowPin={false} />
+        </div>
+      ) : null}
+
+      {(filter === "all" || filter === "assistants") && (g.few && !g.searching ? g.hidden.length : g.rows.length || g.hidden.length) ? (
         <Section
           title={t("助手")}
           more={<span className="home-order-bar">
@@ -355,7 +345,7 @@ export const HomeSections = memo(function HomeSections({ size = 42, markSel = fa
             </button>
           </span>}
         >
-          <ConversationRows rows={g.rows} size={size} assistantId={markSel ? s.sel ?? undefined : undefined} groupId={markSel ? s.gsel ?? undefined : undefined} reorder={order === "custom" && editing} allowPin />
+          <ConversationRows rows={g.few && !g.searching ? [] : g.rows} size={size} assistantId={markSel ? s.sel ?? undefined : undefined} groupId={markSel ? s.gsel ?? undefined : undefined} reorder={order === "custom" && editing} allowPin />
           {g.hidden.length && !g.searching ? (
             <button className="fold" onClick={() => setFolded((v) => !v)}>
               <span>{t("收起的助手")}</span>
@@ -389,7 +379,7 @@ export const HomeSections = memo(function HomeSections({ size = 42, markSel = fa
                 time={live ? fmtElapsed(job.startedAt ?? job.createdAt) : fmtList(job.endedAt ?? job.createdAt)}
                 text={live ? liveText(job, owner(job.assistantId), s.groups) : job.summary || job.statusReason || ""}
                 size={size}
-                onClick={() => openJobRow(job, owner(job.assistantId), s.groups, s.assistantTopics ?? [])}
+                onClick={() => void jumpToJob(job.id)}
               />
             );
           })}
@@ -415,8 +405,10 @@ export const HomeSections = memo(function HomeSections({ size = 42, markSel = fa
                 <Face owner={owner(r.assistantId)} size={size} />
                 <div className="main">
                   <div className="l1">
-                    <span className="nm">{r.name}</span>
-                    {isFollowUpRoutine(r) ? <span className="tag">{t("跟进")}</span> : null}
+                    <span className="nm-wrap">
+                      <span className="nm">{r.name}</span>
+                      {isFollowUpRoutine(r) ? <span className="tag">{t("跟进")}</span> : null}
+                    </span>
                     <span className="tm">{cronText(r.schedules[0] ?? "")}</span>
                   </div>
                   <div className="pv">
@@ -437,6 +429,13 @@ export const HomeSections = memo(function HomeSections({ size = 42, markSel = fa
                 <Slot title={t("任务")} icon="tasks" text={t("分派的任务会显示在这里")} />
                 <Slot title={t("定时任务")} icon="clock" text={t("定时任务会显示在这里")} />
               </>
+      ) : null}
+
+      {g.few && !g.searching && g.attention.length + g.rows.length + g.hidden.length === 1 ? (
+        <button className="list-row home-row home-add-row" onClick={newAssistant}>
+          <span className="home-add" style={{ width: size, height: size }}><Icon name="plus" size={18} /></span>
+          <span className="main"><span className="nm">{t("添加助手")}</span><span className="pv">{t("负责一类事情，例如写作、理财、学习")}</span></span>
+        </button>
       ) : null}
     </>
   );

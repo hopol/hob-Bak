@@ -2,6 +2,7 @@ import { WebSocket } from "ws";
 import type { DesktopScreen, Place } from "../../shared/types.ts";
 import { sanitizeDesktopScreenProxyInfo, toRemoteDesktopProxyMeta } from "./desktop-proxy.ts";
 import { desktopScreenUsers, redactDesktopOutput } from "./desktop-tools.ts";
+import { LOGINS_CAPABILITY } from "./login-saves.ts";
 import { placeOf } from "./place.ts";
 import type { HobRuntime } from "./runtime.ts";
 
@@ -110,6 +111,8 @@ export class DesktopEvents {
       );
       if (generation !== this.generation || !this.open) return;
       this.emit();
+      // Hob 没连着的时候有人登录过
+      if (this.runtime.desktopScreens.hasCapability(LOGINS_CAPABILITY)) void this.runtime.loginSaves.take();
       await this.runtime.desktopScreens.reconcile(health.screens);
     } catch {
       /* 健康检查失败时保留当前连接，重连或显式探测时再同步 */
@@ -143,7 +146,7 @@ export class DesktopEvents {
           this.publish(value.screens);
         } else if (value.type === "desktop-app-failed" && value.app && typeof value.app === "object") {
           this.handleAppFailed(value.app);
-        }
+        } else if (value.type === "login") void this.runtime.loginSaves.take();
       } catch { /* 忽略无效事件，保留上次快照 */ }
     });
     socket.on("error", () => {});

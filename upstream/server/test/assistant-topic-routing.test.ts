@@ -415,7 +415,7 @@ describe("票 D 回流：从话题转交与交给群", () => {
         note: "请帮忙校对一下",
       });
       expect(said(res)).toContain("已转交给「校对助手」");
-      expect(readTodos(assistantTopicTodos(hob.home, aid, topicA.id))).toEqual([]);
+      expect(readTodos(assistantTopicTodos(hob.home, aid, topicA.id))).toEqual([{ text: "校对正文", status: "doing" }]);
 
       await hob.runtime.router.waitIdle("editor");
       await hob.runtime.router.waitIdle(aid, 10_000, { topicId: topicA.id });

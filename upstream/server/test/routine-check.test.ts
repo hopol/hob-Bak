@@ -131,7 +131,7 @@ describe("定时任务的检查脚本", () => {
 
       expect(await hob.runtime.routines.runNow(routine.id)).toMatchObject({ outcome: "failed", reason: "退出码 7：令牌过期了" });
       expect(hob.runtime.store.routine(routine.id)?.checks).toMatchObject({ total: 1, hits: 0, failing: "退出码 7：令牌过期了" });
-      expect(routineNotes(hob)).toEqual(["定时任务「盯新 PR」检查失败：退出码 7：令牌过期了"]);
+      expect(routineNotes(hob)).toEqual(["定时任务「盯新 PR」检查未成功，可让助手查看原因"]);
 
       // 连续失败：计数照加，不再往对话加 note
       expect((await hob.runtime.routines.runNow(routine.id)).outcome).toBe("failed");
@@ -154,7 +154,36 @@ describe("定时任务的检查脚本", () => {
       const saved = hob.runtime.store.routine(routine.id)!;
       expect(saved.checks).toMatchObject({ total: 4, hits: 1 });
       expect(saved.checks?.failing).toBeUndefined();
-      expect(routineNotes(hob)).toEqual(["定时任务「盯新 PR」检查失败：退出码 7：令牌过期了", "定时任务「盯新 PR」检查恢复正常"]);
+      expect(routineNotes(hob)).toEqual(["定时任务「盯新 PR」检查未成功，可让助手查看原因", "定时任务「盯新 PR」检查恢复正常"]);
+    } finally {
+      hob.close();
+    }
+  });
+
+  it("到点检查没成先自己再跑一次：第二次成了不打扰用户；还不成只说一句，报错原文记给助手", async () => {
+    const hob = makeHob();
+    hob.runtime.routines.checkRetryMs = 10;
+    try {
+      const remember = vi.spyOn(hob.runtime.router, "remember").mockResolvedValue();
+      const flaky = hob.runtime.routines.create({
+        assistantId: "hob", name: "盯潮汐", instruction: "看", schedules: ["0 9 * * *"],
+        check: { script: "[ -f ok ] || { touch ok; exit 1; }", then: "notify" },
+      });
+      await hob.runtime.routines.fire(flaky.id);
+      expect(hob.runtime.store.routine(flaky.id)?.checks).toMatchObject({ total: 1, hits: 0 });
+      expect(hob.runtime.store.routine(flaky.id)?.checks?.failing).toBeUndefined();
+      expect(routineNotes(hob)).toEqual([]);
+
+      const broken = hob.runtime.routines.create({
+        assistantId: "hob", name: "盯航班", instruction: "看", schedules: ["0 9 * * *"],
+        check: { script: `printf 'file:///x/run.mjs:6\\n  throw err;\\n  ^\\n\\nTypeError: 没有这个字段\\n    at call (file:///x/run.mjs:6:27)\\n' >&2; echo x >> runs; exit 1`, then: "notify" },
+      });
+      await hob.runtime.routines.fire(broken.id);
+      expect(readFileSync(join(hob.runtime.routines.checkDir(broken), "runs"), "utf8")).toBe("x\nx\n");
+      expect(routineNotes(hob)).toEqual(["定时任务「盯航班」检查未成功，可让助手查看原因"]);
+      expect(hob.runtime.store.routine(broken.id)?.checks).toMatchObject({ total: 1, failing: "退出码 1：TypeError: 没有这个字段" });
+      expect(remember).toHaveBeenCalledTimes(1);
+      expect(remember.mock.calls[0]![1]).toContain("at call (file:///x/run.mjs:6:27)");
     } finally {
       hob.close();
     }

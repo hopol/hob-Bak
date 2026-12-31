@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Browser } from "playwright-core";
-import { launchTestBrowser, startTestVite, type TestViteServer } from "./chrome.ts";
+import { launchTestBrowser, scrollUpTo, startTestVite, type TestViteServer } from "./chrome.ts";
 import { fileIcon } from "../src/file-icons.ts";
 import { numericColumns } from "../src/csv-columns.ts";
 
@@ -68,8 +68,8 @@ describe("Markdown 预览表格自适应", () => {
       route.fulfill({ status: 200, contentType: "text/markdown; charset=utf-8", body: sampleMd }),
     );
     await page.goto(`${base}/?mock=1&lang=zh-CN&scene=bubbles`, { waitUntil: "load" });
-    await page.locator(".filecard", { hasText: "火星日落示意图.md" }).click();
-    await page.locator(".fp-md").waitFor();
+    await (await scrollUpTo(page, page.locator(".filecard", { hasText: "火星日落示意图.md" }))).click();
+    await page.locator(".fp-body .fp-md").waitFor();
     return { context, page };
   }
 
@@ -78,7 +78,7 @@ describe("Markdown 预览表格自适应", () => {
     try {
       await page.locator(".fp-wide-btn").click();
       const metrics = await page.evaluate(() => {
-        const md = document.querySelector(".fp-md")!;
+        const md = document.querySelector(".fp-body .fp-md")!;
         const tables = [...md.querySelectorAll(".md-table table")];
         return {
           mdWidth: md.clientWidth,
@@ -113,7 +113,7 @@ describe("Markdown 预览表格自适应", () => {
       try {
         const metrics = await page.evaluate(() => {
           const body = document.querySelector(".fp-body")!;
-          const wraps = [...document.querySelectorAll(".fp-md .md-table")];
+          const wraps = [...document.querySelectorAll(".fp-body .fp-md .md-table")];
           const secondRow = wraps[1]!.querySelector("tr")!;
           return {
             bodyClientWidth: body.clientWidth,

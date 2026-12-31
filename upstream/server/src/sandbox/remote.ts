@@ -77,7 +77,8 @@ export class RemoteChild extends EventEmitter {
   }
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
-    if (this.over) return false;
+    // 自己结束了、后代还在往外写的，也停得掉
+    if (this.closing) return false;
     if (this.signal) this.signal(signal);
     else this.pendingSignal = signal;
     return true;

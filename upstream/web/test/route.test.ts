@@ -26,6 +26,10 @@ describe("地址 hash", () => {
     expect(parseRoute("#/feed").feed).toBe(true);
   });
 
+  it("灵感并进了「发现」，旧地址照样能打开", () => {
+    expect(parseRoute("#/ideas").feed).toBe(true);
+  });
+
   it("插件列表和详情地址可以恢复", () => {
     expect(routeHash({ page: "plugins", pluginId: null, section: null, sel: null, mobile: "list" }, true)).toBe("#/plugins");
     expect(routeHash({ page: "plugins", pluginId: null, pluginPage: "market", section: null, sel: null, mobile: "list" }, true)).toBe("#/plugins/market");

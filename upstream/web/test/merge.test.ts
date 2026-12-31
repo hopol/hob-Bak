@@ -62,6 +62,14 @@ describe("流式追加", () => {
     expect(next.map((item) => (item.kind === "assistant" ? item.text : ""))).toEqual(["", "记住了。"]);
   });
 
+  it("取到的正文里已经有这一段就不重复，前面缺字就等全文", () => {
+    const live = mergeItems([], [assistant("a-1", "2026-11-01T01:00:01.000Z", "记住了。", true)]);
+    const said = (items: ReturnType<typeof applyDelta>) => items.map((item) => (item.kind === "assistant" ? item.text : ""));
+    expect(said(applyDelta(applyDelta(live, "a-1", "了。", 2), "a-1", "以后照办。", 4))).toEqual(["记住了。以后照办。"]);
+    expect(applyDelta(live, "a-1", "照办。", 6)).toBe(live);
+    expect(said(applyDelta(live, "a-1", "重来", 0))).toEqual(["重来"]);
+  });
+
   it("条目不存在或者不是助手消息就原样返回", () => {
     const live = [user("u-1", "2026-11-01T01:00:00.000Z")];
     expect(applyDelta(live, "a-9", "？")).toBe(live);

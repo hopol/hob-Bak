@@ -136,6 +136,33 @@ describe("助手多话题 store 状态机", () => {
     expect(store.getState().mobile).toBe("list");
   });
 
+  it("窄屏下只有主对话的多话题助手直接进主对话，返回回首页；关掉的话题不算，从对话里仍去得了话题列表", async () => {
+    innerWidth = 390;
+    const { realApi } = await import("../src/api.ts");
+    const store = await import("../src/store.ts");
+    const { layers } = await import("../src/history.ts");
+    const { primary, multi, topic } = setupAssistants();
+    vi.spyOn(realApi, "items").mockResolvedValue({ items: [], approvals: [], jobs: [], drafts: [], hasMore: false });
+    vi.spyOn(realApi, "profile").mockResolvedValue({ assistant: multi, rules: [], routines: [], worklog: [] });
+    vi.spyOn(realApi, "markRead").mockResolvedValue(undefined);
+
+    for (const assistantTopics of [[], [{ ...topic, closedAt: "2026-11-27T00:00:00Z" }]]) {
+      Object.assign(store.getState(), { assistants: [primary, multi], assistantTopics });
+      await store.select("planner");
+      expect(store.getState()).toMatchObject({ mobile: "chat", sel: "planner", tsel: null });
+      expect(layers(store.getState(), true)).toEqual(["chat"]);
+      store.leaveChat();
+      expect(store.getState().mobile).toBe("list");
+    }
+    await store.select("planner");
+    store.setMobile("topics");
+    expect(layers(store.getState(), true)).toEqual(["topics"]);
+    // 从列表里开着新话题、已关闭的话题，返回还是列表
+    store.openNewAssistantTopic("planner");
+    store.leaveChat();
+    expect(store.getState().mobile).toBe("topics");
+  });
+
   it("新话题空白页不预先创建；未发离开不留空话题；发消息时调用 POST 创建并切换进去", async () => {
     const { realApi } = await import("../src/api.ts");
     const store = await import("../src/store.ts");

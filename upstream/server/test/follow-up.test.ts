@@ -162,10 +162,10 @@ describe("follow-up suggestion output", () => {
     try {
       expect(follow.runtime.settings.settings.models.suggest).toBeUndefined();
       expect(backgroundSettings(follow.runtime.settings.settings.general).followUp).toBe(true);
-      // 旧数据：suggest 为 null 当成关，模型不再兼做开关；当时跟着它一起停的首页推荐和话题起名也记成关
+      // 旧数据：suggest 为 null 当成关，模型不再兼做开关；当时跟着它一起停的话题起名也记成关
       expect(off.runtime.settings.settings.models.suggest).toBeUndefined();
       const migrated = backgroundSettings(off.runtime.settings.settings.general);
-      expect(migrated).toMatchObject({ followUp: false, homeSuggestions: false, topicName: false });
+      expect(migrated).toMatchObject({ followUp: false, topicName: false });
       expect(explicit.runtime.settings.settings.models.suggest).toEqual({ ref: "hob-faux/faux-1", thinking: "high" });
       expect(backgroundSettings(explicit.runtime.settings.settings.general).followUp).toBe(true);
     } finally {

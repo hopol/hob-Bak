@@ -76,7 +76,7 @@
 | 挂着的小程序 / 后台程序 | 应用（助手替你一直挂着的程序，带不带网页都叫应用） |
 | 密码 / 口令（打开应用用的） | 访问密钥 |
 | 后台功能（不用你开口、自己调模型的功能） | Background features |
-| 推荐提问 / 首页推荐 | Follow-up suggestions / Home suggestions |
+| 推荐提问 | Follow-up suggestions |
 | 话题自动起名 | Auto-name topics |
 | 头像标志物 | Avatar emblem |
 
@@ -88,7 +88,7 @@
 
 | 意思 | 画法 | 用在哪 |
 |---|---|---|
-| 等你处理 | 橙色（`--accent`）实心。有件数写件数，没有件数写「?」 | 头像右下角、话题行、首页和「动态」的导航格、手机标签栏 |
+| 等你处理 | 橙色（`--accent`）实心。有件数写件数，没有件数写「?」 | 头像右下角、话题行、首页和「发现」的导航格、手机标签栏 |
 | 有新东西没看 | 墨色（`--text`）实心。有件数写件数，没有件数写一个小圆点 | 列表行右边和置顶头像右上角的未读消息、未读动态、插件和设置的新版本 |
 | 做完了没看 | 绿色（`--ok`）的对勾 | 头像右下角；置顶头像上已经有未读数字时不再挂 |
 | 进行中 | 蓝（`--live`）的转圈或三个点，不写件数；灰色只留给排队、闲着 | 头像右下角、话题行、群成员行、群信息页的状态 |
@@ -122,6 +122,7 @@
 | 只读 / 会改动 / 回调地址 | read-only / makes changes / callback URL |
 | 助手 / 主助手 | assistant / main assistant |
 | 任务 / 任务卡 / 任务记录 | job / job card / job history |
+| 发现（灵感和动态所在的页面） | Discover |
 | 应用 / 应用地址 / 应用端口 | app / app address / app port |
 | 访问密钥（有密钥的人才能打开的应用） | access key |
 | 转交 / 转交卡 | delegation / delegation card |
@@ -155,7 +156,7 @@
 | 待办 / 一项待办 | To-dos / to-do item |
 
 | 服务商 / 对话模型 / 任务模型 / 可分派的模型 / 用途说明 / 思考档 | provider / chat model / job model / assignable models / when to use / thinking level |
-| 辅助 / 动态 / 整理（后台功能模型分类） | Assist / Feed / Upkeep |
+| 轻量处理 / 内容生成 / 整理（后台功能模型分类） | Quick tasks / Content / Upkeep |
 | 压缩方式 / 智能压缩 / 基础压缩 | Compaction / Smart compaction / Basic compaction |
 | 跟随对话模型 / 跟随任务执行模型 | Follow the chat model / Follow the job model |
 | 知识库 / 记忆 / 联网搜索 / 图像生成 / 云桌面 / 页面 / 用量 / 通知 | knowledge base / memory / web search / image generation / cloud desktop / page / usage / notifications |

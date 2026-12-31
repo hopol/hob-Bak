@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import {
   BACKGROUND_MODEL_CATEGORIES,
-  BACKGROUND_MODEL_FALLBACK,
   BACKGROUND_MODEL_LABELS,
   configuredBackgroundModels,
   mergeBackgroundModels,
@@ -83,8 +82,6 @@ describe("background model data & resolution", () => {
     ]);
 
     for (const category of BACKGROUND_MODEL_CATEGORIES) {
-      const isWorkFallback = BACKGROUND_MODEL_FALLBACK[category] === "work";
-
       // 1. 单独选了且可用 -> 用所选模型
       const warnSelected = vi.fn();
       const selected = backgroundModelPick(
@@ -96,25 +93,17 @@ describe("background model data & resolution", () => {
       expect(selected).toEqual({ ref: "p/cheap", thinking: "medium" });
       expect(warnSelected).not.toHaveBeenCalled();
 
-      // 2. 没选 -> assist/upkeep 跟随对话模型，feed 跟随任务执行模型
+      // 2. 没选 -> 跟随任务执行模型，助手自己设了的用它自己的
       const warnFollow = vi.fn();
       const followAssistant = backgroundModelPick(category, baseModels(), catalog, {
         assistant: assistantWithOverride,
         warn: warnFollow,
       });
-      expect(followAssistant).toEqual(
-        isWorkFallback
-          ? { ref: "p/assistant-work", thinking: "high" }
-          : { ref: "p/assistant-conv", thinking: "medium" },
-      );
+      expect(followAssistant).toEqual({ ref: "p/assistant-work", thinking: "high" });
       const followGlobal = backgroundModelPick(category, baseModels(), catalog, {
         warn: warnFollow,
       });
-      expect(followGlobal).toEqual(
-        isWorkFallback
-          ? { ref: "p/work", thinking: "high" }
-          : { ref: "p/conv", thinking: "low" },
-      );
+      expect(followGlobal).toEqual({ ref: "p/work", thinking: "high" });
       expect(warnFollow).not.toHaveBeenCalled();
 
       // 3. 选的模型不可用 -> 退回该分类默认模型，并记一条警告日志
@@ -128,21 +117,11 @@ describe("background model data & resolution", () => {
         catalog,
         { assistant: assistantWithOverride, warn: warnUnavailable },
       );
-      expect(fallback).toEqual(
-        isWorkFallback
-          ? { ref: "p/assistant-work", thinking: "high" }
-          : { ref: "p/assistant-conv", thinking: "medium" },
-      );
+      expect(fallback).toEqual({ ref: "p/assistant-work", thinking: "high" });
       expect(warnUnavailable).toHaveBeenCalledOnce();
       expect(warnUnavailable.mock.calls[0]?.[0]).toContain(BACKGROUND_MODEL_LABELS[category]);
       expect(warnUnavailable.mock.calls[0]?.[0]).toContain("gone/deleted");
-      const expectedFallbackLabel =
-        BACKGROUND_MODEL_FALLBACK[category] === "work"
-          ? "任务执行模型"
-          : BACKGROUND_MODEL_FALLBACK[category] === "session"
-            ? "当前会话模型"
-            : "对话模型";
-      expect(warnUnavailable.mock.calls[0]?.[0]).toContain(expectedFallbackLabel);
+      expect(warnUnavailable.mock.calls[0]?.[0]).toContain("任务执行模型");
     }
   });
 
@@ -230,7 +209,7 @@ describe("background model data & resolution", () => {
         thinking: "high",
       });
       expect(backgroundModelPick("upkeep", store.settings.models, catalog, { thinking: "off" })).toEqual({
-        ref: "p/conv",
+        ref: "p/work",
         thinking: "off",
       });
     } finally {
@@ -335,7 +314,7 @@ describe("background model data & resolution", () => {
         current,
         catalog,
       ),
-    ).rejects.toThrow(/动态模型 p\/not-in-roster 不在模型列表中/);
+    ).rejects.toThrow(/内容生成模型 p\/not-in-roster 不在模型列表中/);
 
     await expect(
       checkModelsPatch(
@@ -343,7 +322,7 @@ describe("background model data & resolution", () => {
         current,
         catalog,
       ),
-    ).rejects.toThrow(/动态模型 p\/cheap 当前不可用/);
+    ).rejects.toThrow(/内容生成模型 p\/cheap 当前不可用/);
 
     await expect(
       checkModelsPatch(
@@ -449,7 +428,7 @@ describe("background model call sites", () => {
       expect(lookResult.ok).toBe(true);
       expect(seenModels.at(-1)).toBe("hob-faux/assist-m");
 
-      // 4. 头像构思 -> assist（需要配图像生成）
+      // 4. 头像构思 -> feed，没单独选就是任务执行模型（需要配图像生成）
       hob.runtime.settings.setImage(hob.runtime.settings.get().revision, { source: "openai", baseUrl: "http://127.0.0.1:9", model: "gpt-image-1" });
       const beforeAvatar = seenModels.length;
       spy.mockImplementationOnce((async (model: Model<any>) => {
@@ -459,25 +438,7 @@ describe("background model call sites", () => {
       const started = hob.runtime.avatarDesign.start({ description: "童话小镇", styleId: "watercolor" });
       expect(started.error).toBeUndefined();
       await waitFor(() => seenModels.length > beforeAvatar);
-      expect(seenModels.at(-1)).toBe("hob-faux/assist-m");
-
-      // 5. 首页推荐 -> assist
-      spy.mockImplementationOnce((async (model: Model<any>) => {
-        seenModels.push(`${model.provider}/${model.id}`);
-        return fakeCompleteMessage(model, '[{"assistantId":"hob","prompt":"整理一下今天待办","label":"理待办"}]');
-      }) as typeof piRuntime.completeSimple);
-      hob.runtime.store.saveRoutine({
-        id: "r1",
-        assistantId: "hob",
-        name: "每日汇总",
-        instruction: "汇总进展",
-        schedules: ["0 9 * * *"],
-        active: true,
-        createdAt: new Date().toISOString(),
-        runs: [],
-      });
-      await hob.runtime.homeSuggestions.refresh(new Date("2026-12-16T09:00:00+08:00"));
-      expect(seenModels.at(-1)).toBe("hob-faux/assist-m");
+      expect(seenModels.at(-1)).toBe("hob-faux/work");
 
       // 6. 修复卡片 -> upkeep
       spy.mockImplementationOnce((async (model: Model<any>) => {
@@ -487,7 +448,7 @@ describe("background model call sites", () => {
       await repairCards(hob.runtime, "hob", "<card><text content=\"坏了\"", [0]);
       expect(seenModels.at(-1)).toBe("hob-faux/upkeep-m");
 
-      // 7. 清空 upkeep 后，群里修复卡片跟随该群对话的对话模型
+      // 7. 清空 upkeep 后，修复卡片跟随任务执行模型；这个群统一换过模型，就是群里的那个
       const group = hob.runtime.groups.create({
         name: "设计讨论",
         purpose: "讨论方案",
@@ -508,7 +469,7 @@ describe("background model call sites", () => {
       await repairCards(hob.runtime, "hob", "<card><text content=\"坏了\"", [0], { groupId: group.id });
       expect(seenModels.at(-1)).toBe("hob-faux/group-conv");
 
-      // 8. 不可用模型退回对话模型并打告警日志
+      // 8. 不可用模型退回任务执行模型并打告警日志
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
       hob.runtime.settings.patch(hob.runtime.settings.get().revision, {
         models: { background: { assist: { ref: "gone/missing", thinking: "off" } } },
@@ -519,8 +480,8 @@ describe("background model call sites", () => {
       }) as typeof piRuntime.completeSimple);
       const fallbackLook = await hob.runtime.assistantLook.write("helper", { rewrite: true });
       expect(fallbackLook.ok).toBe(true);
-      expect(seenModels.at(-1)).toBe("hob-faux/conv");
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("辅助"));
+      expect(seenModels.at(-1)).toBe("hob-faux/work");
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("轻量处理"));
       warnSpy.mockRestore();
     } finally {
       hob.close();
@@ -671,8 +632,8 @@ describe("background model call sites", () => {
       });
       expect(updated.isError).toBeUndefined();
       const updatedText = updated.content.map((c) => c.text ?? "").join("\n");
-      expect(updatedText).toContain("辅助模型：hob-faux/assist-m");
-      expect(updatedText).toContain("动态模型：hob-faux/feed-m（medium）");
+      expect(updatedText).toContain("轻量处理模型：hob-faux/assist-m");
+      expect(updatedText).toContain("内容生成模型：hob-faux/feed-m（medium）");
       expect(updatedText).toContain("整理模型：hob-faux/upkeep-m");
       expect(hob.runtime.settings.settings.models.background).toEqual({
         assist: { ref: "hob-faux/assist-m", thinking: "off" },
@@ -692,8 +653,8 @@ describe("background model call sites", () => {
       });
       expect(cleared.isError).toBeUndefined();
       const clearedText = cleared.content.map((c) => c.text ?? "").join("\n");
-      expect(clearedText).toContain("动态模型：跟随任务执行模型");
-      expect(clearedText).toContain("整理模型：跟随当前会话模型");
+      expect(clearedText).toContain("内容生成模型：跟随任务执行模型");
+      expect(clearedText).toContain("整理模型：跟随任务执行模型");
       expect(hob.runtime.settings.settings.models.background?.feed).toBeUndefined();
       expect(hob.runtime.settings.settings.models.background?.upkeep).toBeUndefined();
 

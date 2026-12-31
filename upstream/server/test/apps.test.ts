@@ -342,6 +342,22 @@ describe("登录握手和 cookie", () => {
     expect(setCookies.some((cookie) => /^hob(-app-)?/i.test(cookie))).toBe(false);
     expect(setCookies).toContain("sess=1; Path=/");
   });
+
+  it("刚重启、程序还没开始监听就打开网页：等它起来再给页面，不回「没有响应」；一直不监听的过了时限照实说", async () => {
+    const dir = join(work, "slow");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "server.js"), "const up = () => require('http').createServer((q, r) => r.end('up')).listen(Number(process.env.PORT), '127.0.0.1'); if (!require('fs').existsSync('never')) setTimeout(up, 600); else setInterval(() => {}, 1000);");
+    expect((await run("start_app", { name: "slow", summary: "起得慢", dir, command: `${process.execPath} server.js`, web: true })).isError).toBeFalsy();
+    const { apps } = hob.runtime;
+    apps.setAccess(apps.get("slow")!, "public");
+    apps.stop(apps.get("slow")!); await apps.run(apps.get("slow")!);
+    const response = await serve(get(`${APPS}/slow/`));
+    expect([response!.status, await response!.text()]).toEqual([200, "up"]);
+    writeFileSync(join(dir, "never"), "");
+    apps.timing.readyMs = 700;
+    apps.stop(apps.get("slow")!); await apps.run(apps.get("slow")!);
+    expect((await serve(get(`${APPS}/slow/`)))!.status).toBe(502);
+  });
 });
 
 describe("Origin 检查", () => {
@@ -515,6 +531,21 @@ describe("自动启动", () => {
     expect(((await ok.json()) as { app: { autostart: boolean } }).app.autostart).toBe(false);
     const stored = JSON.parse(readFileSync(join(hob.home, "assistants", "hob", "apps.json"), "utf8")) as AppRecord[];
     expect(stored.find((entry) => entry.id === "toggle")!.autostart).toBe(false);
+  });
+
+  it("PUT /api/apps/:id/pin：设成常用并写盘，再设一次先后不变，取消就去掉；body 不是布尔就 400", async () => {
+    await run("start_app", stay("fav"));
+    const app = createApp(hob.runtime, { home: hob.home });
+    const cookie = await hobCookie();
+    const pin = (pinned: unknown) => app.request(`${HOB}/api/apps/fav/pin`, { method: "PUT", headers: { cookie, host: "127.0.0.1:31877", "content-type": "application/json" }, body: JSON.stringify({ pinned }) });
+    const pinnedAt = async (res: Response) => ((await res.json()) as { app: { pinnedAt?: string } }).app.pinnedAt;
+    expect((await pin("yes")).status).toBe(400);
+    const first = await pinnedAt(await pin(true));
+    expect(first).toBeTruthy();
+    expect(await pinnedAt(await pin(true))).toBe(first);
+    const stored = JSON.parse(readFileSync(join(hob.home, "assistants", "hob", "apps.json"), "utf8")) as AppRecord[];
+    expect(stored.find((entry) => entry.id === "fav")!.pinnedAt).toBe(first);
+    expect(await pinnedAt(await pin(false))).toBeUndefined();
   });
 });
 
@@ -809,7 +840,9 @@ describe("访问密钥", () => {
     await staticSite("same", { access: "key" });
     const same = await serve(get(`${HOB}/apps/same/?hob_key=${keyOf("same")}`), "hob");
     expect(same!.headers.get("set-cookie")).toContain("Path=/apps/same/; HttpOnly");
-    expect((await serve(get(`${HOB}/apps/same/`, { cookie: keyCookie(same!) }), "hob"))!.status).toBe(200);
+    const opened = await serve(get(`${HOB}/apps/same/`, { cookie: keyCookie(same!) }), "hob");
+    expect(opened!.status).toBe(200);
+    expect(opened!.headers.get("x-robots-tag")).toBe("noindex");
   });
 
   it("没登录也没 cookie：不跳 Hob 的登录页，而是填密钥的页（经握手跳回来）；页上有应用名、输入框和按钮，表单 POST 到 .hob/key", async () => {
@@ -989,6 +1022,46 @@ describe("应用发来的消息", () => {
     const handoff = list.find((tool) => tool.name === "$handoff")!;
     await handoff.execute("x", { text: "请处理" } as never, undefined, undefined, undefined as never);
     expect(relay).toHaveBeenLastCalledWith("tools", "请处理", true);
+  });
+
+  it("list_apps 列出用户的其他应用，open_app 打开时没运行就先启动", async () => {
+    const me = await staticSite("desk");
+    const other = await staticSite("board");
+    hob.runtime.apps.setPinned(other, true);
+    hob.runtime.apps.stop(other);
+    const tools = await appScriptTools(hob.runtime, me);
+    const call = (name: string, args: object) => tools.find((tool) => tool.name === name)!.execute("x", args as never, undefined, undefined, undefined as never);
+
+    const list = (await call("list_apps", {})).structuredContent as Record<string, unknown>[];
+    expect(list).toEqual([{ id: "board", name: "board", summary: "静态网页", status: "stopped", pinned: true, icon: expect.stringMatching(/^data:image\/svg\+xml;base64,/), url: expect.stringMatching(/\/board\/$/) }]);
+    expect(Buffer.from(String(list[0]!.icon).split(",")[1]!, "base64").toString()).toContain('stroke="#fff"');
+
+    expect((await call("open_app", { id: "board" })).structuredContent).toMatchObject({ id: "board", status: "running" });
+    expect(other.running).toBe(true);
+    // 自己不在里面，也打不开自己；不存在的说清楚
+    expect(await call("open_app", { id: "desk" })).toMatchObject({ isError: true });
+    expect(await call("open_app", { id: "nope" })).toMatchObject({ isError: true, content: [{ text: "没有这个应用：nope" }] });
+  });
+
+  it("list_assistants 说清每个助手在做什么：手上的事、谁转来的、等不等用户；不带任务内容", async () => {
+    const me = await staticSite("desk");
+    const { runtime } = hob;
+    runtime.store.saveAssistant({ ...runtime.store.assistant("hob")!, id: "page", name: "写作", duty: "写稿", sprite: "page", primary: false, createdAt: "2026-01-02T00:00:00Z" });
+    const job = { assistantId: "page", instruction: "细节", stats: { reads: 0, commands: 0, edits: 0 }, createdAt: "2026-01-03T00:00:00Z", activity: [] };
+    vi.spyOn(runtime.jobs, "bootstrapJobs").mockReturnValue([
+      { ...job, id: "t-1", title: "写周报", status: "running", startedAt: "2026-01-03T00:01:00Z", activity: [{ at: "x", verb: "搜", text: "关键词" }] },
+      { ...job, id: "t-2", title: "校对", status: "done", endedAt: "2026-01-03T00:05:00Z" },
+    ]);
+    vi.spyOn(runtime.store, "delegations").mockReturnValue([{ id: "d", from: "hob", to: "page", text: "", createdAt: "x", status: "running", jobIds: ["t-1"] }]);
+    vi.spyOn(runtime.store, "pendingApprovals").mockReturnValue([{ id: "q", assistantId: "hob", title: "用哪一版？", options: [], status: "pending", createdAt: "2026-01-03T00:02:00Z" } as Approval]);
+    const list = (await appScriptTools(runtime, me)).find((tool) => tool.name === "list_assistants")!;
+    const call = async (args: object) => (await list.execute("x", args as never, undefined, undefined, undefined as never)).structuredContent as Record<string, unknown>[];
+    const [main, page] = await call({}).then((all) => ["hob", "page"].map((id) => all.find((one) => one.id === id)!));
+    expect(main).toMatchObject({ status: "asking", primary: true, asking: { title: "用哪一版？" }, doing: [], url: `${HOB}/#/chat/hob` });
+    expect(page).toMatchObject({ status: "working", duty: "写稿", doing: [{ title: "写周报", status: "running", since: "2026-01-03T00:01:00Z", step: "search", from: "hob" }], done: [{ title: "校对", at: "2026-01-03T00:05:00Z" }] });
+    expect(String(page!.avatar)).toMatch(/^data:image\/svg\+xml;base64,/);
+    expect(JSON.stringify(page)).not.toMatch(/细节|关键词/);
+    expect((await call({ avatars: false }))[0]).not.toHaveProperty("avatar");
   });
 
   it("别的语言的程序不经过 node 的 preload，直接发 HTTP 也能调 $handoff，助手那边收到", async () => {

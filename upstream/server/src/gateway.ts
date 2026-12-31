@@ -13,10 +13,10 @@ import { UserState } from "../../shared/user-state.ts";
 import type { SharedWay } from "../../shared/accounts.ts";
 import { AccountsUnavailable, Accounts, CLIENT_IP_HEADER, OWNER_ID, type Account, type AccountsMore, type Identity } from "./auth/accounts.ts";
 import { clientAddress } from "./auth/attempt-limit.ts";
-import { smtpMailer } from "./auth/mail.ts";
+import { smtpMailer, type Mailer } from "./auth/mail.ts";
 import { openKv } from "./shared-kv.ts";
 import { loginProviders } from "./auth/providers.ts";
-import { authRoutes, isAuthPath, type AccountExtras } from "./auth/routes.ts";
+import { authRoutes, isAuthPath, listsPath, type AccountExtras } from "./auth/routes.ts";
 import { MultiUser } from "./auth/multi-user.ts";
 import type { ManageHost } from "./auth/manage.ts";
 import { SharedModels } from "./auth/shared-models.ts";
@@ -30,7 +30,8 @@ import { systemDir, writeConfig, type HobConfig, type MultiUserConfig } from "./
 import { forgetRemote, remotePool } from "./db-remote.ts";
 import { serveWeb } from "./http.ts";
 import { guardGuestRequests } from "./network-proxy.ts";
-import { handBackPluginOAuth } from "./plugin-oauth.ts";
+import { sharePluginClients, usesSignInApp } from "./plugin-clients.ts";
+import { handBackPluginOAuth, pluginOAuthClient } from "./plugin-oauth.ts";
 import { embeddingModel, shareEmbedding } from "./embedding.ts";
 import { shareImage } from "./image.ts";
 import { shareSearch } from "./search.ts";
@@ -38,13 +39,21 @@ import type { HobRuntime } from "./runtime.ts";
 import { endUserDesktop, openDesktops } from "./sandbox/index.ts";
 import { readCurrentVersion } from "./update-check.ts";
 import { runInUserContext, type UserContext } from "./user-context.ts";
-import { UserPool, type LoadedUser, type UserPoolOptions } from "./user-pool.ts";
+import { UserInactiveError, UserPool, type LoadedUser, type UserPoolOptions } from "./user-pool.ts";
 
 export interface GatewayOptions extends Pick<UserPoolOptions, "home" | "config" | "webDir" | "port" | "shutdownSignal" | "createPi" | "runtimeOptions" | "legacyModels" | "now"> {
   /** 用户的命令和应用有没有地方隔开跑；返回原因就是没有。没有时不许打开多用户：一个人的命令能读到所有人的数据 */
   sandboxProblem: () => Promise<string | undefined>;
   /** 接别的实现，见 hosted.ts */
   hosted?: Hosted;
+}
+
+/** 同一套服务开了两个进程时，这个人归另一个管：请求原样转过去。 */
+export interface Elsewhere {
+  fetch: (request: Request) => Promise<Response>;
+  upgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+  /** 让那边把他的服务停下，停完才返回 */
+  unload: () => Promise<void>;
 }
 
 /** 这里可以接另一套做法；不接就是主人在「设置 → 多用户」里管，他配了什么就给大家用什么。 */
@@ -56,6 +65,13 @@ export interface Hosted {
   attach: (inside: GatewayInside) => void | Promise<void>;
   /** 要另外开的端口 */
   listen?: { hostname: string; port: number; fetch: (request: Request) => Response | Promise<Response> };
+  /**
+   * 同一套服务开了两个进程时，这个人归另一个管：请求原样转过去。不写就都归这里。
+   * 正在切换的人要等切完才答；loading 是正要加载他，不能等（切换也在等加载结束），当成不在这里
+   */
+  elsewhere?: (account: Account, loading?: true) => Promise<Elsewhere | undefined>;
+  /** 只借主人的配置用：不接主人的远端库、不跑版本检查，加载主人时不启动定时、主动联系、备份、清理、渠道、动态 */
+  follower?: true;
 }
 
 /** 入口里能用的东西。管账号要的那几项和 ManageHost 一样，可以直接 new Manage(inside) */
@@ -74,8 +90,12 @@ export interface GatewayInside extends ManageHost {
   sharedSearch: SharedSearch;
   services: SharedServices;
   setWay: (what: SharedWay, on: boolean) => Promise<void>;
+  /** 登录应用配置发生变化时，让用到它的连接重连 */
+  signInAppChanged: (id: string) => Promise<void>;
   /** 以主人的身份向他自己的服务发一条请求 */
   asOwner: (request: Request) => Promise<Response>;
+  /** 配了发信（HOB_SMTP_URL）时用来发邮件 */
+  sendMail?: Mailer["send"];
 }
 
 export interface Gateway {
@@ -143,8 +163,10 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
   // 接了别的实现时注册方式归它管，HOB_SIGN_UP 由它自己读
   const { mode: fixedSignUp, listed, allowed, password } = signUpRules(providers.views, hosted ? { ...process.env, HOB_SIGN_UP: undefined } : process.env);
   const signUp = () => fixedSignUp ?? (config.multiUser!.signUp === "open" ? "open" : "closed");
+  sharePluginClients(home);
   const kv = await openKv();
   const smtpUrl = process.env.HOB_SMTP_URL?.trim();
+  const mailer = smtpUrl ? smtpMailer(smtpUrl, process.env.HOB_MAIL_FROM?.trim() || `Hob <no-reply@${publicUrl.hostname}>`, join(webDir, "icons", "icon-192.png")) : undefined;
   const accounts = await Accounts.open({
     file: join(systemDir(home), "accounts.db"),
     pool: await remotePool(),
@@ -156,17 +178,18 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
     ...(listed ? { listed } : {}),
     providers,
     ...(hosted ? { more: hosted.accounts } : {}),
-    ...(smtpUrl ? { mail: smtpMailer(smtpUrl, process.env.HOB_MAIL_FROM?.trim() || `Hob <no-reply@${publicUrl.hostname}>`) } : {}),
+    ...(mailer ? { mail: mailer } : {}),
   });
 
   if (listed && password && !smtpUrl) console.warn("HOB_ALLOWED_EMAILS 现在只对第三方登录起作用：没配发信（HOB_SMTP_URL），没法确认用密码注册的人真有那个邮箱，他们照旧按注册方式来。");
 
   /** 登录了但现在还不能用的原因；接了别的实现才会有 */
   const held = (account: Account) => hosted?.accounts.refuse(account);
+  const elsewhere = hosted?.elsewhere;
   /** 不登录就能进来的（Webhook、应用）先看它：这个人在不在、有没有停用、能不能用。 */
-  const known = async (id: string): Promise<boolean> => {
+  const activeAccount = async (id: string): Promise<Account | undefined> => {
     const account = await accounts.get(id);
-    return Boolean(account && !account.disabled && !held(account));
+    return account && !account.disabled && !held(account) ? account : undefined;
   };
   const save = (patch: Partial<MultiUserConfig>) => { config = { ...config, multiUser: { ...config.multiUser!, ...patch } }; writeConfig(home, config); };
   let owner: HobRuntime;
@@ -180,9 +203,10 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
   const provided = () => JSON.stringify([sharedSearch.open(), services.open("image"), services.config("embedding"), services.open("embedding")]);
   const pool = new UserPool({
     ...options,
+    ...(hosted?.follower ? { follower: true as const } : {}),
     active: async (id) => {
-      const account = await accounts.get(id);
-      if (!account || account.disabled || held(account)) return false;
+      const account = await activeAccount(id);
+      if (!account || (id !== OWNER_ID && await elsewhere?.(account, true))) return false;
       // 服务建起来时就要知道他有哪些上限、用谁的语义检索：晚一步，知识库会当成没有，把索引重建一遍
       if (id !== OWNER_ID) { const at = pool.homeOf(id); hosted?.accounts.starting(account, at); sharedSearch.attach(id, at); services.attach(id, at); }
       return true;
@@ -191,7 +215,8 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
       if (id === OWNER_ID) {
         owner = runtime;
         if (own) runtime.multiUser = new MultiUser({
-          ...manage, allowed, sharing: own, shareable: () => sharedModels.shareable(), setWay, desktops: openDesktops,
+          ...manage, allowed, sharing: own, shareable: () => sharedModels.shareable(), setWay, desktops: openDesktops, signInAppChanged,
+          callbackUrl: `${publicUrl.origin}/api/plugins/oauth/callback`,
           way: (what) => ({ on: own.on(what), ready: what === "search" ? sharedSearch.providers().length > 0 : Boolean(services.config(what)) }),
         }, runtime);
         // 主人自己在设置里启用第一家搜索、换了向量模型时，别人开着的会话也要跟上
@@ -207,7 +232,16 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
       await sharedModels.attach(id, runtime);
     },
     setWake: (id, at) => accounts.setWake(id, at),
-    dueWakes: (before) => accounts.dueWakes(before),
+    dueWakes: async (before) => {
+      const ids = await accounts.dueWakes(before);
+      if (!elsewhere) return ids;
+      const mine: string[] = [];
+      for (const id of ids) {
+        const account = await activeAccount(id);
+        if (account && !(await elsewhere(account))) mine.push(id);
+      }
+      return mine;
+    },
   });
 
   /** 他的知识库索引是按哪个向量模型建的 */
@@ -228,6 +262,15 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
         // 开着的页面重新取一遍：名单、用途说明、默认模型都可能变了
         runtime.bus.emit({ type: "settings", settings: runtime.settings.get() });
       });
+    }
+  };
+  /** 登录应用换了：正开着的人，用到它的插件重连一次。 */
+  const signInAppChanged = async (app: string): Promise<void> => {
+    for (const id of pool.loadedIds()) {
+      const runtime = await pool.peek(id);
+      if (!runtime) continue;
+      const { plugins } = runtime, using = plugins.store.list().filter((plugin) => { try { return usesSignInApp(plugins.store.files(plugin.id).manifest, app); } catch { return false; } });
+      for (const plugin of using) void runInUserContext(runtime.context, () => plugins.reload(plugin.id)).catch((error) => console.error(`插件 ${plugin.id} 没能重连：`, error));
     }
   };
   /** 记下谁什么时候来过，几分钟一次。 */
@@ -251,6 +294,11 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
   const unload = async (id: string, { remove = false } = {}): Promise<void> => {
     // 先停用再停服务：停的时候不会又被一个请求加载起来
     if (remove) await accounts.update(id, { disabled: true });
+    if (elsewhere) {
+      const account = await accounts.get(id);
+      const other = account ? await elsewhere(account) : undefined;
+      if (other) await other.unload();
+    }
     await pool.unload(id);
     // 停用的也要停：他的桌面和里面登录着的网站不能接着开。停用已经算数了，桌面没停成只记下来；删号没停成要报错，不然会留下数据
     const ended = endUserDesktop(pool.homeOf(id), { remove });
@@ -263,8 +311,8 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
     await accounts.remove(id);
   };
   const version = readCurrentVersion();
-  /** 设置里多出来的页 */
-  const can = (account: Account) => (account.id === OWNER_ID && own ? { multiUser: true as const } : {});
+  /** 设置里多出来的页，有没有共用模型给他 */
+  const can = (account: Account) => (account.id !== OWNER_ID ? { sharedModels: sharing.models(pool.homeOf(account.id)).length > 0 } : own ? { multiUser: true as const } : {});
   const auth = authRoutes({ accounts, version, signUp, password, mailReady: Boolean(smtpUrl), listed: Boolean(listed && password && smtpUrl), providers: () => providers.views, extras: hosted?.extras, remove: (id) => unload(id, { remove: true }), can });
   /** 管理别人要用到的 */
   const manage: ManageHost = { accounts, signUp, setSignUp: (signUp) => save({ signUp }), signUpFixed: Boolean(fixedSignUp), password, mailReady: Boolean(smtpUrl), unload };
@@ -299,9 +347,21 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
   };
   const tooMany = () => json(429, "too_many", t("并发请求过多，请稍后再试。"));
 
+  /** 借用他的服务。加载时他正好在两个进程之间切换：等切完，归另一边就给出那一边，还归这里就再加载一次 */
+  const enterOrPass = async (id: string, who?: string): Promise<{ other?: Elsewhere; entered?: Awaited<ReturnType<typeof enter>> }> => {
+    try { return { entered: await enter(id, who) }; }
+    catch (error) {
+      const account = elsewhere && error instanceof UserInactiveError ? await activeAccount(id) : undefined;
+      if (!account) throw error;
+      const other = await elsewhere!(account);
+      return other ? { other } : { entered: await enter(id, who) };
+    }
+  };
+
   /** 外面的人打开他的应用、推给他的消息另算在 who 头上，不占他自己的。 */
-  const serveUser = async (id: string, run: (user: LoadedUser) => Promise<Response>, who = id): Promise<Response> => {
-    const entered = await enter(id, who);
+  const serveUser = async (id: string, run: (user: LoadedUser) => Promise<Response>, request: Request, who = id): Promise<Response> => {
+    const { other, entered } = await enterOrPass(id, who);
+    if (other) return other.fetch(request);
     if (!entered) return tooMany();
     try { return await runInUserContext(entered.user.runtime.context, () => run(entered.user)); }
     finally { entered.release(); }
@@ -309,7 +369,8 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
 
   /** 事件流一直开着：占住这个人的服务，被踢时断开。 */
   const serveEvents = async (request: Request, headers: Headers, identity: Identity): Promise<Response> => {
-    const entered = await enter(identity.account.id);
+    const { other, entered } = await enterOrPass(identity.account.id);
+    if (other) return other.fetch(request);
     if (!entered) return tooMany();
     const { user, release } = entered;
     const kick = new AbortController();
@@ -323,24 +384,38 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
   };
 
   /** 反向代理第一次见到一个主机名，签证书之前来问（deploy/server/compose.yaml）：只给 Hob 自己和确实有的应用签，不然谁都能把签发额度用光。 */
-  const servesDomain = async (domain: string): Promise<boolean> => {
+  const servesDomain = async (domain: string, request: Request): Promise<boolean> => {
     if (domain === publicUrl.hostname) return true;
     const userId = appHostUser(config.apps.url, domain);
-    if (!userId || !(await known(userId))) return false;
-    const { user, release } = await pool.acquire(userId);
+    const account = userId ? await activeAccount(userId) : undefined;
+    if (!account) return false;
+    const other = await elsewhere?.(account);
+    if (other) {
+      const response = await other.fetch(request);
+      if (response.status >= 500) throw new AccountsUnavailable("另一个进程暂时不可用");
+      return response.ok;
+    }
+    const { user, release } = await pool.acquire(account.id);
     try { return Boolean(appOfDomain(user.runtime, domain)); }
     finally { release(); }
   };
   /** 问过的记一分钟，没有的也记：它不用登录，又要把这个人的服务加载起来才知道。不记更久，刚做好的应用要马上打得开 */
   const answered = new Map<string, { until: number; answer: Promise<boolean> }>();
-  const mayIssue = (domain: string): Promise<boolean> => {
+  const mayIssue = (domain: string, request: Request): Promise<boolean> => {
     const old = answered.get(domain);
     if (old && old.until > Date.now()) return old.answer;
     if (answered.size >= 1000) answered.clear();
-    const answer = servesDomain(domain);
+    const answer = servesDomain(domain, request);
     answered.set(domain, { until: Date.now() + 60_000, answer });
     answer.catch(() => answered.delete(domain));
     return answer;
+  };
+
+  const withCookies = (response: Response, identity: Identity | undefined): Response => {
+    if (!identity?.setCookies.length) return response;
+    const renewed = new Response(response.body, response);
+    for (const cookie of identity.setCookies) renewed.headers.append("set-cookie", cookie);
+    return renewed;
   };
 
   const route = async (request: Request, remote: string | undefined): Promise<Response> => {
@@ -351,17 +426,24 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
 
     const appUser = appHostUser(config.apps.url, request.headers.get("host") ?? url.host);
     if (appUser) {
-      if (!(await known(appUser))) return text(404, t("没有这个应用。"));
-      return serveUser(appUser, async (user) => (await appsResponse(user.runtime, request, "apps", address)) ?? text(404, t("没有这个应用。")), `app:${appUser}`);
+      const account = await activeAccount(appUser);
+      if (!account) return text(404, t("没有这个应用。"));
+      const other = await elsewhere?.(account);
+      if (other) return other.fetch(request);
+      return serveUser(appUser, async (user) => (await appsResponse(user.runtime, request, "apps", address)) ?? text(404, t("没有这个应用。")), request, `app:${appUser}`);
     }
-    if (Number(request.headers.get("content-length")) > (UPLOAD.test(url.pathname) ? holding.max : MAX_BODY)) return json(413, "too_large", t("内容过大，未接收。"));
+    const isUpload = UPLOAD.test(url.pathname) || listsPath(hosted?.extras.uploadPaths, url.pathname);
+    if (Number(request.headers.get("content-length")) > (isUpload ? holding.max : MAX_BODY)) return json(413, "too_large", t("内容过大，未接收。"));
 
-    if (url.pathname === "/api/tls-check") return new Response(null, { status: (await mayIssue(url.searchParams.get("domain") ?? "")) ? 200 : 404 });
+    if (url.pathname === "/api/tls-check") return new Response(null, { status: (await mayIssue(url.searchParams.get("domain") ?? "", request)) ? 200 : 404 });
 
     const direct = publicRoute(request.method, url.pathname);
     if (direct) {
-      if (!(await known(direct.userId))) return json(404, "not_found", t("接口不存在"));
-      return serveUser(direct.userId, async (user) => user.app.fetch(handOver(request, headers, user, false, { url: `${url.origin}${direct.path}${url.search}` })), `open:${direct.userId}`);
+      const account = await activeAccount(direct.userId);
+      if (!account) return json(404, "not_found", t("接口不存在"));
+      const other = await elsewhere?.(account);
+      if (other) return other.fetch(request);
+      return serveUser(direct.userId, async (user) => user.app.fetch(handOver(request, headers, user, false, { url: `${url.origin}${direct.path}${url.search}` })), request, `open:${direct.userId}`);
     }
 
     // 别的网站和用户的应用发来的改动一律不收；苹果登录是苹果的页面把结果 POST 回来的
@@ -369,35 +451,48 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
     if (url.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method) && origin && origin !== publicUrl.origin && !url.pathname.startsWith("/api/auth/callback/")) {
       return json(403, "auth.wrong_origin", t("请通过 {url} 访问 Hob，当前地址不支持登录和修改。", { url: publicUrl.origin }));
     }
-    if (isAuthPath(url.pathname) || hosted?.extras.paths.includes(url.pathname)) return auth.fetch(new Request(request, { headers }));
-    const forApps = url.pathname === "/apps-auth";
-    if (!forApps && !url.pathname.startsWith("/api/")) return site.fetch(request);
 
-    const identity = await accounts.identify(headers);
-    let response: Response;
-    if (forApps) {
+    if (url.pathname === "/apps-auth") {
       // 打开应用的登录握手：要由应用的主人自己的服务发令牌
       const next = URL.parse(url.searchParams.get("next") ?? "");
       const ownerId = next ? appHostUser(config.apps.url, next.host) : undefined;
-      if (!ownerId || !(await known(ownerId))) return text(404, t("没有这个应用。"));
-      response = await serveUser(ownerId, async (user) => {
-        const mine = identity?.account.id === ownerId;
+      const ownerAccount = ownerId ? await activeAccount(ownerId) : undefined;
+      if (!ownerAccount) return text(404, t("没有这个应用。"));
+      const other = await elsewhere?.(ownerAccount);
+      if (other) return other.fetch(request);
+      const identity = await accounts.identify(headers);
+      const response = await serveUser(ownerAccount.id, async (user) => {
+        const mine = identity?.account.id === ownerAccount.id;
         if (identity && !mine && user.runtime.apps.get(url.searchParams.get("app") ?? "")?.access !== "key") return text(403, t("此应用仅限所有者访问。"));
         return (await appsResponse(user.runtime, handOver(request, headers, user, mine), "hob", address)) ?? text(404, t("没有这个应用。"));
-      }, `app:${ownerId}`);
-    } else {
-      if (!identity) return handBackPluginOAuth(request) ?? json(401, "auth.required", t("未登录"));
-      const refusal = held(identity.account);
-      if (refusal) return json(403, refusal.code, refusal.error);
-      visit(identity.account.id);
-      response = url.pathname === "/api/events" && request.method === "GET"
-        ? await serveEvents(request, headers, identity)
-        : await serveUser(identity.account.id, async (user) => user.app.fetch(handOver(request, headers, user, true)));
+      }, request, `app:${ownerAccount.id}`);
+      return withCookies(response, identity);
     }
-    if (!identity?.setCookies.length) return response;
-    const renewed = new Response(response.body, response);
-    for (const cookie of identity.setCookies) renewed.headers.append("set-cookie", cookie);
-    return renewed;
+
+    let identity: Identity | undefined;
+    if (elsewhere) {
+      identity = await accounts.identify(headers);
+      if (identity) {
+        const other = await elsewhere(identity.account);
+        // 认人时会话可能刚续了期，那边再认就不会再给一次：新的 Cookie 由这里带上
+        if (other) return withCookies(await other.fetch(request), identity);
+      }
+    }
+
+    if (isAuthPath(url.pathname) || listsPath(hosted?.extras.paths, url.pathname)) return auth.fetch(new Request(request, { headers }));
+    if (!url.pathname.startsWith("/api/")) return site.fetch(request);
+
+    const client = pluginOAuthClient(request, publicUrl.origin);
+    if (client) return client;
+    if (!elsewhere) identity = await accounts.identify(headers);
+    if (!identity) return handBackPluginOAuth(request) ?? json(401, "auth.required", t("未登录"));
+    const refusal = held(identity.account);
+    if (refusal) return json(403, refusal.code, refusal.error);
+    visit(identity.account.id);
+    const response = url.pathname === "/api/events" && request.method === "GET"
+      ? await serveEvents(request, headers, identity)
+      : await serveUser(identity.account.id, async (user) => user.app.fetch(handOver(request, headers, user, true)), request);
+    return withCookies(response, identity);
   };
 
   const connect = async (req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> => {
@@ -409,7 +504,13 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
       // 401 是「这台电脑已移除」，那边看到就不再连；停用的账号之后可能恢复，回 403 让它过一阵再试
       const account = await accounts.get(direct.userId);
       if (!account || account.disabled || held(account)) return refuse(account ? "403 Forbidden" : "401 Unauthorized");
-      const entered = await enter(direct.userId, `open:${direct.userId}`);
+      const other = await elsewhere?.(account);
+      if (other) {
+        if (!socket.destroyed) other.upgrade(req, socket, head);
+        return;
+      }
+      const { other: moved, entered } = await enterOrPass(direct.userId, `open:${direct.userId}`);
+      if (moved) { if (!socket.destroyed) moved.upgrade(req, socket, head); return; }
       if (!entered) return refuse("429 Too Many Requests");
       if (socket.destroyed) return entered.release();
       socket.once("close", entered.release);
@@ -423,7 +524,13 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
     const identity = await accounts.identify(headers);
     if (!identity) return refuse("401 Unauthorized");
     if (held(identity.account)) return refuse("403 Forbidden");
-    const entered = await enter(identity.account.id);
+    const other = await elsewhere?.(identity.account);
+    if (other) {
+      if (!socket.destroyed) other.upgrade(req, socket, head);
+      return;
+    }
+    const { other: moved, entered } = await enterOrPass(identity.account.id);
+    if (moved) { if (!socket.destroyed) moved.upgrade(req, socket, head); return; }
     if (!entered) return refuse("429 Too Many Requests");
     const { user, release } = entered;
     const untrack = track(identity.sessionId, () => socket.destroy());
@@ -440,8 +547,9 @@ export async function openGateway(options: GatewayOptions): Promise<Gateway> {
     await accounts.ensureOwner({ email: config.multiUser!.ownerEmail, name: "Hob", passwordHash: config.passwordHash });
     await pool.acquire(OWNER_ID);
     // 先算好给大家用哪些模型，再让别人进来
-    await hosted?.attach({ ...manage, home, version, publicUrl: publicUrl.origin, pool, owner: () => owner, config: () => config.multiUser!, save, refresh, sharedModels, sharedSearch, services, setWay,
-      asOwner: (request) => serveUser(OWNER_ID, async (user) => user.app.fetch(handOver(request, new Headers({ "content-type": "application/json" }), user, true))) });
+    await hosted?.attach({ ...manage, home, version, publicUrl: publicUrl.origin, pool, owner: () => owner, config: () => config.multiUser!, save, refresh, sharedModels, sharedSearch, services, setWay, signInAppChanged,
+      ...(mailer ? { sendMail: mailer.send } : {}),
+      asOwner: (request) => serveUser(OWNER_ID, async (user) => user.app.fetch(handOver(request, new Headers({ "content-type": "application/json" }), user, true)), request) });
     await own?.relist();
     // 上次停的时候手上有事的人，不等第一个整分钟
     void pool.tick().catch((error) => console.error("用户加载失败：", error));

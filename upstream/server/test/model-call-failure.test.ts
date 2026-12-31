@@ -5,7 +5,7 @@ import { makeHob, waitFor, type TestHob } from "./helpers.ts";
 
 const UPSTREAM = 'my-gateway API error (502): {"message":"Bad Gateway"}';
 const failed = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: UPSTREAM });
-const LINE = "未能回复：faux-1 调用失败（模型服务返回 502：Bad Gateway）。可重新发送。";
+const LINE = "模型暂不可用，请稍后再试。";
 
 /** 重试三次再放弃，但间隔调成 1 毫秒：要验的是放弃以后留下什么，不是退避多久。 */
 const options = { memory: "off" as const, retry: { maxRetries: 2, baseDelayMs: 1 } };
@@ -34,10 +34,24 @@ describe("调用模型失败要说出来", () => {
       hob.faux.setResponses([(context: { messages?: unknown[] }) => { seen = context.messages ?? []; return fauxAssistantMessage("上一轮没回出去，我这次接着说。"); }]);
       await hob.runtime.router.send("hob", { text: "再试一次" });
       await hob.runtime.router.waitIdle("hob");
-      expect(JSON.stringify(seen)).toContain(LINE);
+      await waitFor(() => seen.length > 0);
+      expect(JSON.stringify(seen)).toContain("请求次数：3");
+      expect(JSON.stringify(seen)).toContain("临时性的服务或网络错误");
     } finally { hob.close(); }
   });
 
+  it("does not add retry wording to a non-retryable one-shot failure", async () => {
+    const hob = makeHob({}, { retry: { maxRetries: 5, baseDelayMs: 1 } });
+    try {
+      hob.faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" })]);
+      await hob.runtime.router.send("hob", { text: "检查连接" });
+      await waitFor(() => notes(hob.runtime.router.items("hob").items).length > 0);
+      const note = notes(hob.runtime.router.items("hob").items).at(-1)!;
+      expect(note.text).toContain("未能回复：faux-1 调用失败");
+      expect(note.text).not.toContain("重试");
+      expect(hob.faux.state.callCount).toBe(1);
+    } finally { hob.close(); }
+  });
   it("群里的成员：写在那位成员说话的位置", async () => {
     const hob = makeHob({}, options);
     try {
@@ -65,7 +79,7 @@ describe("调用模型失败要说出来", () => {
       hob.faux.setResponses(Array.from({ length: 8 }, () => failed()));
       const job = await hob.runtime.jobs.start("hob", { title: "查磁盘", instruction: "查磁盘" });
       await hob.runtime.jobs.waitIdle();
-      expect(hob.runtime.store.job(job.id)).toMatchObject({ status: "failed", statusReason: "faux-1 调用失败（模型服务返回 502：Bad Gateway）" });
+      expect(hob.runtime.store.job(job.id)).toMatchObject({ status: "failed", statusReason: "模型暂不可用，请稍后再试。" });
     } finally { hob.close(); }
   });
 });

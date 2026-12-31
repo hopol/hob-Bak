@@ -2,13 +2,14 @@
 import { currentLocale, t, tIn } from "../../../shared/i18n.ts";
 import { Select } from "./Select.tsx";
 import { DialogShell } from "./DialogShell.tsx";
+import { Desktop } from "./Desktop.tsx";
 import { DelayedText, Empty } from "./Empty.tsx";
 import { EmptyState } from "./EmptyState.tsx";
 import { ErrorState } from "./ErrorState.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
 import { SaveMessage, useSaveMessage } from "./SaveMessage.tsx";
 import { DetailRow } from "./DetailRow.tsx";
-import { lazy, memo, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useMenu } from "./use-menu.ts";
 import { skillUsage } from "../skill-usage.ts";
@@ -17,7 +18,9 @@ import { activityParts } from "../../../shared/activity-text.ts";
 import type { PluginView, ActivityLine, Assistant, AssistantTopicSummary, EffectiveRule, Face, GroupProfile, GroupSummary, LookPatch, ModelInfo, ModelsView, Routine, Rule, ThinkingLevel, TopicConfigView } from "../../../shared/types.ts";
 import { readGroupDefaultModel } from "../../../shared/group-models.ts";
 import { Icon } from "../icons.tsx";
-import { BrandIcon, brandForRef } from "../brand-icons.tsx";
+import { ChannelBadge, ChannelIcon } from "../channel-icons.tsx";
+import { lineName } from "../channels-view.ts";
+import { AgentTag, BrandIcon, brandForRef } from "../brand-icons.tsx";
 import { assistantStatus, followingModel, formatNext, nextRoutine, sidebarJobs } from "../sidebar-data.ts";
 import { PanelRootDetails } from "./PanelRootDetails.tsx";
 import { PluginIcon } from "./Plugins.tsx";
@@ -94,6 +97,7 @@ import {
   type AssistantPick,
   type PanelPage,
   ensureFeedWatch,
+  loadRoutine,
 } from "../store.ts";
 import { cronText, fmtElapsed, fmtWhen, parseCron, routineRunUsage, scheduleCron, timePointText, WEEK, type Schedule } from "../util.ts";
 import { CollapsePanelButton, PanelHead } from "./PanelHead.tsx";
@@ -110,10 +114,9 @@ import { topicsOf } from "../topics.ts";
 import { isFollowUpRoutine } from "../../../shared/proactive.ts";
 
 // noVNC 要顶层 await，单独分包按需加载
-const DesktopMini = lazy(() => import("./DesktopView.tsx").then((m) => ({ default: m.DesktopMini })));
-const DesktopScreen = lazy(() => import("./DesktopView.tsx").then((m) => ({ default: m.DesktopView })));
 
 const desktopWakeTracker = new DesktopWakeTracker();
+const DESK_RESTORE_MS = 60_000;
 
 /** 长文本编辑页的标题。 */
 function assistantFieldTitle(field: AssistantField): string {
@@ -225,7 +228,7 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
     if (topic || !fromGroupId || fromGroupId === g.id) return "";
     return s.groups.find((item) => item.id === fromGroupId)?.name ?? "";
   };
-  const doing = (id: string) => jobs.filter((job) => job.groupId && ids.includes(job.groupId) && job.assistantId === id && (job.status === "running" || job.status === "queued" || job.status === "waiting")).length;
+  const doing = (id: string) => jobs.filter((job) => job.groupId && ids.includes(job.groupId) && job.assistantId === id && (job.status === "running" || job.status === "queued" || job.status === "waiting"));
   const [adding, setAdding] = useState(false);
   const [ending, setEnding] = useState(false);
   const [view, setView] = useState<ModelsView | null>(null);
@@ -341,7 +344,9 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
           </div>
         ) : <span className="gm-title">{t("成员")}</span>}
         {members.map((m) => {
-          const count = doing(m.id);
+          const memberJobs = doing(m.id);
+          const count = memberJobs.length;
+          const retrying = memberJobs.find((job) => job.retrying)?.retrying;
           const speaking = busy.has(m.id);
           const statusText = count ? t("进行中 {n}", { n: count }) : speaking ? t("正在发言") : "";
           const effective = resolved?.value?.memberModels[m.id];
@@ -364,7 +369,7 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
                 </span>
                 <span className="gm-info">
                   <strong>{m.name}</strong>
-                  <small>{m.id === g.ownerId ? t("群主 · {duty}", { duty: m.duty }) : m.duty}</small>
+                  <small>{retrying ?? (m.id === g.ownerId ? t("群主 · {duty}", { duty: m.duty }) : m.duty)}</small>
                 </span>
                 {statusText ? <span className="sr-only">{statusText}</span> : null}
               </button>
@@ -598,7 +603,11 @@ function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile
   const wakeEligible = !mobile && s.page === "main" && Boolean(s.sel ?? s.gsel) && (!currentPanel || currentPanel.kind === "member");
   const login = mobile ? null : panelLogin(s);
   const userViewingDesktop = Boolean(s.deskTake || login);
+  const takeCard = useRef<{ id?: string; seq: number }>({ seq: 0 });
+  const restoreTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => {
+    // 助手一步一步用云桌面，中间会停：停够一分钟才收回，又用起来、用户接手了就不收
+    if (userViewingDesktop || deskOf.activeWatch.length || !s.nowWide) clearTimeout(restoreTimer.current);
     // 接管会断开助手连接。此时自动收起会卸载桌面并交还控制权，
     // 所以等用户退出后再用最新占用状态决定是否收起或切屏。
     if (userViewingDesktop) return;
@@ -615,9 +624,10 @@ function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile
     if (desktopWakeTracker.lastWokenScreen) {
       setSelectedScreen(desktopWakeTracker.lastWokenScreen);
     }
-    if (action === "restore") setNowWide(false);
+    if (action === "restore") restoreTimer.current = setTimeout(() => setNowWide(false), DESK_RESTORE_MS);
     else if (action === "expand") showNowWide();
   }, [desktop.screens, desktop.connected, deskOf.watch.join(), deskOf.activeWatch.join(), wakeEligible, s.collapsed, s.nowWide, sessionKey, userViewingDesktop]);
+  useEffect(() => () => clearTimeout(restoreTimer.current), [sessionKey]);
   useEffect(() => () => desktopWakeTracker.unwatch(), []);
   const previousLines = useRef<ActivityLine[]>([]);
   if (job) previousLines.current = job.activity;
@@ -729,7 +739,7 @@ function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile
           {desk ? (
             <div className="now-screen">
               <button className="now-hit" title={openPreviewLabel} aria-label={openPreviewLabel} onClick={openPreview} />
-              <Suspense fallback={null}><DesktopMini key={screenId} screen={screenId!} preview /></Suspense>
+              <Suspense fallback={null}><Desktop mini key={screenId} screen={screenId!} preview /></Suspense>
               <div className="now-top">
                 <span className="now-live" title={deskLabel}><span className="now-live-text">{deskLabel}</span></span>
                 <div className="now-acts">
@@ -756,27 +766,26 @@ function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile
   // 群信息页：只放屏幕在跑的那个成员的小屏，身份和任务由群信息自己讲；非本会话占用时通过 children 放进信息卡
   if (deskOnly) return <>{desk || multiScreen ? <div className="group-card sidebar-card">{deskBlock}</div> : deskBlock}{children?.(desktopRow)}</>;
 
-  // 登录卡点了「去登录」：右栏展开成对应屏幕，就地接管，「完成」就是登完
-  if (focus && login) {
-    const loginScreen = login.screenId ?? desktop.profiles[login.assistantId] ?? login.assistantId;
-    const loginApprovalId = login.approvalId;
-    return <div className="focus-desktop focus-login">
-      <Suspense fallback={null}>
-        <DesktopScreen
-          key={`${loginApprovalId}:${loginScreen}`}
-          embedded
-          initialScreen={loginScreen}
-          takeOver
-          loginApprovalId={loginApprovalId}
-          onDone={() => finishLoginDesktop(loginApprovalId, loginScreen)}
-          onClose={() => closeLoginDesktop(loginApprovalId)}
-        />
-      </Suspense>
-    </div>;
-  }
-
-  if (focus && s.deskTake && (s.deskTake === screenId || deskOf.watch.includes(s.deskTake) || takeSession.current === sessionKey)) return <div className="focus-desktop focus-login">
-    <Suspense fallback={null}><DesktopScreen key={s.deskTake} embedded initialScreen={s.deskTake} takeOver usedBy={s.deskTake === screenId ? takeUsedWhere : undefined} onClose={closeDesktopTake} /></Suspense>
+  // 就地接管：右栏展开成这块屏幕。登录卡点了「在浏览器打开」也是它，「完成」就是登完；两种来回换，同一块屏幕不重开
+  const takeScreen = login
+    ? login.screenId ?? desktop.profiles[login.assistantId] ?? login.assistantId
+    : s.deskTake && (s.deskTake === screenId || deskOf.watch.includes(s.deskTake) || takeSession.current === sessionKey) ? s.deskTake : undefined;
+  // 换成另一张登录卡要重开：上一张可能正在收尾，不能答到这一张上
+  const card = takeCard.current;
+  if (!takeScreen) card.id = undefined;
+  else if (login && card.id !== login.approvalId) { if (card.id) card.seq++; card.id = login.approvalId; }
+  if (focus && takeScreen) return <div className="focus-desktop focus-login">
+    <Suspense fallback={null}>
+      <Desktop
+        key={`${takeScreen}:${card.seq}`}
+        embedded
+        initialScreen={takeScreen}
+        takeOver
+        {...(login
+          ? { loginApprovalId: login.approvalId, onDone: () => finishLoginDesktop(login.approvalId, takeScreen), onClose: () => closeLoginDesktop(login.approvalId) }
+          : { usedBy: takeScreen === screenId ? takeUsedWhere : undefined, onClose: closeDesktopTake })}
+      />
+    </Suspense>
   </div>;
 
   if (focus && (desk || multiScreen)) return <div className="focus-desktop">
@@ -788,7 +797,7 @@ function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile
     </div>
     {screenTabs}
     {desk ? (
-      <div className="now-screen"><Suspense fallback={null}><DesktopMini key={screenId} screen={screenId!} /></Suspense></div>
+      <div className="now-screen"><Suspense fallback={null}><Desktop mini key={screenId} screen={screenId!} /></Suspense></div>
     ) : (
       <div className="now-screen focus-asleep-stage">
         <div className="desktop-msg">
@@ -798,7 +807,7 @@ function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile
         </div>
       </div>
     )}
-    {job ? <button className="focus-job" onClick={() => openJob(job.id)}><span>{job.title}</span><small>{t("已进行 {time}", { time: fmtElapsed(job.startedAt ?? job.createdAt) })}</small></button> : null}
+    {job ? <button className="focus-job" onClick={() => openJob(job.id)}><span><AgentTag agent={job.agent} named={false} />{job.title}</span><small>{t("已进行 {time}", { time: fmtElapsed(job.startedAt ?? job.createdAt) })}</small></button> : null}
   </div>;
 
   return (
@@ -818,9 +827,9 @@ function PanelNow({ mobile, focus, deskOnly = false, topic, children }: { mobile
       {!desk ? <div className={`now-log${job ? " open" : ""}`} inert={!job}><div>{logPresence.mounted && job ? log("jd-open", t("打开任务详情"), () => openJob(job.id)) : logPresence.mounted ? log("jd-open", t("打开任务详情"), () => {}) : null}</div></div> : null}
       {job ? (
         <>
-          <div className="caprow"><span className="cap">{[job.title, topicTag(job.topicId), job.routineId ? t("定时执行") : "", t("已进行 {time}", { time: fmtElapsed(job.startedAt ?? job.createdAt) })].filter(Boolean).join(" · ")}</span><button className="more" onClick={() => openJob(job.id)}>{t("任务详情")} ›</button></div>
+          <div className="caprow"><span className="cap"><AgentTag agent={job.agent} named={false} />{[job.title, topicTag(job.topicId), job.routineId ? t("定时执行") : "", t("已进行 {time}", { time: fmtElapsed(job.startedAt ?? job.createdAt) })].filter(Boolean).join(" · ")}</span><button className="more" onClick={() => openJob(job.id)}>{t("任务详情")} ›</button></div>
         </>
-      ) : <div className="sidebar-facts">{last ? <button onClick={() => openJob(last.id)}>{t("上次")} <span>{jobStatusIcon(last.status, 14)}<span>{last.title}{topicTag(last.topicId) ? ` · ${topicTag(last.topicId)}` : ""}</span></span><small>{fmtWhen(last.endedAt!)}</small></button> : null}{next ? <div>{t("下一次")} <span><span aria-hidden="true">⏱</span><span>{next.routine.name}{topicTag(next.routine.topicId) ? ` · ${topicTag(next.routine.topicId)}` : ""}</span></span><small>{formatNext(next.at, s.settings.settings.general.timezone)}</small></div> : null}</div>}
+      ) : <div className="sidebar-facts">{last ? <button onClick={() => void jumpToJob(last.id)}>{t("上次")} <span>{jobStatusIcon(last.status, 14)}<span>{last.title}{topicTag(last.topicId) ? ` · ${topicTag(last.topicId)}` : ""}</span></span><small>{fmtWhen(last.endedAt!)}</small></button> : null}{next ? (() => { const nextLine = next.routine.channel ? s.channels?.lines.find((l) => l.id === next.routine.channel) : undefined; return <div>{t("下一次")} <span><span aria-hidden="true">⏱</span><span>{next.routine.name}{topicTag(next.routine.topicId) ? ` · ${topicTag(next.routine.topicId)}` : ""}{nextLine ? <ChannelBadge platform={nextLine.platform} /> : null}</span></span><small>{formatNext(next.at, s.settings.settings.general.timezone)}</small></div>; })() : null}</div>}
 
       {Object.values(s.delegations).filter((delegation) => !delegation.fromGroupId && delegation.from === aid && (topic ? delegation.fromTopicId === topic.id : true) && (delegation.status === "running" || delegation.status === "waiting")).map((delegation) => {
         const target = s.assistants.find((assistant) => assistant.id === delegation.to);
@@ -949,7 +958,10 @@ function RoutineList({ groupId, topicId }: { groupId?: string; topicId?: string 
   const target = groupId ? s.groups.find((g) => g.id === groupId) : undefined;
   const isTopic = Boolean(target?.parentId);
   const routines = s.routines.filter((r) => groupId ? (isTopic ? r.groupId === groupId : r.groupId === groupId || s.groups.some((g) => g.id === r.groupId && g.parentId === groupId)) : r.assistantId === panelAssistant(s.panelStack, s.sel) && !r.groupId && (!topicId || r.topicId === topicId));
-  return routines.length ? <div className="group-card sidebar-card-group card-rows">{routines.map((r) => <DetailRow key={r.id} leading={<Icon name={r.active ? "clock" : "pause"} size={18} />} title={r.name} detail={routineDetail(r, s)} onClick={() => openRoutine(r.id)} />)}</div> : <EmptyState size="compact" icon="clock" title={isTopic || topicId ? t("这个话题还没有定时任务") : groupId ? t("这个群还没有定时任务") : t("这个助手还没有定时任务")} action={{ label: t("新建定时任务"), onClick: openNewRoutine }} />;
+  return routines.length ? <div className="group-card sidebar-card-group card-rows">{routines.map((r) => {
+    const line = r.channel ? s.channels?.lines.find((item) => item.id === r.channel) : undefined;
+    return <DetailRow key={r.id} leading={<Icon name={r.active ? "clock" : "pause"} size={18} />} title={<>{r.name}{line ? <ChannelBadge platform={line.platform} /> : null}</>} detail={routineDetail(r, s)} onClick={() => openRoutine(r.id)} />;
+  })}</div> : <EmptyState size="compact" icon="clock" title={isTopic || topicId ? t("这个话题还没有定时任务") : groupId ? t("这个群还没有定时任务") : t("这个助手还没有定时任务")} action={{ label: t("新建定时任务"), onClick: openNewRoutine }} />;
 }
 
 function AssistantRules({ aid, group = false }: { aid: string; group?: boolean }) {
@@ -1297,6 +1309,7 @@ function NewRoutine({ groupId, topicId }: { groupId?: string; topicId?: string }
   const [name, setName] = useState("");
   const [instruction, setInstruction] = useState("");
   const [schedule, setSchedule] = useState("0 9 * * *");
+  const [channel, setChannel] = useState<string | null>(null);
   const [active, setActive] = useState(true);
   const [busy, setBusy] = useState(false);
   const ready = name.trim() !== "" && instruction.trim() !== "" && !busy;
@@ -1309,6 +1322,7 @@ function NewRoutine({ groupId, topicId }: { groupId?: string; topicId?: string }
       name: name.trim(),
       instruction: instruction.trim(),
       schedules: [schedule],
+      ...(channel ? { channel } : {}),
       active,
     });
     setBusy(false);
@@ -1338,6 +1352,7 @@ function NewRoutine({ groupId, topicId }: { groupId?: string; topicId?: string }
       </div>
 
       {group ? <RoutineTarget group={group} destination={destination} onDestination={setDestination} /> : null}
+      <RoutineChannel value={channel ?? undefined} onChange={setChannel} />
       <div className="ctl">
         <span className="sp" />
         <button className="hob-btn" onClick={backPanel}>
@@ -1356,13 +1371,49 @@ function RoutineTarget({ group, destination, onDestination }: { group: GroupSumm
   return <><div className="lbl">{t("发到")}</div><div className="group-card sidebar-card-group"><Select aria-label={t("发到")} value={destination} onChange={onDestination} options={[{ value: group.id, label: t("综合") }, ...s.groups.filter((topic) => topic.parentId === group.id && !topic.closedAt).map((topic) => ({ value: topic.id, label: t("话题「{name}」", { name: topic.name }) }))]} /></div></>;
 }
 
+function RoutineChannel({ value, onChange }: { value?: string; onChange: (channel: string | null) => void }) {
+  const { channels } = useApp();
+  if (!channels) return null; // 线路还没拉到：不能把已选的那条说成「已删除」
+  const { platforms, lines } = channels;
+  const usable = lines.filter((line) => !line.disabled && Boolean(line.owner));
+  if (!usable.length && !value) return null;
+  const options: { value: string; label: string; icon?: ReactNode; disabled?: boolean }[] = [
+    { value: "", label: t("跟随对话") },
+    ...usable.map((line) => ({
+      value: line.id,
+      label: lineName(line, platforms),
+      icon: <ChannelIcon platform={line.platform} size={14} plain />,
+    })),
+  ];
+  if (value && !usable.some((line) => line.id === value)) {
+    const stale = lines.find((line) => line.id === value);
+    options.push({
+      value,
+      label: stale ? `${lineName(stale, platforms)}（${stale.disabled ? t("已停用") : t("待配对")}）` : t("已删除的线路"),
+      ...(stale ? { icon: <ChannelIcon platform={stale.platform} size={14} plain /> } : {}),
+      disabled: true,
+    });
+  }
+  return (
+    <>
+      <div className="lbl">{t("发送至")}</div>
+      <div className="group-card sidebar-card-group">
+        <Select aria-label={t("发送至")} value={value ?? ""} onChange={(next) => onChange(next || null)} options={options} />
+      </div>
+    </>
+  );
+}
+
 function RoutineEditor({ id }: { id: string }) {
   const s = useApp();
   const r = s.routines.find((x) => x.id === id);
   const place = s.groups.find((group) => group.id === r?.groupId);
   const group = s.groups.find((item) => item.id === (place?.parentId ?? place?.id));
   const [scriptOpen, setScriptOpen] = useState(false);
+  useEffect(() => { if (r?.lean) void loadRoutine(id); }, [id, r?.lean]);
   if (!r) return <Empty>{t("这个定时任务已不存在。")}</Empty>;
+  // 任务内容没到之前不给编辑，不然空的会被存回去
+  if (r.lean) return <DelayedSkeleton kind="list" compact count={3} />;
 
   return (
     <>
@@ -1433,6 +1484,7 @@ function RoutineEditor({ id }: { id: string }) {
       ) : null}
 
       {group ? <RoutineTarget group={group} destination={r.groupId ?? group.id} onDestination={(groupId) => void saveRoutine(r.id, { groupId })} /> : null}
+      <RoutineChannel value={r.channel} onChange={(channel) => void saveRoutine(r.id, { channel })} />
       {r.check ? (
         <>
           <div className="lbl">{t("检查")}</div>
@@ -1462,7 +1514,7 @@ function RoutineEditor({ id }: { id: string }) {
           const bad = st === "failed" || st === "stuck";
           const usage = routineRunUsage(run);
           return (
-            <button className={`run${bad ? " bad" : ""}`} key={run.jobId} onClick={() => void jumpToJob(r.assistantId, run.jobId!)}>
+            <button className={`run${bad ? " bad" : ""}`} key={run.jobId} onClick={() => void jumpToJob(run.jobId!)}>
               <span className="rt">
                 {fmtWhen(run.at)}
                 {usage ? <small>{usage}</small> : null}

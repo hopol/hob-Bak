@@ -129,7 +129,11 @@ function secretForms(input) {
     const password = String(value.password ?? "");
     add(username);
     add(password);
-    if (username || password) add(Buffer.from(`${username}:${password}`, "utf8").toString("base64"));
+    if (username || password) {
+      add(`${username}:${password}`);
+      add(`${encodeURIComponent(username)}:${encodeURIComponent(password)}`);
+      add(Buffer.from(`${username}:${password}`, "utf8").toString("base64"));
+    }
     // 整条含密 URL 不当一个字面来擦：那样连 host:port 一起擦掉了，排查时看不到连的是哪儿。
     // 用户名和密码各自整段擦干净就够了，URL 里的 host:port 留着。
   };

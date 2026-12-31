@@ -1,4 +1,5 @@
 // 登录和账号的接口形状，网页和 App 共用。
+import type { HobAddress } from "./computers.ts";
 import type { ModelScores } from "./types.ts";
 
 /** owner 是这台机器的主人，单机也是他 */
@@ -18,6 +19,8 @@ export interface AuthInfo {
   listed?: true;
   /** 能不能自己收邮件重设密码；不能就找管理员要链接 */
   canResetPassword: boolean;
+  /** 支持命令行走浏览器登录（hob login）；旧服务器和单机没有这一项 */
+  cliLogin?: true;
   /** app 只有苹果有：这台服务器认哪个 App 从系统里直接拿到的身份。是自己就用系统的登录框，不是就走网页 */
   providers: { id: string; name: string; kind: "apple" | "google" | "github" | "wechat" | "feishu" | "oidc"; app?: string }[];
 }
@@ -40,6 +43,8 @@ export interface Can {
   hostSettings: boolean;
   /** 能不能用自己的服务商和 Key；旧服务器没有这一项，都能 */
   ownKeys?: boolean;
+  /** 有没有共用模型给他用，普通用户才有这一项；false 时没有自己的模型就用不了，请他添加服务商 */
+  sharedModels?: boolean;
   /** 联网搜索、图像生成、知识库这几页：能用自己的 Key、或者管理员提供了才有东西可看。没有这一项就显示 */
   search?: boolean;
   image?: boolean;
@@ -60,12 +65,23 @@ export interface AppSession {
   user: Me;
 }
 
+/** POST /api/auth/app/qr：登录二维码 */
+export interface AppLoginQr {
+  /** 码里的内容，hob://login?server=<地址>&code=<一次性的码>；正在用 iPhone 看网页的直接点它 */
+  url: string;
+  qrSvg: string;
+  expiresAt: string;
+  /** 单机才有：码里是哪个地址，还能换成哪几个（请求里带 address） */
+  address?: string;
+  addresses?: HobAddress[];
+}
+
 /** GET /api/auth/devices 里的一项：已登录的设备 */
 export interface DeviceView {
   id: string;
-  /** App 是设备名，网页是浏览器的 User-Agent */
+  /** App 和命令行是设备名，网页是浏览器的 User-Agent */
   name: string;
-  kind: "web" | "ios";
+  kind: "web" | "ios" | "cli";
   current: boolean;
   createdAt: string;
   lastSeenAt: string;
@@ -83,15 +99,21 @@ export interface LoginLink extends Omit<AuthInfo["providers"][number], "app"> {
 /** 管理的人看到的一种登录方式。id 是 password，或者 AuthInfo 的 providers 里的 */
 export interface SignInMethod { id: string; name: string; email?: string; since: string; /** 上次用它登录；这一项加上以前的登录没有记 */ usedAt?: string }
 
-/** 给大家用的一个模型。id 是别人那边看到、存进对话和设置的编号，换上游时留着它只换 ref；note、scores 是用途说明，没写就按名称推测 */
-export interface SharedModel { id: string; ref: string; note?: string; scores?: ModelScores }
+/** 给大家用的一个模型。id 是别人那边看到、存进对话和设置的编号，换上游时留着它只换 ref；name 是另起的名字，写中文原文，不写就用上游的；note、scores 是用途说明，没写就按上游的名称推测 */
+export interface SharedModel { id: string; ref: string; name?: string; note?: string; scores?: ModelScores }
 
 /** 除了模型，主人还能给大家用的几样 */
 export const SHARED_WAYS = ["search", "image", "embedding"] as const;
 export type SharedWay = (typeof SHARED_WAYS)[number];
 
 /** GET /api/multi-user?search=：设置里的「多用户」页，只有主人有。改动都回最新的一整份 */
+/** 服务方的登录应用：主人登记一次，用到它的插件大家点一下就能登录 */
+export interface SignInAppView { id: string; plugins: { id: string; name: string; on: boolean }[]; clientId?: string; hasSecret?: boolean; updatedAt?: string }
+
 export interface MultiUserView {
+  signInApps: SignInAppView[];
+  /** 去服务方登记应用时要填的回调地址 */
+  callbackUrl: string;
   signUp: SignUp;
   /** 注册方式由环境变量定死了 */
   signUpFixed?: true;
@@ -112,7 +134,7 @@ export interface MultiUserView {
 /** PATCH /api/multi-user：写了哪项改哪项。models 是给大家用的那几个的整张单子 */
 export type MultiUserPatch = Partial<Pick<MultiUserView, "signUp"> & Record<SharedWay, boolean> & { models: string[] }>;
 
-/** 新用户先选着哪几个共用模型，写编号；没写的 conversation、work 用第一个，辅助、动态、整理跟着对话或任务走 */
+/** 新用户先选着哪几个共用模型，写编号；没写的 conversation、work 用第一个，后台功能那三类跟着任务走 */
 export type SharedDefaults = Partial<Record<"conversation" | "work" | "assist" | "feed" | "upkeep", string>>;
 
 /** 管理的人看到的一个用户 */

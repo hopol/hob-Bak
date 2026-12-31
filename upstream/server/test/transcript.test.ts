@@ -215,6 +215,12 @@ describe("任务过程推导", () => {
     expect(deriveSteps(logAt(join(tempDir(), "nope.jsonl")))).toEqual([]);
   });
 
+  it("登录工具里带的密码不显示在过程里", () => {
+    const step = toolStep({ id: "s1", name: "login", args: { site: "shop.example.com", account: "lin", password: "Pw-1" } });
+    expect(step.args).toMatchObject({ site: "shop.example.com", account: "lin" });
+    expect(JSON.stringify(step)).not.toContain("Pw-1");
+  });
+
   it("工具步骤的一行说明用相对路径，没行范围就不带", () => {
     expect(toolStep({ id: "a", name: "read", args: { path: "/work/src/a.ts" }, cwd: "/work" }).title).toBe("读取 src/a.ts");
     expect(toolStep({ id: "b", name: "ls", args: {}, cwd: "/work" }).title).toBe("列出 .");

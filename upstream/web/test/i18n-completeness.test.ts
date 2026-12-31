@@ -93,7 +93,7 @@ const DYNAMIC_FILES = ["server/src/store.ts", "server/src/dev-team.ts", "shared/
 const KEEP_CHINESE: Record<string, string> = {
   中文: "语言名用它自己的语言写",
   待你执行: "子任务状态的数据值，用来比较，显示时再翻",
-  "https://github.com/FFatTiger/hob#云桌面": "文档链接：地址里的锚点跟着中文文档的标题，不显示也不翻译",
+  "https://github.com/hob-bot/hob-bot#云桌面": "文档链接：地址里的锚点跟着中文文档的标题，不显示也不翻译",
   "最近的对话：": "服务端拼给模型的段头（交给任务、转给别的助手的话），用来把上下文拆出来折起，不是界面文字",
   沉淀技能: "任务沉淀步骤的会话标记，用来识别过程，不是界面文字",
   跑: "活动行里的动词代码，用来比较，显示时再翻",
@@ -153,9 +153,14 @@ describe("translation completeness", () => {
   it("has an English entry for every literal t key and no orphaned entry", () => {
     const files = [...sourceFiles(join(root, "web/src")), ...sourceFiles(join(root, "server/src")), ...sourceFiles(join(root, "shared"))].filter((file) => !file.endsWith("/i18n.ts") && !file.endsWith("/i18n-en.ts"));
     const dynamicFiles = DYNAMIC_FILES.map((path) => join(root, path));
-    const used = new Set([...files.flatMap(tKeyCalls), ...dynamicFiles.flatMap(stringLiterals).filter((key) => key in EN)]);
+    // 工具名写在各个工具的 label 里，「{tool}」执行失败时才翻
+    const toolLabels = sourceFiles(join(root, "server/src")).flatMap((file) => [...readFileSync(file, "utf8").matchAll(/\blabel: "([^"]+)",/g)].map((match) => match[1]!));
+    // 自带应用的说明写在各自的 app.json 里，应用列表里翻
+    const apps = join(root, "server/src/builtin-apps");
+    const appSummaries = readdirSync(apps).map((id) => (JSON.parse(readFileSync(join(apps, id, "app.json"), "utf8")) as { description: string }).description);
+    const used = new Set([...appSummaries, ...files.flatMap(tKeyCalls), ...dynamicFiles.flatMap(stringLiterals).filter((key) => key in EN)]);
     expect([...used].filter((key) => !(key in EN)), "missing English entries").toEqual([]);
-    expect(Object.keys(EN).filter((key) => !used.has(key)), "orphaned English entries").toEqual([]);
+    expect(Object.keys(EN).filter((key) => !used.has(key) && !toolLabels.includes(key)), "orphaned English entries").toEqual([]);
   });
 
   it("keeps Chinese in translated web files inside t()", () => {

@@ -349,8 +349,10 @@ describe.skipIf(!CHROME)("极简云桌面「保持运行」对照版（真实浏
 });
 
 describe.skipIf(!CHROME)("云桌面自动展开时接管", () => {
-  it.each(["右栏", "全屏", "无接管"])("助手断开时保留用户操作，结束后自动收起（%s）", async (mode) => {
+  it.each(["右栏", "全屏", "无接管"])("助手断开时保留用户操作，停用一分钟后自动收起（%s）", async (mode) => {
     const page = await newPage();
+    await page.clock.install();
+    const wide = page.locator(".focus-head .focus-take");
     // 接管会断开助手的浏览器连接，此时画面仍在，只有使用者列表变空。
     const activity = (active: boolean) => page.evaluate(async (busy) => {
       window.dispatchEvent(new CustomEvent("hob-mock-desktop", { detail: {
@@ -370,7 +372,15 @@ describe.skipIf(!CHROME)("云桌面自动展开时接管", () => {
       await activity(true);
       await page.locator(".focus-head .focus-take").waitFor({ timeout: 4_000 });
       if (mode === "无接管") {
+        // 停一下又接着用：右栏一直开着，不收了又弹
         await activity(false);
+        await page.clock.fastForward(40_000);
+        await activity(true);
+        await page.clock.fastForward(40_000);
+        expect(await wide.isVisible()).toBe(true);
+        await activity(false);
+        expect(await wide.isVisible()).toBe(true);
+        await page.clock.fastForward(61_000);
         await mini.waitFor({ timeout: 4_000 });
         return;
       }
@@ -390,6 +400,8 @@ describe.skipIf(!CHROME)("云桌面自动展开时接管", () => {
       expect(await handBack.isVisible()).toBe(true);
       await handBack.click();
       await overlay.locator(".desktop-close-btn").click();
+      await wide.waitFor({ timeout: 4_000 });
+      await page.clock.fastForward(61_000);
       await mini.waitFor({ timeout: 4_000 });
     } finally {
       await page.context().close();

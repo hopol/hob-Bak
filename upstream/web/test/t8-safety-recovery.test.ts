@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Browser, Page } from "playwright-core";
-import { launchTestBrowser, startTestVite, type TestViteServer } from "./chrome.ts";
+import { launchTestBrowser, scrollUpTo, startTestVite, type TestViteServer } from "./chrome.ts";
 
 let server: TestViteServer;
 let browser: Browser;
@@ -151,7 +151,7 @@ describe("505 T8 防误操作与失败恢复", () => {
 
   it("H05: 手机缩略图直达全屏只看，桌面点缩略图展开侧栏（不再渲染灰框打断提示条）", async () => {
     const { context, page } = await openPage(
-      `${base}/?mock=1&scene=readme-desktop&desktop=ready&lang=zh-CN`,
+      `${base}/?mock=1&scene=readme-site-desktop&desktop=ready&lang=zh-CN`,
       { viewport: { width: 390, height: 844 }, locale: "zh-CN", isMobile: true, hasTouch: true },
     );
     try {
@@ -173,7 +173,7 @@ describe("505 T8 防误操作与失败恢复", () => {
       const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
       const desktopPage = await desktopCtx.newPage();
       await desktopPage.addInitScript(() => localStorage.setItem("hob.push-prompt-dismissed", "1"));
-      await desktopPage.goto(`${base}/?mock=1&scene=readme-desktop&desktop=ready&lang=zh-CN`, { waitUntil: "load" });
+      await desktopPage.goto(`${base}/?mock=1&scene=readme-site-desktop&desktop=ready&lang=zh-CN`, { waitUntil: "load" });
       await desktopPage.locator(".now-screen").waitFor();
       expect(await desktopPage.locator(".now-hit").getAttribute("aria-label")).toBe("在侧栏展开");
       await desktopPage.locator(".now-hit").click();
@@ -192,7 +192,7 @@ describe("505 T8 防误操作与失败恢复", () => {
       { viewport: { width: 390, height: 844 }, locale: "zh-CN", isMobile: true, hasTouch: true },
     );
     try {
-      let mdFailsLeft = 2;
+      let mdFailsLeft = 0;
       let mdRequests = 0;
       await page.route((url) => decodeURIComponent(url.pathname).endsWith("/火星日落示意图.md"), (route) => {
         mdRequests += 1;
@@ -203,7 +203,12 @@ describe("505 T8 防误操作与失败恢复", () => {
         return route.fulfill({ status: 200, contentType: "text/markdown; charset=utf-8", body: "# 已恢复\n\n正文加载成功。" });
       });
 
-      await page.locator(".filecard", { hasText: "火星日落示意图.md" }).click();
+      // 卡片上的小预览自己也读一次，等它读完再开始失败
+      const card = await scrollUpTo(page, page.locator(".filecard", { hasText: "火星日落示意图.md" }));
+      await card.getByText("正文加载成功").waitFor();
+      mdFailsLeft = 2;
+      mdRequests = 0;
+      await card.click();
       const bodyErr = page.locator(".fp-body .hob-error-state");
       await bodyErr.waitFor();
       expect(await bodyErr.textContent()).toContain("503");
@@ -216,7 +221,7 @@ describe("505 T8 防误操作与失败恢复", () => {
 
       // 第二次重试返回 200，正常展示
       await bodyErr.getByRole("button", { name: "重试" }).click();
-      await page.locator(".fp-md", { hasText: "正文加载成功" }).waitFor();
+      await page.locator(".fp-body .fp-md", { hasText: "正文加载成功" }).waitFor();
       expect(mdRequests).toBe(3);
 
       // 测大图失败重试（新开 image-viewer 场景并预先拦截，避免文档内图片缓存复用）

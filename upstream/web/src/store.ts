@@ -1,6 +1,8 @@
 // 一个小的外部 store：bootstrap + 当前对话 + jobs/approvals/drafts 按 id 存，SSE 事件合并进来。
-import type { AdoptedFolders, ComputerView } from "../../shared/computers.ts";
+import { asksUser } from "../../shared/activity-text.ts";
+import type { AdoptedFolders, CodingAgentAccess, ComputerView } from "../../shared/computers.ts";
 import "./i18n/en/index.ts";
+import { listsTopics } from "./topics.ts";
 import { parseRoute, type SettingsSection } from "./route.ts";
 import { openDesktopFullscreen } from "./ui-state.ts";
 import { settingsAskPrompt } from "./settings-nav.ts";
@@ -48,7 +50,7 @@ import type {
   AvatarGenRun,
   AvatarGenView,
   Face,
-  HomeSuggestion,
+  Idea,
   LookPatch,
   Bootstrap,
   ChannelLineView,
@@ -262,8 +264,8 @@ export interface State {
   appsLoaded: boolean;
   appsLoading: boolean;
   appsError: string | null;
-  appsFilter: string | null; // 按哪个助手或群筛（id）；null 是全部
   openAppId: string | null; // 打开着的应用；null 是列表
+  appDetail: boolean; // 打开着的应用展开了「详情」（地址、权限、数据、输出）；点开应用先是直接用
   appReturn: PanelPage[] | null; // 从对话里点进应用时记下右栏，返回时回到对话；null 是从列表进的
   appReturnSheet: boolean; // 手机从右栏「应用」页签进应用时记下右栏是否展开
   appFromTab: boolean; // 手机从底部「应用」标签进应用时记下，返回回到标签页
@@ -282,6 +284,8 @@ export interface State {
   appsSettingsLoading: boolean;
   appsSettingsError: string | null;
   appsProbe: AppsProbe | null;
+  /** 最近打开的那个应用的地址通不通 */
+  appProbe: (AppsProbe & { id: string }) | null;
   backupTick: number;
   settingsTick: number;
   /** 入站 Webhook 变了（设置页按它重拉） */
@@ -289,6 +293,10 @@ export interface State {
   /** 聊天渠道（平台、线路、Hob 的网址），设置页和各对话右栏共用 */
   /** 接进来的电脑；还没拉过是 null */
   computers: ComputerView[] | null;
+  /** 本机：Hob 自己运行的地方 */
+  hereComputer: ComputerView | null;
+  /** 本机是一个容器 */
+  computersContainer: boolean;
   /** 绑定着、Hob 所在的电脑上却没有的文件夹有几个 */
   missingFolders: number;
   channels: ChannelsView | null;
@@ -311,7 +319,7 @@ export interface State {
   routines: Routine[];
   approvals: Record<string, Approval>;
   drafts: Record<string, Draft>;
-  homeSuggestions: HomeSuggestion[]; // 首页输入框下面的推荐，服务端后台生成
+  ideas: Idea[]; // 灵感：首页放几条，全部在「发现」页；新的在前
   cards: Record<string, CardRecord>;
   settings: SettingsFile;
   settingsError: string | null;
@@ -354,7 +362,7 @@ export interface State {
   viewer: ImageGroup | null; // 全屏看图
   textReader: TextReaderState | null; // 手机长按「选择文字」全屏阅读页
   steps: Record<string, JobStep[]>; // 打开了详情的任务才有过程
-  jobContext: Record<string, { percent?: number; compacting?: boolean }>; // 任务会话的上下文比例和压缩态（在跑时服务端推）
+  jobContext: Record<string, { percent?: number; compacting?: boolean; retrying?: string }>; // 任务会话的上下文和重试状态
   turns: Record<string, TurnTranscript>; // 打开了过程面板的回复轮次
   turnLoading: Record<string, boolean>;
   turnErrors: Record<string, string | null>;
@@ -485,7 +493,7 @@ if (typeof document !== "undefined" && document.documentElement) document.docume
 // 演示数据也按界面语言出：mock 要在定好语言以后才建
 const api: HobApi = MOCK ? createMock(scene) : realApi;
 /** 设置里的「多用户」页自己管自己的数据，不进 store */
-export const multiUserApi: Pick<HobApi, "multiUser" | "patchMultiUser" | "patchMember" | "deleteMember" | "resetMember"> = api;
+export const multiUserApi: Pick<HobApi, "multiUser" | "patchMultiUser" | "patchMember" | "deleteMember" | "resetMember" | "saveSignInApp" | "deleteSignInApp"> = api;
 
 /** 群的置顶以前只记在浏览器里，现在记在服务器上：群列表到了就把还在这里的带上去，带完就清掉；没带成的下次再试。 */
 const GROUP_PREFS_KEY = "hob.groups.local";
@@ -512,10 +520,14 @@ export async function moveGroupPins() {
 
 /** 演示和截图可以用 ?dark=1 / ?light=1 固定主题（不然跟随系统）。 */
 const themeFromUrl = params.get("dark") === "1" ? "dark" : params.get("light") === "1" ? "light" : undefined;
-/** 手机打开先看首页；演示和测试可以用 ?tab=chats / ?tab=me 指定。 */
+/** 手机打开时先进哪一页：首页或对话。和配色一样只存在这台设备的浏览器里。 */
+export type StartTab = "home" | "chats";
+export const startTab = (): StartTab => (loadUi().startTab === "chats" ? "chats" : "home");
+export const setStartTab = (tab: StartTab) => saveUi({ startTab: tab });
+/** 演示和测试可以用 ?tab=chats / ?tab=me 指定。 */
 function initialTab(): MobileTab {
   const tab = params.get("tab");
-  return tab === "chats" || tab === "feed" || tab === "apps" || tab === "me" ? tab : "home";
+  return tab === "chats" || tab === "feed" || tab === "apps" || tab === "me" ? tab : startTab();
 }
 
 /** 打开页面时地址里的 hash；读一次，后面 history 会改写地址。 */
@@ -563,8 +575,8 @@ function initial(): State {
     routines: [],
     approvals: {},
     drafts: {},
-    homeSuggestions: [],
-    cards: {},
+    ideas: [],
+      cards: {},
     settings: { revision: 0, settings: EMPTY_SETTINGS },
     settingsError: null,
     locale: initialLocale,
@@ -591,8 +603,8 @@ function initial(): State {
     appsLoaded: false,
     appsLoading: false,
     appsError: null,
-    appsFilter: null,
     openAppId: null,
+    appDetail: false,
     appReturn: null,
     appReturnSheet: false,
     appFromTab: false,
@@ -608,10 +620,13 @@ function initial(): State {
     appsSettingsLoading: false,
     appsSettingsError: null,
     appsProbe: null,
+    appProbe: null,
     backupTick: 0,
     settingsTick: 0,
     webhookTick: 0,
     computers: null,
+    hereComputer: null,
+    computersContainer: false,
     missingFolders: 0,
     channels: null,
     channelsError: null,
@@ -700,7 +715,7 @@ function initial(): State {
     const key = pendingKeyOf(state);
     if (key && ui.text) state.composerDrafts.set(key, { ...EMPTY_COMPOSER, text: ui.text });
   }
-  // ?view=feed：演示直接停在动态。电脑上是竖栏「动态」那一整页，手机上是底部「动态」标签。
+  // ?view=feed：演示直接停在动态。电脑上是竖栏「发现」那一整页，手机上是底部「发现」标签。
   if (params.get("view") === "feed") {
     state.mtab = "feed";
     if (!isNarrow()) state.page = "feed";
@@ -1317,6 +1332,7 @@ export const stageBackupRestore = (body: import("../../shared/types.ts").BackupR
 export const cancelBackupRestore = () => api.cancelBackupRestore();
 export const loadPlugins = () => api.plugins();
 export const loadPluginCatalog = () => api.pluginCatalog();
+export const loadCatalogPlugin = (id: string, source?: string) => api.catalogPlugin(id, source);
 export const installPlugin = (id: string, source?: string) => api.installPlugin(id, source);
 export const addPluginSource = (url: string) => api.addPluginSource(url);
 export const deletePluginSource = (id: string) => api.deletePluginSource(id);
@@ -1346,6 +1362,7 @@ export const loadPluginLoginSecret = (id: string, loginId: string, service?: str
 export const savePluginLogin = (id: string, body: Parameters<typeof api.savePluginLogin>[1]) => api.savePluginLogin(id, body);
 export const deletePluginLogin = (id: string, loginId: string, service?: string) => api.deletePluginLogin(id, loginId, service);
 export const loadPasswords = () => api.passwords();
+export const deleteSignIn = (id: string) => api.deleteSignIn(id);
 export const savePassword = (body: import("../../shared/types.ts").PasswordInput) => api.savePassword(body);
 export const loadPasswordSecret = (id: string) => api.passwordSecret(id);
 export const loadPasswordCode = (id: string) => api.passwordCode(id);
@@ -1768,6 +1785,7 @@ export async function start() {
     if (scene === "boot") return;
     if (demoLogin) { if (holdPage(demoMe)) setMe(demoMe); return showLogin(); }
     setMe(await api.me());
+    if (authEntry.reset || authEntry.app) return showLogin();
     await loadBootstrap();
     if (scene === "read-receipt-chat" && params.get("play") === "1") playReceiptDemo();
     return;
@@ -1892,6 +1910,14 @@ function scheduleMermaidPreload() {
   }
 }
 
+const opened = (kind: "job" | "routine", id: string) => state.panelStack.some((page) => page.kind === kind && page.id === id);
+
+/** 列表和首屏给的是瘦身版的任务：正开着详情的那个，手上的全文先留着（详情自己会重取） */
+function keepOpened(job: Job): Job {
+  const old = job.lean && opened("job", job.id) ? state.jobs[job.id] : undefined;
+  return old && !old.lean ? { ...job, lean: undefined, instruction: old.instruction, summary: old.summary, activity: old.activity } : job;
+}
+
 async function loadBootstrap(reconnect = false) {
   try {
     const boot = await api.bootstrap();
@@ -1906,17 +1932,22 @@ async function loadBootstrap(reconnect = false) {
       offline: null,
       assistants: mergeAssistantSummaries(boot.assistants),
       assistantTopics: mergeAssistantTopicSummaries(boot.assistantTopics ?? []),
-      jobs: index(boot.jobs),
+      jobs: index(boot.jobs.map(keepOpened)),
       delegations: index(boot.delegations ?? []),
-      routines: boot.routines,
+      // 正开着编辑的那条先留着手上的全文，下面再重取
+      routines: boot.routines.map((one) => {
+        const old = one.lean && opened("routine", one.id) ? state.routines.find((r) => r.id === one.id) : undefined;
+        return old && !old.lean ? { ...one, lean: undefined, instruction: old.instruction, runs: old.runs, check: old.check, checks: old.checks } : one;
+      }),
       approvals: index(boot.approvals),
-      homeSuggestions: boot.homeSuggestions ?? [],
+      ideas: boot.ideas ?? [],
       ...(reconnect ? {} : { cards: {} }),
       update: boot.update ?? null,
       desktop: boot.desktop ?? null,
       pluginUpdates: boot.pluginUpdates ?? [],
       appUpdates: boot.appUpdates ?? [],
-      avatarGen: applyAvatarGenView(boot.avatars ?? { generated: [], runs: [], series: [], seriesErrors: [] }),
+      // 生成过程不在首屏里，系列页自己取
+      avatarGen: applyAvatarGenView({ ...(boot.avatars ?? { generated: [], series: [], seriesErrors: [] }), runs: boot.avatars?.runs.length ? boot.avatars.runs : state.avatarGen.runs }),
       faces: applyFaces(boot.faces ?? []),
       // 登记表到了：开着的系列子页按真正的名字重算一遍标题（启动时登记表还没到，可能算成了火苗的名字）
       ...(state.sub?.kind === "avatarSeries" ? { sub: { ...state.sub, title: avatarName(getAvatarSeries(state.sub.id)) } } : {}),
@@ -1925,7 +1956,7 @@ async function loadBootstrap(reconnect = false) {
     applyLocale(state.locale);
     // 直接打开了某张登录卡的云桌面（手机应用内嵌的整页）
     const login = !reconnect && bootRoute.login ? state.approvals[bootRoute.login] : undefined;
-    if (login?.status === "pending") openLoginDesktop(login.id, login.assistantId, login.browserHandoff?.screenId ?? login.login?.screenId, login.browserHandoff?.url);
+    if (login?.status === "pending") openLoginDesktop(login.id, login.assistantId, login.browserHandoff?.screenId ?? login.login?.screenId, login.browserHandoff?.url, login.browserHandoff?.reload);
     if (!reconnect && bootRoute.screen) openDesktopFullscreen({ mode: "view", screenId: bootRoute.screen, sessionKey: `screen:${bootRoute.screen}` });
     // 第一次打开，还没定界面语言：存下现在显示的语言，服务端这时才按它建默认规则和敏捷团队。
     // 时区也跟着他的浏览器：服务器可能在别处，提醒会响错时间；早先装的、存过设置的不动。注册时填的名字先当称呼用
@@ -1942,12 +1973,15 @@ async function loadBootstrap(reconnect = false) {
             emitConnection("open");
             reportVisibility({ force: true });
           },
-          onReconnect: () => {
+          onReconnect: (missed) => {
             set({ offline: null });
             emitConnection("reconnect");
             // 旧连接断开时服务端已把这页记成不可见，重连后强制再报一次，否则开着页面也会收到推送
             reportVisibility({ force: true });
-            void loadBootstrap(true);
+            if (!missed) return void loadBootstrap(true);
+            // 漏掉的都补来了；任务过程不补，开着的那一页自己重新取
+            const top = state.panelStack.at(-1);
+            if (top?.kind === "job" && missed.jobs.includes(top.id)) void loadTranscript(top.id);
           },
           onDown: (reason) => {
             set({ offline: reason });
@@ -1957,6 +1991,7 @@ async function loadBootstrap(reconnect = false) {
           },
         },
         CLIENT_ID,
+        boot.cursor,
       );
       watchVisibility();
     }
@@ -2003,6 +2038,8 @@ async function loadBootstrap(reconnect = false) {
     // 刷新前开着的任务页：内容要自己拉
     const top = state.panelStack.at(-1);
     if (top?.kind === "job") void loadTranscript(top.id);
+    if (reconnect && top?.kind === "routine" && state.routines.some((r) => r.id === top.id && !r.lean)) void loadRoutine(top.id);
+    if (state.sub?.kind.startsWith("avatarSeries")) void loadAvatarRuns();
     if (top?.kind === "turn") void loadTurnTranscript(top.assistantId, top.itemId, { topicId: top.topicId, groupId: top.groupId });
     if (top?.kind === "jobs" && !state.worklog) void loadWorklog();
     if (top?.kind === "watch") void loadFeedWatch();
@@ -2037,8 +2074,8 @@ function applyEventState(ev: HobEvent) {
     case "feed-watch":
       if (isViewingFeed() || state.panelStack.some((p) => p.kind === "watch")) void loadFeedWatch();
       break;
-    case "home-suggestions":
-      set({ homeSuggestions: ev.items });
+    case "ideas":
+      set({ ideas: ev.items });
       break;
     case "storage":
       set((s) => ({
@@ -2159,7 +2196,7 @@ function applyEventState(ev: HobEvent) {
       const key = assistantSessionKey(ev.assistantId, ev.topicId);
       const list = state.items[key];
       if (!list || state.itemPages[key]?.hasMoreAfter) break;
-      const next = applyDelta(list, ev.itemId, ev.text);
+      const next = applyDelta(list, ev.itemId, ev.text, ev.from);
       if (next !== list) set((s) => ({ items: { ...s.items, [key]: next } }));
       break;
     }
@@ -2198,7 +2235,11 @@ function applyEventState(ev: HobEvent) {
       set((s) => ({
         jobContext: {
           ...s.jobContext,
-          [ev.jobId]: { ...(ev.contextPercent !== undefined ? { percent: ev.contextPercent } : {}), ...(ev.compacting ? { compacting: true } : {}) },
+          [ev.jobId]: {
+            ...(ev.contextPercent !== undefined ? { percent: ev.contextPercent } : {}),
+            ...(ev.compacting ? { compacting: true } : {}),
+            ...(ev.retrying ? { retrying: ev.retrying } : {}),
+          },
         },
       }));
       break;
@@ -2282,7 +2323,7 @@ function applyEventState(ev: HobEvent) {
     case "group-delta": {
       const list = state.groupItems[ev.groupId];
       if (!list || state.groupPages[ev.groupId]?.hasMoreAfter) break;
-      const next = applyDelta(list, ev.itemId, ev.text) as GroupItem[];
+      const next = applyDelta(list, ev.itemId, ev.text, ev.from) as GroupItem[];
       if (next !== list) {
         // 文字开始输出了：这个人的「正在想」收起来
         const speaker = list.find((item) => item.id === ev.itemId)?.speaker;
@@ -2514,9 +2555,24 @@ export function activeTarget(s: State, narrow = isNarrow()): string | null {
   return null;
 }
 
+/** 页面开着、窗口也在最前，但这么久没碰过键盘鼠标，就当人已经走开：通知该发到手机上。 */
+const IDLE_MS = 60_000;
+let lastInput = Date.now();
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+function onInput(): void {
+  const now = Date.now();
+  const wasIdle = now - lastInput >= IDLE_MS;
+  if (!wasIdle && idleTimer && now - lastInput < 1000) return; // 鼠标移动一秒几十次，记一次就够
+  lastInput = now;
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => reportVisibility(), IDLE_MS);
+  if (wasIdle) reportVisibility();
+}
+
 function pageVisible(): boolean {
   const doc = globalThis.document;
-  if (!doc || doc.visibilityState !== "visible") return false;
+  if (!doc || doc.visibilityState !== "visible" || Date.now() - lastInput >= IDLE_MS) return false;
   return typeof doc.hasFocus === "function" ? doc.hasFocus() : true;
 }
 
@@ -2540,6 +2596,8 @@ export function isTargetUnread(target: string): boolean {
 
 /** 页面在前台且聚焦正看着某个对话时才静默该对话推送（服务端根据这个决定）。状态未变不重复发；force 用于 SSE 重连补报。 */
 export function reportVisibility(opts?: { force?: boolean; visible?: boolean; keepalive?: boolean }): void {
+  // 刚打开页面：等实时连接接上时一起报（那次是 force），不先报一遍
+  if (!lastReportedVisibility && !opts?.force) return;
   const visible = opts?.visible ?? pageVisible();
   const target = activeTarget(state);
   // 换了对话（或刚打开页面）：通知中心里这个对话的通知收掉，用户已经在这儿看着了
@@ -2555,6 +2613,7 @@ export function reportVisibility(opts?: { force?: boolean; visible?: boolean; ke
 }
 
 function onVisibilityReturn(): void {
+  onInput();
   reportVisibility();
   // 切回来时正开着的那个助手 / 群攒下的未读或新结束的任务算看过了
   if (state.sel && state.tsel) {
@@ -2597,6 +2656,7 @@ function watchVisibility(): void {
   globalThis.window?.addEventListener?.("focus", onVisibilityReturn);
   globalThis.window?.addEventListener?.("blur", () => reportVisibility());
   globalThis.window?.addEventListener?.("pagehide", () => reportVisibility({ visible: false, keepalive: true }));
+  for (const type of ["pointermove", "pointerdown", "keydown", "wheel", "touchmove"]) globalThis.window?.addEventListener?.(type, onInput, { capture: true, passive: true });
   subscribe(() => reportVisibility());
   onVisibilityReturn();
 }
@@ -2792,7 +2852,7 @@ export async function selectGroup(id: string, nav = true, keepStack = false, for
     set((s) => ({ groups: s.groups.map((x) => (x.id === id ? { ...x, unread: 0 } : x)) }));
     void api.markGroupRead(id).catch(() => {});
   }
-  if (!skipLoad && !opensTopics) await loadGroupItems(id);
+  if (!skipLoad && !opensTopics) await openGroupItems(id);
 }
 
 /** 手机上从话题列表进综合：还是这个群，手机切到对话页。 */
@@ -2969,7 +3029,7 @@ export async function select(id: string, nav = true, keepStack = false, forceCha
   const a = state.assistants.find((x) => x.id === id);
   const multiTopic = Boolean(a?.topics);
   const narrow = isNarrow();
-  const opensTopics = !forceChat && narrow && multiTopic;
+  const opensTopics = !forceChat && narrow && listsTopics({ sel: id, assistants: state.assistants, assistantTopics: state.assistantTopics });
   const previous = state.gsel ?? (state.sel ? assistantSessionKey(state.sel, state.tsel) : null);
   set((s) => ({
     page: "main",
@@ -2993,24 +3053,32 @@ export async function select(id: string, nav = true, keepStack = false, forceCha
     markAssistantRead(id);
   }
   if (!opensTopics) {
-    await Promise.all([skipLoad ? Promise.resolve() : loadItems(id), loadProfile(id)]);
+    await Promise.all([skipLoad ? Promise.resolve() : openItems(id), openProfile(id)]);
   }
 }
+
+/** 刷新页面时对话区先露出来就开始取了，随后选中这段对话的等这一次，不再取一遍 */
+const firstLoads = new Map<string, Promise<void>>();
+function openItems(id: string, topicId?: string): Promise<void> {
+  const key = assistantSessionKey(id, topicId);
+  return (state.itemPages[key]?.initLoading && firstLoads.get(key)) || loadItems(id, topicId);
+}
+const openGroupItems = (id: string): Promise<void> => (state.groupPages[id]?.initLoading && firstLoads.get(`group:${id}`)) || loadGroupItems(id);
 
 /** 窄屏停在话题列表时跳过了对话消息预拉；切回宽屏直接露出对话区时补拉一次，避免空消息区。 */
 export function ensureVisibleChatLoaded() {
   if (state.gsel) {
     if (state.groupItems[state.gsel] === undefined && !state.groupPages[state.gsel]?.initLoading) {
-      void loadGroupItems(state.gsel);
+      firstLoads.set(`group:${state.gsel}`, loadGroupItems(state.gsel));
     }
     return;
   }
   if (state.sel && !state.newTopic) {
     const key = assistantSessionKey(state.sel, state.tsel);
     if (state.items[key] === undefined && !state.itemPages[key]?.initLoading) {
-      void loadItems(state.sel, state.tsel ?? undefined);
+      firstLoads.set(key, loadItems(state.sel, state.tsel ?? undefined));
     }
-    if (!state.profiles[state.sel]) void loadProfile(state.sel);
+    if (!state.profiles[state.sel]) void openProfile(state.sel);
   }
 }
 
@@ -3045,7 +3113,7 @@ export async function openAssistantTopic(aid: string, tid: string, nav = true, k
   if (topic && (topic.unread > 0 || hasUnseenSessionEnd(aid, tid, topic.readAt))) {
     markAssistantTopicRead(aid, tid);
   }
-  await Promise.all([skipLoad ? Promise.resolve() : loadItems(aid, tid), loadProfile(aid)]);
+  await Promise.all([skipLoad ? Promise.resolve() : openItems(aid, tid), openProfile(aid)]);
 }
 
 /** 点「创建新话题」进入空白新话题页（此时不发创建请求；未发送离开不留空话题）。 */
@@ -3432,14 +3500,23 @@ export function loadNewerGroupItems(id: string, retry = false): Promise<void> {
   return work;
 }
 
-export async function loadProfile(id: string) {
-  try {
-    const p = await api.profile(id);
-    set((s) => ({ profiles: { ...s.profiles, [id]: p } }));
-  } catch (e) {
-    set({ notice: t("无法加载档案：{error}", { error: errText(e) }) });
-  }
+const profileLoads = new Map<string, Promise<void>>();
+
+export function loadProfile(id: string): Promise<void> {
+  const work = (async () => {
+    try {
+      const p = await api.profile(id);
+      set((s) => ({ profiles: { ...s.profiles, [id]: p } }));
+    } catch (e) {
+      set({ notice: t("无法加载档案：{error}", { error: errText(e) }) });
+    }
+  })().finally(() => { if (profileLoads.get(id) === work) profileLoads.delete(id); });
+  profileLoads.set(id, work);
+  return work;
 }
+
+/** 打开对话时用：已经在取的就等那一次（改动之后要重取的直接用 loadProfile） */
+const openProfile = (id: string) => profileLoads.get(id) ?? loadProfile(id);
 
 /* ---------------- 发消息 ---------------- */
 
@@ -3769,6 +3846,8 @@ export async function answerCard(cardId: string, action: import("../../shared/ca
   }
 }
 
+export const cardPassword = (cardId: string) => api.cardPassword(cardId).then(({ password }) => password);
+
 export async function saveCardValues(
   cardId: string,
   values: Record<string, unknown>,
@@ -3788,7 +3867,7 @@ export async function saveCardValues(
   }
 }
 
-/** 登录卡上点「我自己登录」：同一张卡换成自己登录卡的样子，不先把它标成已答（卡还挂着等用户登完） */
+/** 登录卡上点「去网页上登录」：同一张卡换成自己登录卡的样子，不先把它标成已答（卡还挂着等用户登完） */
 export async function switchLoginSelf(approvalId: string) {
   try {
     await api.answerApproval(approvalId, { self: true });
@@ -3810,28 +3889,17 @@ export async function saveLoginEntry(approvalId: string, input: { username: stri
   }
 }
 
-/** 自己登录卡上抓到登录以后那块：存进密码管理器或不用。密码不在请求里（服务端内存里那份），结果写回卡上，不回助手。 */
-export async function saveLoginCapture(approvalId: string, input: import("../../shared/types.ts").LoginCaptureAnswer) {
-  try {
-    const result = await api.answerLoginCapture(approvalId, input);
-    if (result.approval) applyEvent({ type: "approval", approval: result.approval });
-    return true;
-  } catch (e) {
-    set({ notice: errText(e) });
-    return false;
-  }
-}
-
 /**
  * 「在浏览器打开」交接卡（含自己登录卡）：电脑上把右栏展开成这块屏幕就地接管，左边对话还在；手机上全屏。
  * 同时把这个屏幕的浏览器拉起来、提到最前（若带网址则打开该页），用户一进去看到的就是要处理的页面。
  */
-export function openLoginDesktop(approvalId: string, assistantId: string, screenId?: string, url?: string) {
+export function openLoginDesktop(approvalId: string, assistantId: string, screenId?: string, url?: string, reload?: boolean) {
   if (!isNarrow()) { closePanelPages(); showNowWide(); }
-  set({ desktopLogin: { approvalId, assistantId, ...(screenId ? { screenId } : {}) } });
+  set({ deskTake: null, desktopLogin: { approvalId, assistantId, ...(screenId ? { screenId } : {}) } });
   api.openDesktopBrowser({
     ...(screenId ? { screen: screenId } : { assistantId }),
     ...(url ? { url } : {}),
+    ...(reload ? { reload: true } : {}),
   }).catch((e) => set({ notice: t("打开云桌面浏览器失败：{error}", { error: errText(e) }) }));
 }
 
@@ -3946,8 +4014,9 @@ export async function retryDelegation(id: string) {
   catch (e) { set({ notice: t("重新转交失败：{error}", { error: errText(e) }) }); }
 }
 
-async function findGroupItem(groupId: string, matches: (item: GroupItem) => boolean): Promise<boolean> {
-  while (state.gsel === groupId && !(state.groupItems[groupId] ?? []).some(matches) && state.groupPages[groupId]?.hasMore) {
+/** since：要找的条目不会比这更早，翻过了就不再往前翻 */
+async function findGroupItem(groupId: string, matches: (item: GroupItem) => boolean, since = ""): Promise<boolean> {
+  while (state.gsel === groupId && !(state.groupItems[groupId] ?? []).some(matches) && state.groupPages[groupId]?.hasMore && (state.groupItems[groupId]?.[0]?.at ?? since) >= since) {
     const first = state.groupItems[groupId]?.[0]?.id;
     await loadOlderGroupItems(groupId);
     if (state.groupPages[groupId]?.error) throw new Error(state.groupPages[groupId].error!);
@@ -3971,16 +4040,18 @@ async function jumpToConversationTarget(options: {
   conversation: JumpTargetConversation;
   itemId?: string;
   domId?: string;
-  notFound: string;
+  notFound: string | (() => void);
   errorPrefix: (message: string) => string;
   clearPanels?: boolean;
   ignoreNotFound?: boolean;
+  since?: string;
 }) {
-  const { conversation, itemId, domId, notFound, errorPrefix, clearPanels = true, ignoreNotFound = false } = options;
+  const { conversation, itemId, domId, notFound, errorPrefix, clearPanels = true, ignoreNotFound = false, since } = options;
   const key = conversation.kind === "group"
     ? `group:${conversation.groupId}`
     : assistantSessionKey(conversation.assistantId, conversation.topicId);
   const nonce = ++scrollNonce;
+  const missing = () => (typeof notFound === "string" ? set({ notice: notFound }) : notFound());
   const sameConv = conversation.kind === "group"
     ? state.gsel === conversation.groupId
     : state.sel === conversation.assistantId && (state.tsel ?? null) === (conversation.topicId ?? null) && !state.newTopic;
@@ -4023,7 +4094,7 @@ async function jumpToConversationTarget(options: {
         : (state.items[key] ?? []).some(conversation.matches);
       if (!found) {
         clearScrollTarget(nonce);
-        set({ notice: notFound });
+        missing();
         return;
       }
       set({ scrollTarget: { key, itemId, ...(domId ? { domId } : {}), ready: true, nonce } });
@@ -4038,15 +4109,17 @@ async function jumpToConversationTarget(options: {
     if (scrollNonce !== nonce) return;
 
     const found = conversation.kind === "group"
-      ? await findGroupItem(conversation.groupId, conversation.matches)
-      : await findConversationItem(conversation.assistantId, conversation.matches, conversation.topicId);
+      ? await findGroupItem(conversation.groupId, conversation.matches, since)
+      : await findConversationItem(conversation.assistantId, conversation.matches, conversation.topicId, since);
     if (scrollNonce !== nonce) return;
     if (!found) {
       clearScrollTarget(nonce);
-      if (!ignoreNotFound) set({ notice: notFound });
+      if (!ignoreNotFound) missing();
       return;
     }
-    set({ scrollTarget: { key, ...(itemId ? { itemId } : {}), ...(domId ? { domId } : {}), ready: true, nonce } });
+    // 只给了条件的，停在符合的最后一条
+    const hit = domId ? undefined : conversation.kind === "group" ? state.groupItems[conversation.groupId]?.filter(conversation.matches).at(-1)?.id : state.items[key]?.filter(conversation.matches).at(-1)?.id;
+    set({ scrollTarget: { key, ...(hit ? { itemId: hit } : {}), ...(domId ? { domId } : {}), ready: true, nonce } });
   } catch (error) {
     if (scrollNonce === nonce) {
       clearScrollTarget(nonce);
@@ -4058,8 +4131,10 @@ async function jumpToConversationTarget(options: {
 export async function jumpToApproval(approvalId: string) {
   const approval = state.approvals[approvalId];
   if (!approval) return;
-  if (approval.source === "job" && approval.jobId) {
-    await jumpToJob(approval.jobId);
+  // 这一问等的是助手，对话里没有卡片，只在任务详情里
+  if (!asksUser(approval) && approval.jobId) {
+    if (!state.jobs[approval.jobId]) await loadTranscript(approval.jobId);
+    if (state.jobs[approval.jobId]) openJob(approval.jobId, undefined, false, approval.status === "pending" ? approval.id : undefined);
     return;
   }
   const conversation: JumpTargetConversation = approval.groupId
@@ -4075,7 +4150,7 @@ export async function jumpToApproval(approvalId: string) {
 
 export function openAssistant(id: string) {
   const approval = Object.values(state.approvals)
-    .filter((item) => item.status === "pending" && item.assistantId === id && !item.groupId && item.source !== "job")
+    .filter((item) => item.status === "pending" && item.assistantId === id && !item.groupId && asksUser(item))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
   // 点助手进的是它的对话：有等用户回答的问题卡就停在卡上。任务在等（多半是等助手回复）不算，任务从「任务」那一行进
   if (approval) return void jumpToApproval(approval.id);
@@ -4106,7 +4181,7 @@ function activeTopic(id: string): string | null {
 export function openGroup(id: string) {
   const topics = state.groups.filter((group) => group.parentId === id).map((group) => group.id);
   const approval = Object.values(state.approvals)
-    .filter((item) => item.status === "pending" && item.groupId && (item.groupId === id || topics.includes(item.groupId)) && item.source !== "job")
+    .filter((item) => item.status === "pending" && item.groupId && (item.groupId === id || topics.includes(item.groupId)) && asksUser(item))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
   if (approval) void jumpToApproval(approval.id);
   else void selectGroup(id);
@@ -4138,9 +4213,9 @@ export async function jumpToDelegation(assistantId: string, id: string, forwarde
   );
 }
 
-async function findConversationItem(assistantId: string, matches: (item: Item) => boolean, topicId?: string | null): Promise<boolean> {
+async function findConversationItem(assistantId: string, matches: (item: Item) => boolean, topicId?: string | null, since = ""): Promise<boolean> {
   const key = assistantSessionKey(assistantId, topicId);
-  while (state.sel === assistantId && (state.tsel ?? null) === (topicId ?? null) && !(state.items[key] ?? []).some(matches) && state.itemPages[key]?.hasMore) {
+  while (state.sel === assistantId && (state.tsel ?? null) === (topicId ?? null) && !(state.items[key] ?? []).some(matches) && state.itemPages[key]?.hasMore && (state.items[key]?.[0]?.at ?? since) >= since) {
     const first = state.items[key]?.[0]?.id;
     await loadOlderItems(assistantId, false, topicId);
     if (state.itemPages[key]?.error) throw new Error(state.itemPages[key].error!);
@@ -4287,10 +4362,19 @@ export async function sedimentJob(id: string) {
 
 /* ---------------- 定时任务 ---------------- */
 
-export async function saveRoutine(id: string, patch: Partial<Routine>) {
+export async function saveRoutine(id: string, patch: Omit<Partial<Routine>, "channel"> & { channel?: string | null }) {
   const before = state.routines.find((r) => r.id === id);
   if (!before) return;
-  set((s) => ({ routines: s.routines.map((r) => r.id === id ? { ...r, ...patch } : r) }));
+  set((s) => ({
+    routines: s.routines.map((r) => {
+      if (r.id !== id) return r;
+      const { channel, ...rest } = patch;
+      const next: Routine = { ...r, ...rest };
+      if (channel === null) delete next.channel;
+      else if (channel !== undefined) next.channel = channel;
+      return next;
+    }),
+  }));
   try {
     await api.patchRoutine(id, patch);
   } catch (e) {
@@ -4304,6 +4388,16 @@ export async function createRoutine(body: Omit<Routine, "id" | "createdAt" | "ru
     set((s) => ({ routines: upsert(s.routines, routine), panelStack: replacePage(s.panelStack, { kind: "routine", id: routine.id }) }));
   } catch (e) {
     set({ notice: t("创建失败：{error}", { error: errText(e) }) });
+  }
+}
+
+/** 列表里的定时任务不带任务内容和检查脚本，打开时取全的。 */
+export async function loadRoutine(id: string) {
+  try {
+    const { routine } = await api.routine(id);
+    set((s) => ({ routines: upsert(s.routines, routine) }));
+  } catch (e) {
+    set({ notice: t("无法加载定时任务：{error}", { error: errText(e) }) });
   }
 }
 
@@ -4396,6 +4490,9 @@ export async function createAssistantFace(assistantId: string): Promise<{ error:
     return { error: errText(e) };
   }
 }
+
+/** 头像的生成过程：系列页打开时才取。 */
+export const loadAvatarRuns = () => avatarViewCall(() => api.avatarGen());
 
 /** 头像生成的重试：失败返回原因（接口原话），成功返回 null；进度靠 avatar-gen 事件推进。 */
 export async function retryAvatarGen(runId: string): Promise<string | null> {
@@ -4739,7 +4836,7 @@ export function openTurn(assistantId: string, itemId?: string, place?: { topicId
 export async function loadTranscript(jobId: string, minWaitMs = 0) {
   const started = minWaitMs > 0 ? performance.now() : 0;
   try {
-    const { job, steps, contextPercent, compacting } = await api.transcript(jobId);
+    const { job, steps, contextPercent, compacting, retrying } = await api.transcript(jobId);
     if (minWaitMs > 0) {
       const remain = minWaitMs - (performance.now() - started);
       if (remain > 0) await new Promise((resolve) => setTimeout(resolve, remain));
@@ -4747,7 +4844,7 @@ export async function loadTranscript(jobId: string, minWaitMs = 0) {
     set((s) => ({
       jobs: { ...s.jobs, [job.id]: job },
       steps: { ...s.steps, [job.id]: s.steps[job.id] ? mergeSteps(s.steps[job.id], steps) : steps },
-      jobContext: { ...s.jobContext, [job.id]: { ...(contextPercent !== undefined ? { percent: contextPercent } : {}), ...(compacting ? { compacting: true } : {}) } },
+      jobContext: { ...s.jobContext, [job.id]: { ...(contextPercent !== undefined ? { percent: contextPercent } : {}), ...(compacting ? { compacting: true } : {}), ...(retrying ? { retrying } : {}) } },
     }));
   } catch (e) {
     set({ notice: t("无法加载任务过程：{error}", { error: errText(e) }) });
@@ -4821,7 +4918,7 @@ function applyJobsPage(page: JobsPage, assistantId: string | null, status: JobSt
     const jobs = s.worklog && s.worklog.assistantId === assistantId && s.worklog.status === status ? [...s.worklog.jobs, ...page.jobs.filter((job) => !known.has(job.id))] : page.jobs;
     return {
       worklog: { jobs, assistantId, status, hasMore: page.hasMore, loading: false },
-      jobs: { ...s.jobs, ...index(page.jobs) },
+      jobs: { ...s.jobs, ...index(page.jobs.map(keepOpened)) },
     };
   });
 }
@@ -4838,6 +4935,14 @@ export function newAssistant() {
   void select(primary.id);
   setText(t("我想创建一个专属助手，负责："));
   focusComposer();
+}
+
+/** 首次上手的例子：点一下就发给主助手，打开对话看它做；输入框里写了一半的不动。 */
+export function startWithPrimary(prompt: string) {
+  const primary = state.assistants.find((a) => a.primary);
+  if (!primary) return;
+  void select(primary.id);
+  void send(prompt);
 }
 
 /** 从设置页直达主助手一对一主对话，预填引导语并聚焦输入框（不自动发送）。 */
@@ -4860,19 +4965,31 @@ export function askPrimaryToAdjustSettings(options?: { section?: SettingsSection
   focusComposer();
 }
 
-export async function jumpToJob(assistantOrJobId: string, requestedJobId?: string) {
-  const jobId = requestedJobId ?? assistantOrJobId;
+/**
+ * 从对话外面点一个任务：进它所在的对话，停在它最近的那张任务卡上，不开详情；要看过程再点那张卡。
+ * 只往前翻到任务创建的时候。对话里已经没有这张卡、助手或群不在了，才开详情，免得点了没反应。
+ */
+export async function jumpToJob(jobId: string) {
   if (!state.jobs[jobId]) await loadTranscript(jobId);
   const job = state.jobs[jobId];
   if (!job) return;
-  const approval = Object.values(state.approvals).find((item) => item.status === "pending" && item.jobId === jobId);
-  if (!requestedJobId) {
-    openJob(jobId, undefined, false, approval?.id);
+  const matches = (item: Item) => item.kind === "job" && item.jobId === jobId;
+  const conversation: JumpTargetConversation | null = job.groupId
+    ? state.groups.some((group) => group.id === job.groupId) ? { kind: "group", groupId: job.groupId, matches } : null
+    : state.assistants.some((assistant) => assistant.id === job.assistantId)
+      ? { kind: "assistant", assistantId: job.assistantId, matches, ...(state.assistantTopics.some((topic) => topic.id === job.topicId && topic.assistantId === job.assistantId) ? { topicId: job.topicId } : {}) }
+      : null;
+  if (!conversation) {
+    set({ page: "main", ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null });
+    openJob(jobId);
     return;
   }
-  if (job.groupId && state.groups.some((group) => group.id === job.groupId)) await selectGroup(job.groupId, true, true, true);
-  else if (state.assistants.some((assistant) => assistant.id === assistantOrJobId)) await select(assistantOrJobId, true, true);
-  openJob(jobId, undefined, false, approval?.id);
+  await jumpToConversationTarget({
+    conversation,
+    since: job.createdAt,
+    notFound: () => openJob(jobId),
+    errorPrefix: (error) => t("无法定位对话消息：{error}", { error }),
+  });
 }
 
 export function openRoutine(id: string) {
@@ -5435,6 +5552,7 @@ export async function chatFeed(post: FeedPost) {
 
 const CLEAR_APP_STATE = {
   openAppId: null,
+  appDetail: false,
   appReturn: null,
   appReturnSheet: false,
   appFromTab: false,
@@ -5453,6 +5571,9 @@ const CLEAR_FEED_STATE = {
 
 let appsLoaded = false;
 let appsListScroll = 0;
+let lastAppId: string | null = null;
+/** 上次打开的应用：回到应用页时接着用它 */
+export const lastApp = () => lastAppId;
 export function getAppsListScroll(): number { return appsListScroll; }
 export function setAppsListScroll(top: number) { appsListScroll = top; }
 
@@ -5503,11 +5624,12 @@ export async function patchWebhookAssistantLimit(assistantId: string, maxPending
 // ---------- 聊天渠道：设置页与各对话右栏共用同一份 channels 视图 ----------
 
 export async function loadComputers(): Promise<void> {
-  const { computers, missingFolders } = await api.computers();
-  set({ computers, missingFolders });
+  const { computers, here, container, missingFolders } = await api.computers();
+  set({ computers, hereComputer: here ?? null, computersContainer: Boolean(container), missingFolders });
 }
-export const pairComputer = (address?: string) => api.pairComputer(address);
-export const patchComputer = (id: string, body: { name?: string; assistants?: string[] | null }) => api.patchComputer(id, body).then(loadComputers);
+export const pairComputer = (address?: string, temporary?: boolean) => api.pairComputer(address, temporary);
+export const patchComputer = (id: string, body: { name?: string; assistants?: string[] | null; agents?: Record<string, CodingAgentAccess> }) => api.patchComputer(id, body).then(loadComputers);
+export const computerAgents = (id: string) => api.computerAgents(id);
 /** 工作目录变了，助手、群、话题要重新拉 */
 export const adoptFolders = async (id: string): Promise<AdoptedFolders> => { const result = await api.adoptFolders(id); await Promise.all([loadComputers(), loadBootstrap()]); return result; };
 export const deleteComputer = (id: string) => api.deleteComputer(id).then(loadComputers);
@@ -5613,45 +5735,49 @@ export async function runStorageCleanup(): Promise<CleanupRunResult | null> {
 
 const PROBE_TIMEOUT_MS = 6_000;
 
-/**
- * 去应用地址的 /.hob/ping 探一下：探得通说明浏览器到得了应用（端口映射、反代、证书都对）。
- * 结果放进 store，应用的「打开」按钮据此换成「地址打不开」。
- */
-export async function probeApps() {
-  await loadAppsSettings();
-  const info = state.appsSettings;
-  if (!info?.probe) { set({ appsProbe: null }); return; }
-  if (MOCK) {
-    // 演示里 ?mock=1&appsProbe=bad 看探不通的样子
-    set({ appsProbe: params.get("appsProbe") === "bad"
-      ? { ok: false, at: new Date().toISOString(), error: t("连接超时（6 秒）") }
-      : { ok: true, at: new Date().toISOString() } });
-    return;
-  }
+/** 去应用地址的 /.hob/ping 探一下：探得通说明浏览器到得了应用（端口映射、反代、证书都对）。 */
+async function ping(url: string): Promise<AppsProbe> {
+  const at = new Date().toISOString();
+  // 演示里 ?mock=1&appsProbe=bad 看探不通的样子
+  if (MOCK) return params.get("appsProbe") === "bad" ? { ok: false, at, error: t("连接超时（6 秒）") } : { ok: true, at };
   try {
-    const response = await fetch(info.probe, { mode: "cors", cache: "no-store", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    const response = await fetch(url, { mode: "cors", cache: "no-store", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
     const body = (await response.json().catch(() => null)) as { hob?: unknown } | null;
-    set({ appsProbe: response.ok && body?.hob === true ? { ok: true, at: new Date().toISOString() } : { ok: false, at: new Date().toISOString(), error: t("地址回了 {status}，不是 Hob 的应用地址。", { status: response.status }) } });
+    return response.ok && body?.hob === true ? { ok: true, at } : { ok: false, at, error: t("地址回了 {status}，不是 Hob 的应用地址。", { status: response.status }) };
   } catch (error) {
     // 浏览器只给一句 Failed to fetch：网络不通、连接被拒、跨源被拦都是这句，原因留给设置页上的那几条
     const timeout = error instanceof DOMException && error.name === "TimeoutError";
-    set({ appsProbe: { ok: false, at: new Date().toISOString(), error: timeout ? t("6 秒内没有回应。") : t("请求没有成功。") } });
+    return { ok: false, at, error: timeout ? t("6 秒内没有回应。") : t("请求没有成功。") };
   }
+}
+
+/** 设置 → 应用：拿一个应用的地址试配置对不对，结果只在那一页用。 */
+export async function probeApps() {
+  await loadAppsSettings();
+  const url = state.appsSettings?.probe;
+  set({ appsProbe: url ? await ping(url) : null });
+}
+
+/** 打开一个应用时探它自己的地址，不影响别的应用。 */
+export async function probeApp(id: string, url: string) {
+  const result = await ping(new URL(".hob/ping", url).href);
+  set({ appProbe: { id, ...result } });
 }
 
 export function openApps() {
   appsListScroll = 0;
-  set({ page: "apps", ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null, appsFilter: null, panelStack: [], sheet: false, scrollTarget: null });
+  set({ page: "apps", ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null, panelStack: [], sheet: false, scrollTarget: null });
   void loadApps();
 }
 
-/** fromChat：从对话里的应用卡或右栏点进来的，返回时回到对话。 */
-export function openApp(id: string, fromChat = false) {
+/** fromChat：从对话里的应用卡或右栏点进来的，返回时回到对话。detail：直接展开详情。 */
+export function openApp(id: string, fromChat = false, detail = false) {
+  lastAppId = id;
   const fromMainChat = fromChat && state.page === "main";
   const appReturn = fromMainChat ? state.panelStack : null;
   const appReturnSheet = fromMainChat ? state.sheet : false;
   const appFromTab = !fromChat && state.page === "main" && state.mobile === "list" && isNarrow() && state.mtab === "apps";
-  set({ page: "apps", openAppId: id, appReturn, appReturnSheet, appFromTab, ...CLEAR_FEED_STATE, settingsReturn: null, appLog: null, appStats: null, appConfig: null, appConfigError: null, appKey: null, panelStack: [], sheet: false, scrollTarget: null });
+  set({ page: "apps", openAppId: id, appDetail: detail, appReturn, appReturnSheet, appFromTab, ...CLEAR_FEED_STATE, settingsReturn: null, appLog: null, appStats: null, appConfig: null, appConfigError: null, appKey: null, panelStack: [], sheet: false, scrollTarget: null });
   if (!state.apps.length) void loadApps();
   void loadAppLog(id);
   void loadAppStats(id);
@@ -5669,13 +5795,10 @@ export function closeApp() {
     set({ page: "main", ...CLEAR_APP_STATE, settingsReturn: null });
     return;
   }
-  set({ openAppId: null, appLog: null, appStats: null, appConfig: null, appConfigError: null, appKey: null });
+  set({ openAppId: null, appDetail: false, appLog: null, appStats: null, appConfig: null, appConfigError: null, appKey: null });
 }
 
-export function setAppsFilter(assistantId: string | null) {
-  appsListScroll = 0;
-  set({ appsFilter: assistantId });
-}
+export function setAppDetail(open: boolean) { set({ appDetail: open }); }
 
 export async function loadAppLog(id: string) {
   try {
@@ -5754,6 +5877,11 @@ export async function setAppAutostart(id: string, on: boolean) {
   catch (error) { set({ notice: t("修改自动运行失败：{error}", { error: errText(error) }) }); }
 }
 
+export async function setAppPinned(id: string, on: boolean) {
+  try { putApp((await api.setAppPinned(id, on)).app); }
+  catch (error) { set({ notice: t("设置常用失败：{error}", { error: errText(error) }) }); }
+}
+
 /** 换图标（应用详情里的「换图标」）：form 里 kind 是 emoji / image / default。失败时返回原因，对话框里写出来。 */
 export async function setAppIcon(id: string, form: FormData): Promise<string | null> {
   try {
@@ -5804,6 +5932,7 @@ export async function publishApp(id: string, body: { sourceId: string; note?: st
     jobs: { ...s.jobs, [job.id]: job },
     page: "main",
     openAppId: null,
+    appDetail: false,
     appLog: null,
     appStats: null,
     appConfig: null,
@@ -6072,10 +6201,9 @@ export function setMobile(page: MobilePage) {
   set({ mobile: page, sheet: false });
 }
 
-/** 手机上从对话返回：群和开启多话题的助手先回话题列表，单聊回首页。 */
+/** 手机上从对话返回：群和有话题的助手先回话题列表，只有主对话的回首页。 */
 export function leaveChat() {
-  const multi = Boolean(state.sel && state.assistants.find((a) => a.id === state.sel)?.topics);
-  set({ mobile: state.gsel || multi ? "topics" : "list", newTopic: null, newTopicBusy: false, newTopicError: null, focusComposerNonce: 0 });
+  set({ mobile: state.gsel || listsTopics(state) ? "topics" : "list", newTopic: null, newTopicBusy: false, newTopicError: null, focusComposerNonce: 0 });
 }
 
 /** 手机上从话题列表返回首页。 */
@@ -6083,7 +6211,7 @@ export function leaveTopicList() {
   set({ mobile: "list", gsel: null, sel: null, tsel: null, newTopic: null, newTopicBusy: false, newTopicError: null, sideHome: true, focusComposerNonce: 0 });
 }
 
-/** 电脑竖栏「动态」：整页（像应用页那样不带对话列表）。手机上动态是底部标签里的一页，不进 page。传 focusId 时滚到对应那一条。 */
+/** 电脑竖栏「发现」：灵感和动态的整页（像应用页那样不带对话列表）。手机上是底部标签里的一页，不进 page。传 focusId 时滚到对应那一条。 */
 export function openFeed(focusId?: string) {
   goHome();
   const nextFocus = focusId ?? null;
@@ -6095,6 +6223,40 @@ export function openFeed(focusId?: string) {
 
 export function clearFeedFocus() {
   if (state.feedFocusId !== null) set({ feedFocusId: null });
+}
+
+/** 灵感的主按钮：服务端已经把那句话发出去了，这里只打开那个助手的对话。失败时这一条留着。 */
+export async function startIdea(id: string): Promise<void> {
+  try {
+    const { assistantId } = await api.startIdea(id);
+    set((s) => ({ ideas: s.ideas.filter((idea) => idea.id !== id) }));
+    await openAssistantMain(assistantId);
+  } catch (error) {
+    set({ notice: t("操作失败：{error}", { error: errText(error) }) });
+  }
+}
+
+/** 聊聊：和动态一样，打开对话、把这句放进引用，不发送，灵感还留着。 */
+export async function chatIdea(idea: Idea) {
+  await openAssistantMain(idea.assistantId);
+  setQuote({ itemId: idea.id, text: idea.text.replace(/\s+/g, " ").slice(0, 60) });
+  focusComposer();
+}
+
+/** 不需要：先从界面拿掉；没去成就放回原来的位置。 */
+export async function dismissIdea(id: string) {
+  const at = state.ideas.findIndex((idea) => idea.id === id);
+  if (at < 0) return;
+  const removed = state.ideas[at]!;
+  set((s) => ({ ideas: s.ideas.filter((idea) => idea.id !== id) }));
+  try {
+    await api.dismissIdea(id);
+  } catch (error) {
+    set((s) => ({
+      ideas: s.ideas.some((idea) => idea.id === id) ? s.ideas : [...s.ideas.slice(0, at), removed, ...s.ideas.slice(at)],
+      notice: t("操作失败：{error}", { error: errText(error) }),
+    }));
+  }
 }
 
 /** 打开动态页下面的关注清单层；手机上从底部动态标签或设置进来时都标上 feedFromTab，返回回到手机动态标签页。 */
@@ -6145,7 +6307,7 @@ export function openGroupSheet(id: string) {
 
 export function openAssistantSheet(id: string) {
   set({ sel: id, tsel: null, sheet: true, panelStack: [] });
-  if (!state.profiles[id]) void loadProfile(id);
+  if (!state.profiles[id]) void openProfile(id);
 }
 
 export function closeSheet() {
@@ -6181,7 +6343,7 @@ export function tick() {
   set({ tick: state.tick + 1 });
 }
 
-export function fileUrl(path: string, opts?: { inline?: boolean; truncate?: boolean; thumb?: boolean }): string {
+export function fileUrl(path: string, opts?: { inline?: boolean; truncate?: boolean | number; thumb?: boolean }): string {
   return api.fileUrl(path, opts);
 }
 

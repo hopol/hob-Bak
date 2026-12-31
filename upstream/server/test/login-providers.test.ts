@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { APIError } from "better-auth/api";
-import { exportJWK, SignJWT, type CryptoKey, type KeyObject } from "jose";
+import { decodeJwt, exportJWK, SignJWT, type CryptoKey, type KeyObject } from "jose";
 import { afterEach, beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import type { SignUp } from "../../shared/accounts.ts";
 import { Accounts, CLIENT_IP_HEADER, cookieOf, OWNER_ID, type AccountsOptions } from "../src/auth/accounts.ts";
@@ -56,7 +56,7 @@ async function setup(env: Record<string, string>, signUp: SignUp = "closed", { m
     return { status: response.status, body, location: response.headers.get("location") ?? "", cookie: response.headers.getSetCookie().map((item) => item.split(";")[0]).join("; ") };
   };
   /** 点登录按钮 → 去那一家 → 带着 code 跳回来。 */
-  const through = async (provider: string, { cookie = "", link, ...extra }: { cookie?: string; app?: boolean; /** 不是登录，是绑到已经登录的账号上；写他的密码 */ link?: string } = {}) => {
+  const through = async (provider: string, { cookie = "", link, ...extra }: { cookie?: string; app?: boolean | "app" | "cli"; /** 不是登录，是绑到已经登录的账号上；写他的密码 */ link?: string } = {}) => {
     const start = await (link === undefined ? ask("POST", "/api/auth/social", { body: { provider, ...extra }, cookie }) : ask("POST", `/api/auth/links/${provider}`, { body: { password: link }, cookie }));
     expect(start.status, JSON.stringify(start.body)).toBe(200);
     const url = new URL(start.body.url);
@@ -166,6 +166,9 @@ describe("单点登录走一遍", () => {
       expect(refused.url.origin).toBe(issuer);
       const reason = new URL(refused.back.location, URL_).searchParams;
       expect([reason.get("error"), reason.get("app-login")]).toEqual(["SIGN_UP_CLOSED", "1"]);
+      const refusedCli = await shut.through("oidc", { app: "cli" });
+      const cliReason = new URL(refusedCli.back.location, URL_).searchParams;
+      expect([cliReason.get("error"), cliReason.get("app-login")]).toEqual(["SIGN_UP_CLOSED", "cli"]);
       expect((await shut.accounts.search({ limit: 10, offset: 0 })).total).toBe(1);
 
       const { back } = await world.through("oidc");
@@ -307,8 +310,85 @@ it("iPhone 上的苹果登录：验苹果签的身份、给谁的和 nonce，对
     expect((await login(good, { nonce: "another" })).status).toBe(401);
     const done = await login(good);
     expect(done, JSON.stringify(done.body)).toMatchObject({ status: 200, body: { token: expect.any(String), deviceId: expect.any(String), user: { name: "小北", email: "a1b2@privaterelay.appleid.com" } } });
+    // 用手机号注册的 Apple 账户没有邮箱：照样建号，再登录还是这个人
+    const { email: _, email_verified: __, ...phoneOnly } = { ...claims, sub: "001234.ABC.0101" };
+    const noEmail = await idToken(phoneOnly, "https://appleid.apple.com", "com.example.app"), first = await login(noEmail), second = await login(noEmail);
+    expect(first, JSON.stringify(first.body)).toMatchObject({ status: 200, body: { user: { name: "小北", email: "" } } });
+    expect(second.body.user.id).toBe(first.body.user.id);
+    expect(first.body.user.id).not.toBe(done.body.user.id);
     expect((await world.accounts.signIns([done.body.user.id])).get(done.body.user.id)).toEqual([{ id: "apple", name: "Apple", email: "a1b2@privaterelay.appleid.com", since: expect.any(String), usedAt: expect.any(String) }]);
     // 登录时顺手开的网页会话收掉了，只剩这台手机
     expect((await world.accounts.devices(done.body.user.id, "")).map((device) => device.kind)).toEqual(["ios"]);
   } finally { world.close(); }
+});
+
+describe("注销账号时撤销苹果登录的授权", () => {
+  /** 假的苹果：换令牌、撤销都记下来；token 按 client_id 给不同的 refresh token */
+  async function fakeApple(claims: Record<string, unknown>) {
+    const real = globalThis.fetch, keys = { keys: [{ ...(await exportJWK(rsa.publicKey)), kid: "k1", alg: "RS256", use: "sig" }] };
+    const sent: { path: string; form: Record<string, string>; secretFor: unknown }[] = [], state = { down: false };
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.origin !== "https://appleid.apple.com") return real(input, init);
+      if (url.pathname === "/auth/keys") return Response.json(keys);
+      const form = Object.fromEntries(new URLSearchParams(String(init?.body ?? "")));
+      sent.push({ path: url.pathname, form, secretFor: decodeJwt(form.client_secret!).sub });
+      if (state.down) return Response.json({ error: "server_error" }, { status: 500 });
+      return url.pathname === "/auth/revoke" ? new Response(null) : Response.json({ access_token: "a", token_type: "Bearer", expires_in: 3600, refresh_token: `refresh-${form.client_id}`, id_token: await idToken(claims, "https://appleid.apple.com", form.client_id!) });
+    });
+    return { sent, state, revoked: () => sent.filter((one) => one.path === "/auth/revoke").map(({ form, secretFor }) => [form.client_id, form.token, secretFor]).sort() };
+  }
+  const claims = { sub: "apple-9", email: "z9@privaterelay.appleid.com", email_verified: "true", nonce: createHash("sha256").update("raw-nonce").digest("hex") };
+  const appLogin = async (world: Awaited<ReturnType<typeof setup>>, extra: object) => {
+    const done = await world.ask("POST", "/api/auth/app/apple", { body: { identityToken: await idToken(claims, "https://appleid.apple.com", "com.example.app"), nonce: "raw-nonce", device: { name: "iPhone" }, ...extra } });
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    return done.body.user.id as string;
+  };
+
+  it("App 和网页登录得到的各用各的 client 撤销，接口和日志里都看不到它们", async () => {
+    const world = await setup(APPLE, "open"), apple = await fakeApple(claims), log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const id = await appLogin(world, { authorizationCode: "code-1" });
+      await vi.waitFor(() => expect(apple.sent).toMatchObject([{ path: "/auth/token", form: { client_id: "com.example.app", grant_type: "authorization_code", code: "code-1" }, secretFor: "com.example.app" }]));
+      const { back } = await world.through("apple");
+      expect(back.location).not.toContain("error");
+      // 网页再登录一次，不会把 App 的那份冲掉
+      await world.through("apple");
+      expect(JSON.stringify((await world.ask("GET", "/api/auth/links", { cookie: back.cookie })).body)).not.toContain("refresh-");
+      expect(apple.revoked()).toEqual([]);
+      await world.accounts.remove(id);
+      await vi.waitFor(() => expect(apple.revoked()).toEqual([["com.example.app", "refresh-com.example.app", "com.example.app"], ["com.example.web", "refresh-com.example.web", "com.example.web"]]));
+      expect(log).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); world.close(); }
+  });
+
+  it("解除绑定也撤销；旧版 App 没给 code 的跳过", async () => {
+    const world = await setup(APPLE, "open"), apple = await fakeApple(claims);
+    try {
+      const id = await appLogin(world, {});
+      await world.accounts.unlink(id, "apple");
+      await appLogin(world, { authorizationCode: "code-2" }).then(async (again) => {
+        await vi.waitFor(() => expect(apple.sent).toHaveLength(1));
+        await new Promise((next) => setTimeout(next, 20));
+        await world.accounts.unlink(again, "apple");
+      });
+      await vi.waitFor(() => expect(apple.revoked()).toEqual([["com.example.app", "refresh-com.example.app", "com.example.app"]]));
+    } finally { world.close(); }
+  });
+
+  it("苹果没回应：登录照常，账号照删，只记日志", async () => {
+    const world = await setup(APPLE, "open"), apple = await fakeApple(claims), log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const id = await appLogin(world, { authorizationCode: "code-3" });
+      await vi.waitFor(() => expect(apple.sent).toHaveLength(1));
+      await new Promise((next) => setTimeout(next, 20));
+      apple.state.down = true;
+      await appLogin(world, { authorizationCode: "code-4" });
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("没能记下"), expect.any(Error)));
+      await world.accounts.remove(id);
+      expect((await world.accounts.signIns([id])).get(id)).toEqual([]);
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("没能撤销"), expect.any(Error)));
+      expect(JSON.stringify(log.mock.calls.map(([, error]) => String(error)))).not.toContain("refresh-");
+    } finally { log.mockRestore(); world.close(); }
+  });
 });

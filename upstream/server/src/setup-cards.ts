@@ -2,26 +2,29 @@
 // - 接入卡（setup）：用户自己动手的那一步在卡上做，接好了卡自己变成完成，结果回到对话；
 // - 确认卡（confirm）：助手要做的事先请用户点头，点了由服务端来做，助手只收到结果。
 import { t } from "../../shared/i18n.ts";
-import { SYSTEMS, type ComputerSetup } from "../../shared/computers.ts";
+import { CODING_AGENT_ACCESS, HOB_SIDE, SYSTEMS, type CodingAgentAccess, type ComputerSetup, type ComputerView } from "../../shared/computers.ts";
+import { LOGIN_SAVE, SECRET_USE } from "../../shared/cards.ts";
 import type { Card, CardActionRequest, CardRecord, ChannelSetup, Place } from "../../shared/types.ts";
 import { nextCardVersion } from "./app-cards.ts";
 import { publicCardRecord } from "./cards.ts";
 import { nodeTitle } from "./channels/binding.ts";
+import { codingAgentSpec, type CodingAgentSpec } from "./computers/coding-agents.ts";
 import { pickHobAddress } from "./hob-address.ts";
 import { newId } from "./ids.ts";
 import type { OwnerNode } from "./ownership.ts";
 import { placeFields, placeOf, samePlace } from "./place.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { sanitizeErrorSummary } from "./text.ts";
+import { isRunningInContainer } from "./tailscale.ts";
 
 type Answer = { status: number; body: unknown };
 
-const button = (text: string, kind: string, type: "default" | "primary_filled" | "danger" = "default") =>
-  ({ tag: "button" as const, text, type, behaviors: [{ type: "callback" as const, value: { kind } }] });
+export const button = (text: string, kind: string, type: "default" | "primary_filled" | "danger" = "default", more: Record<string, string> = {}) =>
+  ({ tag: "button" as const, text, type, behaviors: [{ type: "callback" as const, value: { kind, ...more } }] });
 
-const openCards = ({ store }: HobRuntime): CardRecord[] => store.cards().filter((card) => card.status === "open");
+export const openCards = ({ store }: HobRuntime): CardRecord[] => store.cards().filter((card) => card.status === "open");
 
-function save(runtime: HobRuntime, record: CardRecord, patch: Partial<CardRecord>): CardRecord {
+export function save(runtime: HobRuntime, record: CardRecord, patch: Partial<CardRecord>): CardRecord {
   const next: CardRecord = { ...record, ...patch, version: nextCardVersion(record), updatedAt: new Date().toISOString() };
   runtime.store.saveCard(next);
   runtime.bus.emit({ type: "card", card: publicCardRecord(next) });
@@ -29,7 +32,7 @@ function save(runtime: HobRuntime, record: CardRecord, patch: Partial<CardRecord
 }
 
 /** 卡片到此为止，结果作为一条事件交给发卡的助手 */
-async function finish(runtime: HobRuntime, record: CardRecord, reply: string, patch: Partial<CardRecord>): Promise<CardRecord> {
+export async function finish(runtime: HobRuntime, record: CardRecord, reply: string, patch: Partial<CardRecord>): Promise<CardRecord> {
   const done = save(runtime, record, { ...patch, status: "done", feedback: patch.feedback, pendingDelivery: { id: newId("cev-"), text: reply, createdAt: new Date().toISOString() } });
   await runtime.router.deliverCardAnswer(done.id);
   return publicCardRecord(done);
@@ -46,15 +49,17 @@ export interface ConfirmAsk {
   lines: string[];
   button: string;
   danger?: boolean;
+  /** 同意有两种：另一个按钮，点了把 value 一起交给 CONFIRMED */
+  other?: { text: string; value: Record<string, string> };
 }
 
-/** 用户同意以后做什么。返回给助手看的结果；抛的错也给助手看。 */
-const CONFIRMED: Record<string, (runtime: HobRuntime, args: any) => Promise<string> | string> = {
+/** 用户同意以后做什么，pressed 是他点的那个按钮带的值。返回给助手看的结果；抛的错也给助手看。 */
+const CONFIRMED: Record<string, (runtime: HobRuntime, args: any, pressed: Record<string, unknown>) => Promise<string> | string> = {
   "computers.pair": (runtime, { computers }: { computers: ComputerToPair[] }) => {
     const windows = computers.some(({ system }) => system === "windows");
     const { address, addresses } = pickHobAddress(runtime);
-    const lines = computers.map(({ name, system }) => {
-      const pairing = runtime.computers.startPairing(address, { minutes: 30, addresses });
+    const lines = computers.map(({ name, system, temporary }) => {
+      const pairing = runtime.computers.startPairing(address, { minutes: 30, addresses, temporary });
       return `- ${name}（${system === "windows" ? "Windows，在 PowerShell 里运行" : "macOS / Linux"}）：\n${pairing[system].both}`;
     });
     const others = addresses.filter((item) => item.url !== address).map((item) => `${item.url}（${item.kind}）`);
@@ -70,6 +75,12 @@ const CONFIRMED: Record<string, (runtime: HobRuntime, args: any) => Promise<stri
   },
   "computers.remove": (runtime, { id, name }: { id: string; name: string }) =>
     (runtime.computers.remove(id) ? `用户同意，电脑「${name}」（${id}）已经移除，那台电脑上的文件没有动。` : `电脑 ${id} 已经不在列表里了。`),
+  "computers.agent": async ({ computers }, { computer, agent }: { computer: string; agent: string }, pressed) => {
+    const access: CodingAgentAccess = pressed.access === "ask" ? "ask" : "full";
+    const view = await computers.patch(computer, { agents: { ...computers.allowedAgents(computer), [agent]: access } });
+    if (!view) return `电脑 ${computer} 已经不在列表里了。`;
+    return `用户开启了电脑「${view.name}」上的 ${codingAgentSpec(agent)!.name}，权限是「${CODING_AGENT_ACCESS[access]}」。接着用 start_job 把刚才那件事交给它，agent 填 ${agent}@${computer}。`;
+  },
   "channels.remove": async ({ channels }, { id, name }: { id: string; name: string }) => {
     if (!channels.store.line(id)) return `线路 ${id} 已经不在了。`;
     await channels.deleteLine(id);
@@ -105,16 +116,47 @@ export async function askConfirm(runtime: HobRuntime, assistantId: string, place
     header: { title },
     body: { elements: [
       ...(lines.length ? [{ tag: "markdown" as const, content: lines.join("\n") }] : []),
-      button(t("取消"), "cancel"),
-      button(ask.button, "confirm", ask.danger ? "danger" : "primary_filled"),
+      // 三个按钮是竖着排的，主要的放最上面；两个并排，主要的在右边
+      ...(ask.other
+        ? [button(ask.button, "confirm", "primary_filled"), button(ask.other.text, "confirm", "default", ask.other.value), button(t("取消"), "cancel")]
+        : [button(t("取消"), "cancel"), button(ask.button, "confirm", ask.danger ? "danger" : "primary_filled")]),
     ] },
   };
   await runtime.router.addCard(assistantId, { id: newId("c-"), owner: { type: "assistant", assistantId }, confirm: { action, args }, ...placeFields(place), card, status: "open", createdAt: new Date().toISOString() }, place);
 }
 
+/** 用户点名的编程助手还没有开启：先看它在那台电脑上能不能用，能用才请用户本人开启。用不了就抛错，把原因说给助手 */
+export async function askCodingAgent(runtime: HobRuntime, assistantId: string, place: Place | undefined, { computer, agent, title }: { computer: ComputerView; agent: CodingAgentSpec; title: string }): Promise<void> {
+  const where = `电脑「${computer.name}」上的 ${agent.name}`;
+  const next = "任务没有开始。把原因告诉用户，问他是处理好以后再交给它，换一个，还是由你来做，等他定了再动手。";
+  let found;
+  try { found = (await runtime.computers.detectAgents(computer.id))?.find(({ id }) => id === agent.id); }
+  catch (error) { throw new Error(`${where} 还没有开启，现在也开不了：${error instanceof Error ? error.message : String(error)}${next}`); }
+  if (!found) throw new Error(`${where} 用不了：${computer.id === HOB_SIDE && isRunningInContainer() ? "Hob 运行在容器里，本机就是这个容器，里面没有装它。用户装在自己电脑上的，要先用 connect_computer 把那台电脑接进来。" : "那台电脑上没有找到它，多半是没有安装。"}${next}`);
+  if (found.problem) throw new Error(`${where} 用不了：${found.problem}${found.version ? `（现在是 ${found.version}）` : ""}。${next}`);
+  await askConfirm(runtime, assistantId, place, {
+    action: "computers.agent", args: { computer: computer.id, agent: agent.id },
+    title: t("在「{computer}」上开启 {agent}", { computer: computer.name, agent: agent.name }),
+    lines: [
+      t("要交给它的任务：{title}", { title }),
+      "",
+      t("- **完全访问**：运行命令、修改文件时不再询问。\n- **需要批准**：运行命令、修改文件前，先在对话中询问。"),
+      "",
+      agent.adapter ? t("使用该电脑上已登录的账号和额度。首次开启会在该电脑上安装连接组件（约 90 MB）。") : t("使用该电脑上已有的账号、模型和额度。"),
+    ],
+    button: t("开启，完全访问"),
+    other: { text: t("开启，需要批准"), value: { access: "ask" } },
+  });
+}
+
+/** 要下载安装、一两分钟才做完的：先收起卡片，做完再告诉助手，免得手机上等到超时。 */
+const IN_BACKGROUND = new Set(["computers.agent"]);
+
 const running = new Set<string>();
 
 export async function answerConfirmCard(runtime: HobRuntime, record: CardRecord, input: CardActionRequest): Promise<Answer> {
+  if (record.confirm!.action === LOGIN_SAVE && !record.confirm!.args.file) return runtime.loginSaves.answer(record, input);
+  if (record.confirm!.action === SECRET_USE || record.confirm!.action === LOGIN_SAVE) return runtime.secretUse.answer(record, input);
   const kind = (input.action as { kind?: unknown }).kind, title = record.card.header?.title ?? "";
   const buttonText = input.button_text || (kind === "confirm" ? t("确定") : t("取消")), result = { action: input.action, buttonText };
   if (kind === "cancel") return { status: 200, body: { card: await finish(runtime, record, `用户没有同意「${title}」，什么都没有做。`, { result }) } };
@@ -123,34 +165,42 @@ export async function answerConfirmCard(runtime: HobRuntime, record: CardRecord,
   running.add(record.id);
   try {
     const { action, args } = record.confirm!;
-    const reply = await CONFIRMED[action]!(runtime, args);
-    return { status: 200, body: { card: await finish(runtime, record, reply, { result }) } };
-  } catch (error) {
-    const reason = sanitizeErrorSummary(error, { fallback: t("操作失败，请稍后重试。") });
-    return { status: 200, body: { card: await finish(runtime, record, `用户同意了「${title}」，但没有做成：${reason}`, { result, feedback: { toast: { type: "error", content: reason } } }) } };
+    const settle = async (from: CardRecord): Promise<CardRecord> => {
+      try {
+        return await finish(runtime, from, await CONFIRMED[action]!(runtime, args, input.action as Record<string, unknown>), { result });
+      } catch (error) {
+        const reason = sanitizeErrorSummary(error, { fallback: t("操作失败，请稍后重试。") });
+        return finish(runtime, from, `用户同意了「${title}」，但没有做成：${reason}`, { result, feedback: { toast: { type: "error", content: reason } } });
+      }
+    };
+    if (!IN_BACKGROUND.has(action)) return { status: 200, body: { card: await settle(record) } };
+    // ponytail: 做到一半 Hob 重启，助手收不到结果；开关没变，用户再说一声就行
+    const closed = save(runtime, record, { status: "done", result });
+    void settle(closed).catch((error: unknown) => console.error(`确认卡没有收尾：${error instanceof Error ? error.message : String(error)}`));
+    return { status: 200, body: { card: publicCardRecord(closed) } };
   } finally { running.delete(record.id); }
 }
 
 // ---------- 接入电脑 ----------
 
-export interface ComputerToPair { name: string; system: "unix" | "windows" }
+export interface ComputerToPair { name: string; system: "unix" | "windows"; /** 只接入 24 小时 */ temporary?: true }
 
 /** 不认识接入卡的客户端看到的样子：同一条命令，加一个取消 */
-function computerCard({ name, system, ...commands }: ComputerSetup): Card {
+function computerCard({ name, system, temporary, ...commands }: ComputerSetup): Card {
   return {
     schema: "2.0",
     header: { title: t("接入电脑：{name}", { name }) },
     body: { elements: [
-      { tag: "markdown", content: `${system === "windows" ? t("在要接入的电脑上打开 PowerShell，运行以下命令：") : t("在要接入的电脑上打开终端，运行以下命令：")}\n\`\`\`\n${commands[system].both}\n\`\`\`` },
+      { tag: "markdown", content: `${system === "windows" ? t("在要接入的电脑上打开 PowerShell，运行以下命令：") : t("在要接入的电脑上打开终端，运行以下命令：")}\n\`\`\`\n${commands[system].both}\n\`\`\`${temporary ? `\n${t("24 小时后自动断开。")}` : ""}` },
       button(t("取消"), "cancel"),
     ] },
   };
 }
 
-function computerSetup(runtime: HobRuntime, cardId: string, { name, system }: ComputerToPair, requestedAddress?: string): ComputerSetup {
+function computerSetup(runtime: HobRuntime, cardId: string, { name, system, temporary }: ComputerToPair, requestedAddress?: string): ComputerSetup {
   const { address, addresses } = pickHobAddress(runtime, undefined, requestedAddress);
-  const { expiresAt, unix, windows } = runtime.computers.startPairing(address, { card: cardId, addresses });
-  return { kind: "computer", name, system, unix, windows, expiresAt, address, addresses };
+  const { expiresAt, unix, windows } = runtime.computers.startPairing(address, { card: cardId, addresses, temporary });
+  return { kind: "computer", name, system, ...(temporary ? { temporary } : {}), unix, windows, expiresAt, address, addresses };
 }
 
 export async function askComputer(runtime: HobRuntime, assistantId: string, place: Place | undefined, computer: ComputerToPair): Promise<void> {
@@ -206,9 +256,9 @@ export function watchComputers(runtime: HobRuntime): void {
     const card = runtime.store.card(cardId);
     if (card?.status === "open" && card.setup?.kind === "computer") save(runtime, card, { setup: { ...card.setup, computer: computer.id, name: computer.name } });
   };
-  computers.onOnline = ({ id, name, platform }) => {
+  computers.onOnline = ({ id, name, platform, expiresAt }) => {
     for (const card of openCards(runtime)) if (card.setup?.kind === "computer" && card.setup.computer === id) {
-      void finish(runtime, card, `「${name}」接好了，现在在线。它是一台 ${SYSTEMS[platform]} 电脑，在工具的 computer 参数里写 ${id}，以后开机或登录后会自动连接。`, { setup: { ...card.setup, outcome: "joined" } })
+      void finish(runtime, card, `「${name}」接好了，现在在线。它是一台 ${SYSTEMS[platform]} 电脑，在工具的 computer 参数里写 ${id}，${expiresAt ? "这次只接入 24 小时，到时自动断开" : "以后开机或登录后会自动连接"}。`, { setup: { ...card.setup, outcome: "joined" } })
         .catch((error: unknown) => console.error(`接入电脑的卡片没有收尾：${error instanceof Error ? error.message : String(error)}`));
     }
   };

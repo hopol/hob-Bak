@@ -367,7 +367,7 @@ describe("CardView", () => {
     expect(sixOptions).not.toContain("hc-option-rows");
   });
 
-  it("renders button-only done result and disables incomplete submit when requested", () => {
+  it("renders button-only done result; required only marks fields on cards an assistant reads", () => {
     const doneButtonOnly: CardRecord = {
       ...record,
       plugin: undefined,
@@ -399,8 +399,12 @@ describe("CardView", () => {
         },
       },
     };
-    const incompleteHtml = renderToStaticMarkup(<CardView record={incomplete} fresh={false} bare disableIncompleteSubmit />);
-    expect(incompleteHtml).toMatch(/<button type="submit"[^>]*disabled=""/);
+    // 答案交给助手的卡：没填也能提交，星号只是提醒；插件的表单由程序处理，必填照旧
+    const html = renderToStaticMarkup(<CardView record={incomplete} fresh={false} bare />);
+    expect(html).toContain("主题 *");
+    expect(html).not.toContain('aria-required="true"');
+    expect(html).not.toMatch(/<button type="submit"[^>]*disabled=""/);
+    expect(renderToStaticMarkup(<CardView record={{ ...incomplete, owner: record.owner }} fresh={false} bare />)).not.toContain("主题 *");
   });
 
   it("renders inline markdown in subtitle and semantic elements/classes in card markdown", () => {

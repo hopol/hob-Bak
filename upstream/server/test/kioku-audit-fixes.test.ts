@@ -172,12 +172,12 @@ describe("P0-1：子进程凭据统一剥离（routines / apps / plugin-host / s
       const transport = (
         hob.runtime.plugins as unknown as {
           makeTransport: (
-            service: { pluginId: string; name: string },
+            connection: { service: { pluginId: string; name: string; raw: object } },
             parsed: { kind: "stdio"; config: { command: string; args: string[]; env: Record<string, string> } },
           ) => { options: { inheritEnv?: boolean; env?: Record<string, string> } };
         }
       ).makeTransport(
-        { pluginId: "p1", name: "svc" },
+        { service: { pluginId: "p1", name: "svc", raw: {} } },
         { kind: "stdio", config: { command: process.execPath, args: ["-e", "process.exit(0)"], env: { PLUGIN_OK: "yes" } } },
       );
       expect(transport.options.inheritEnv).toBe(false);

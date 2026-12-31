@@ -641,22 +641,55 @@ const LOCK_BUSY = 5;
 /** 拿着的锁要一直有人引用，被回收就松开了 */
 const heldLocks = new Set<DatabaseSync>();
 
+const isLockBusy = (error: unknown): boolean => {
+  const code = (error as { errcode?: unknown } | null)?.errcode;
+  return typeof code === "number" && (code & 0xff) === LOCK_BUSY;
+};
+
 /**
  * 系统替进程拿着的锁（SQLite 的文件锁）：进程一没就松开，断电、被强杀也一样。
  * 只看进程号不行：容器被强杀以后重开，新的 Hob 往往还是同一个号，会以为已经有一个在运行，再也起不来。
  * 别的进程正拿着就返回 undefined。
  */
-function takeLock(home: string): DatabaseSync | undefined {
+function takeLock(home: string, busyTimeoutMs = 300): DatabaseSync | undefined {
   const { DatabaseSync } = loadSqlite();
   const db = new DatabaseSync(`${hobLockPath(home)}.db`);
   try {
     // 查一下有没有在运行也要拿一瞬间，正好撞上就等一等
-    db.exec("PRAGMA busy_timeout = 300; BEGIN EXCLUSIVE");
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; BEGIN EXCLUSIVE`);
     return db;
   } catch (error) {
     db.close();
-    if ((error as { errcode?: number }).errcode === LOCK_BUSY) return undefined;
+    if (isLockBusy(error)) return undefined;
     throw error;
+  }
+}
+
+/**
+ * 拿住一个目录的系统锁（不写 hob.lock 文件）：同一份用户目录同一时间只许一个进程加载。
+ * 别的进程还没停完时等一等，最多等 waitMs；进程没了系统会自动放开。
+ */
+export async function acquireDirLock(home: string, waitMs = 30_000, signal?: AbortSignal): Promise<() => void> {
+  mkdirSync(dirname(hobLockPath(home)), { recursive: true });
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    if (signal?.aborted) throw new Error(`已中止等待数据目录 ${home} 的锁。`);
+    const db = takeLock(home, 0);
+    if (db) {
+      heldLocks.add(db);
+      return () => {
+        if (!heldLocks.delete(db)) return;
+        db.close();
+      };
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`数据目录 ${home} 正被另一个进程使用，等待 ${Math.round(waitMs / 1000)} 秒后仍未释放。`);
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { signal?.removeEventListener("abort", done); resolve(); }, 50);
+      const done = () => { clearTimeout(timer); resolve(); };
+      signal?.addEventListener("abort", done, { once: true });
+    });
   }
 }
 

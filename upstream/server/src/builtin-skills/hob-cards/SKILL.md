@@ -3,25 +3,7 @@ name: hob-cards
 description: 在回复正文里写卡片时读：标签写法、组件属性、图标名和表单细节。只用速查里那几个组件的简单卡片不用读。
 metadata:
   title: 写卡片
-  # 2026-12-14 核过：425 动作标识、服务端校验、版本冲突和超限只读；426 分类合并、链接与回话分离、停轮和未闭合只读；427 合流、428 任务终止审批竞态/屏幕删除卡、P2A-5 代理凭据双字段脱敏表单、登录审批核对及 432 浏览器原生界面审批与通用交接卡（browserHandoff）均不改变正文内联卡片写法
-  # 434 核过：登录工具参数变化不影响交互卡片的动作和版本校验。
-  # 2026-12-14 核过：435 将卡片拆入 packages/simple-intelligent-ui，Hob 服务端/前端改为从包里引用，正文字面与包内 CARD_GUIDE_ZH 保持一致
-  # 2026-12-14 核过：包内导入改成 .js 扩展名以便编译发布，卡片写法没变
-  # 2026-12-14 核过：卡片包改由 npm 安装（simple-intelligent-ui），正文仍由测试锁定与包内 CARD_GUIDE_ZH 一致
-  # 438 核过：助手卡按字段存值和提交，计算结果由字段快照推导。正文与 simple-intelligent-ui 0.2.2 一致。
-  # 442 核过：actions.ts 仅在归档助手时解绑渠道线路，不影响卡片写法或交互语义。
-  # 2026-12-16 核过：cards.ts / actions.ts 新增应用安装确认卡（appInstall）与环境变量安全卡（appEnv）分派，不影响回复正文内联卡片写法。
-  # 462 核过：actions.ts 仅改动新建助手随机 id 与按名字判重，不影响卡片写法或交互语义。
-  # 2026-12-16 核过：459 升级 simple-intelligent-ui 0.4.0，actions.ts 改用 SIU 生命周期函数，正文同步包内 CARD_GUIDE_ZH（新增「图示」一节及 references/mermaid*.md）。
-  # 463 核过：actions.ts 移除归档助手时的渠道解绑调用，不影响卡片写法或交互语义。
-  # 2026-12-16 核过：473 升级 simple-intelligent-ui 0.4.3，正文同步包内 CARD_GUIDE_ZH（新增 spark/search/tag 图标，未知图标改画圆点占位）。
-  # 2026-12-17 核过：484 审批答复的投递去向改走 approval-answer.ts，不影响回复正文内联卡片写法与交互语义。
-  # 2026-12-21 核过：升级 simple-intelligent-ui 0.5.0，正文同步包内 CARD_GUIDE_ZH（新增 <item> copy/secret 键值行、<columns> 直接并排 2–3 个短表单字段、<trend style="bar"> 多系列分组柱图及 <bars><series> 兼容）。
-  # 2026-12-22 核过：接回聊天渠道，actions.ts 在归档助手时解绑渠道线路，不影响回复正文内联卡片写法。
-  # 2026-12-23 核过：定时的说法改用 shared/cron-text.ts，不影响卡片写法。
-  # 2026-12-23 核过：actions.ts 只改成只读还没答的审批，不影响卡片写法。
-  # 2026-12-24 核过：cards.ts / actions.ts 加了接入电脑的卡和确认卡，由工具发出，不影响回复正文内联卡片写法。
-  checked: 2026-12-24 14:20
+  checked: 2026-12-31 11:00
   sources: server/src/cards.ts server/src/actions.ts
 ---
 
@@ -354,7 +336,7 @@ metadata:
 <input name="note" label="补充说明" type="multiline" placeholder="可选" />
 ```
 
-`type`：`text`（默认）、`multiline`、`number`。**不能写 `type="password"`**：密码和密钥这类值交给插件的卡片收（比如密码管理插件），不经过你。
+`type`：`text`（默认）、`multiline`、`number`。**不能写 `type="password"`**：网站的密码用 `login` 填，密钥和令牌用 `use_secret` 取，都不经过你。
 
 ### 选择 `<choice>`
 
@@ -450,7 +432,7 @@ metadata:
 |---|---|
 | checklist | 2–30 个直接 toggle，需 name 和 label。恢复初始勾选只恢复本组的 checked，reset="false" 隐藏恢复按钮。普通开关不联动，单项退为开关。也可放进普通表单。 |
 | slider | 默认 min=0、max=100、step=1。max 和 default 要落在以 min 为起点的 1–10000 格刻度上。缺省取 min。unit 仅供显示。十进制绝对值最多 10⁹，最多 6 位小数，错位不会取整。 |
-| rating | 1–5 整星。default 可省略，未评或清除后为空串，required 时提交前要评分。两种数值输入都交回数字，可直接放在卡片、普通表单或折叠项内。 |
+| rating | 1–5 整星。default 可省略，未评或清除后为空串。各种字段的 required 都只标出这一项最好填，用户没填也能提交，交回来写「（没填）」。两种数值输入都交回数字，可直接放在卡片、普通表单或折叠项内。 |
 | card paged | 2–20 道直接题，末尾一个显式 submit 回话按钮。支持上面的字段和 input、date、time、datetime、toggle。每题有题干。翻页保值，末页一次提交。普通长表单保持原布局。 |
 
 分页也可用末尾唯一的 `<form name="survey" paged>`，前面可写只读说明。两种分页写法选一种。新字段 name 为 1–64 字，全卡唯一，避开表单名、首尾空白、控制字符、__proto__、prototype、constructor 和 __custom 后缀。toggle、button、slider、rating 可加简短 hint。用户按回话按钮会交回整卡并定格，链接只导航。

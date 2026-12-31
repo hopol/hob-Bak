@@ -94,6 +94,27 @@ describe("回复正文里的卡片：服务端", () => {
     }
   });
 
+  it("回复途中换了模型或插件，会话在这一轮结束时就收走：卡片照样能操作", async () => {
+    const hob = makeHob({}, { memory: "off" });
+    const events: HobEvent[] = [];
+    const stop = hob.runtime.bus.subscribe((event) => {
+      events.push(event);
+      if (event.type === "item" && event.item.kind === "assistant" && event.item.streaming) hob.runtime.router.releaseSessions();
+    });
+    try {
+      vi.spyOn(hob.runtime.push, "send").mockResolvedValue({ sent: 1, removed: 0 });
+      hob.faux.setResponses([text(DISPLAY_THEN_FORM.join("\n"))]);
+      await hob.runtime.router.send("hob", { text: "看一下这周的情况" });
+      await hob.runtime.router.waitIdle("hob");
+      await waitFor(() => events.some((event) => event.type === "item" && event.item.kind === "assistant" && !event.item.streaming));
+      const last = events.filter((event) => event.type === "item" && event.item.kind === "assistant").at(-1);
+      expect(last).toMatchObject({ item: { cards: [null, expect.stringMatching(/^c-/)] } });
+    } finally {
+      stop();
+      hob.close();
+    }
+  });
+
   it("包在代码块里的卡片也认；写法问题记进会话给模型下一轮看，不开一轮、不报错", async () => {
     const hob = makeHob({}, { memory: "off" });
     try {

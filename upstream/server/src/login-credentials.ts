@@ -782,10 +782,10 @@ export function summarizeQueryFailure(siteHost: string, query: CredentialQueryRe
   const emptyProviders = query.providerReports.filter((r) => r.status === "empty").map((r) => r.providerName);
   const issueText = summarizeProviderIssues(query.providerReports);
   if (emptyProviders.length > 0 && issueText) {
-    return `${emptyProviders.join("、")} 里没有找到 ${siteHost} 的登录，但其他凭据来源未就绪（${issueText}），暂时无法确认是否已保存账号，也没有引导重新录入。请先恢复或解锁对应凭据库后再试，或让用户选择自己登录。`;
+    return `${emptyProviders.join("、")} 里没有找到 ${siteHost} 的登录，但其他凭据来源未就绪（${issueText}），暂时无法确认是否已保存账号，也没有引导重新录入。恢复或解锁对应凭据库后再试，页面上的其他登录方式照常可以用。`;
   }
   if (issueText) {
-    return `暂时无法查询 ${siteHost} 的凭据（${issueText}），无法确认是否已保存账号。请先处理对应凭据库状态后再试，或让用户自己登录。`;
+    return `暂时无法查询 ${siteHost} 的凭据（${issueText}），无法确认是否已保存账号。处理好对应凭据库的状态后再试，页面上的其他登录方式照常可以用。`;
   }
   return `暂时无法查询 ${siteHost} 的凭据，请检查密码库状态。`;
 }

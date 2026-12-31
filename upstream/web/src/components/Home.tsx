@@ -1,19 +1,18 @@
 // 桌面首页：没打开对话时中间这一块。上面是大标题的问候和日期，右边「编辑首页」；
-// 下面是输入框，输入框左上角换这句话发给哪个助手，正下方几颗推荐胶囊，点了直接把那句话发给那个助手；
+// 下面是输入框，输入框左上角换这句话发给哪个助手，正下方是灵感，最多四条；
 // 再下面一行四格数字（等你处理、进行中、今天做完、下一个定时），点了滚到对应模块或打开定时；
 // 最下面是用户自己排的模块（HomeBoard），和手机首页用同一套元素。左栏已经列过的助手、任务、定时不在这里重复成列表。
 import { startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { currentLocale, t } from "../../../shared/i18n.ts";
-import type { AssistantSummary } from "../../../shared/types.ts";
-import { canHost } from "../account.ts";
-import { hasConfiguredChatModel, hasHomeHistory, homeFeed, homeFeedPreview, homeResume, homeStarters, homeSuggestions, idleSlotPosition, isHomeFeedEnabled, RESUME_LIMIT, RESUME_WITH_FEED_LIMIT, type HomeLayout, type HomeModuleId, type HomeStarter, type HomeSuggestion } from "../home.ts";
+import { hasConfiguredChatModel, hasHomeHistory, homeFeed, homeFeedPreview, homeResume, homeStarters, idleSlotPosition, isHomeFeedEnabled, RESUME_LIMIT, RESUME_WITH_FEED_LIMIT, type HomeLayout, type HomeModuleId } from "../home.ts";
 import { Icon } from "../icons.tsx";
 import { Avatar } from "../sprites.tsx";
 import { ensureHomeFeed, loadHomeLayout, openRoutine, saveHomeLayout, select, send, setNotice, shallow, useAppSelect, type State } from "../store.ts";
 import { clock } from "../util.ts";
-import { examples, sendName } from "./Chat.tsx";
+import { sendName } from "./Chat.tsx";
 import { HomeBoard } from "./HomeBoard.tsx";
-import { SetupModelCard, HomeTiles, type HomeTile } from "./HomeBits.tsx";
+import { HomeDiscover } from "./Ideas.tsx";
+import { SetupModelCard, HomeTiles, StarterSection, type HomeTile } from "./HomeBits.tsx";
 import { HomeScene } from "./HomeScene.tsx";
 import { Select } from "./Select.tsx";
 import { HomeNotice } from "../hosted.tsx";
@@ -29,7 +28,7 @@ const pickHomePage = (s: State) => ({
   apps: s.apps,
   feed: s.feed,
   query: s.query,
-  homeSuggestions: s.homeSuggestions,
+  ideas: s.ideas,
   settings: s.settings,
   tick: s.tick,
 });
@@ -73,7 +72,7 @@ export function Home({ covered = false }: { covered?: boolean } = {}) {
   const input = useRef<HTMLTextAreaElement>(null);
   const page = useRef<HTMLDivElement>(null);
   const primary = s.assistants.find((a) => a.primary) ?? s.assistants[0];
-  // 发给谁：默认主助手；在输入框里换了、或者点了推荐里别的助手那一句，就发给那个助手
+  // 发给谁：默认主助手；在输入框里换了、就发给那个助手
   const target = s.assistants.find((a) => a.id === to) ?? primary;
   const { now, data } = useMemo(() => {
     const ts = Date.now();
@@ -92,16 +91,6 @@ export function Home({ covered = false }: { covered?: boolean } = {}) {
     if (!target) return;
     ask(target.id, text);
     setDraft("");
-    input.current?.focus();
-  };
-  // 首次上手建议：只预填输入框，不自动发送，输入框已有草稿时绝不覆盖
-  const pickStarter = (starter: HomeStarter) => {
-    if (text.trim()) {
-      setNotice(t("输入框已有内容，未覆盖草稿"));
-      input.current?.focus();
-      return;
-    }
-    setDraft(starter.prompt);
     input.current?.focus();
   };
   // 摘要里每项点了滚到对应模块或打开下一个定时
@@ -134,8 +123,7 @@ export function Home({ covered = false }: { covered?: boolean } = {}) {
       .map((a) => ({ value: a.id, label: a.name, meta: a.duty, icon: <Avatar assistantId={a.id} sprite={a.sprite} size={20} /> })),
     [s.assistants],
   );
-  const suggestions = useMemo(() => homeSuggestions(s.assistants, examples(canHost(s.me)), s.homeSuggestions), [s.assistants, s.homeSuggestions, s.me]);
-  const ready = hasConfiguredChatModel(s.settings?.settings?.models);
+  const ready = hasConfiguredChatModel(s.settings?.settings?.models, s.me);
   // 首帧即确定列数（0/1/2），让头部和输入框坐标零跳动，同时避免对 .home-in 使用 :has(.hboard)
   const hasModule: Record<HomeModuleId, boolean> = {
     asks: data.asks.length > 0,
@@ -151,13 +139,13 @@ export function Home({ covered = false }: { covered?: boolean } = {}) {
   const isIdle = ready && !editing && !hasModule.asks && !hasModule.live;
   const idleSlot = isIdle ? idleSlotPosition(layout) : null;
   const feedEnabled = isHomeFeedEnabled(s.settings?.settings?.general);
-  const needHomeFeed = Boolean(!covered && isIdle && idleSlot && feedEnabled);
+  const needHomeFeed = Boolean(!covered && ready && feedEnabled);
   useEffect(() => {
     if (needHomeFeed) ensureHomeFeed();
   }, [needHomeFeed]);
   const feedPreview = useMemo(
-    () => (isIdle && idleSlot ? homeFeedPreview({ feed: s.feed, assistants: s.assistants, feedEnabled }) : []),
-    [isIdle, idleSlot, s.feed, s.assistants, feedEnabled],
+    () => (ready ? homeFeedPreview({ feed: s.feed, assistants: s.assistants, feedEnabled }) : []),
+    [ready, s.feed, s.assistants, feedEnabled],
   );
   const resumeLimit = feedPreview.length > 0 ? RESUME_WITH_FEED_LIMIT : RESUME_LIMIT;
   const resume = useMemo(
@@ -168,15 +156,12 @@ export function Home({ covered = false }: { covered?: boolean } = {}) {
     () => hasHomeHistory(s),
     [s.assistants, s.assistantTopics, s.groups, s.jobs, s.approvals],
   );
-  const starters = useMemo(
-    () => (isIdle && idleSlot && resume.length === 0 && feedPreview.length === 0 && !hasHistory ? homeStarters(canHost(s.me)) : []),
-    [isIdle, idleSlot, resume.length, feedPreview.length, hasHistory, s.me],
-  );
-  const showStarters = starters.length > 0;
+  // 还没说过话：只摆三件点了就开始的事，随包带的灵感等说过话再出来
+  const showStarters = isIdle && !hasHistory && !feedPreview.length;
   const summaryCalm = data.asks.length === 0 && (tiles.length > 0 || resume.length > 0 || feedPreview.length > 0)
     ? t("暂无待处理")
     : undefined;
-  const hasIdleContent = Boolean(idleSlot && (resume.length > 0 || feedPreview.length > 0 || showStarters));
+  const hasIdleContent = Boolean(idleSlot && resume.length > 0);
   const shownCols = editing
     ? 2
     : (["main", "side"] as const).filter(
@@ -234,18 +219,15 @@ export function Home({ covered = false }: { covered?: boolean } = {}) {
                 </button>
               </div>
             </div>
-            {showStarters ? null : <HomeSuggest items={suggestions} assistants={s.assistants} onSend={(item) => ask(item.assistantId, item.text)} />}
           </>
         ) : <SetupModelCard home />}
+        {showStarters ? <StarterSection starters={homeStarters()} /> : ready ? <HomeDiscover ideas={s.ideas} feed={feedPreview} assistants={s.assistants} max={4} now={now} /> : null}
         {boardReady ? (
           <HomeBoard
             editing={editing}
             feed={data}
             assistants={s.assistants}
             resume={resume}
-            feedPreview={feedPreview}
-            starters={starters}
-            onPickStarter={pickStarter}
             now={now}
             layout={layout}
             onChangeLayout={changeLayout}
@@ -254,23 +236,5 @@ export function Home({ covered = false }: { covered?: boolean } = {}) {
         ) : null}
       </div>
     </main>
-  );
-}
-
-/** 输入框下面的推荐胶囊：一行，小头像加一句话；点一下直接把这句话发给那个助手，没有推荐就整行不出现。 */
-export function HomeSuggest({ items, assistants, onSend }: { items: HomeSuggestion[]; assistants: AssistantSummary[]; onSend: (item: HomeSuggestion) => void }) {
-  if (!items.length) return null;
-  return (
-    <div className="home-sug">
-      {items.map((item) => {
-        const owner = assistants.find((a) => a.id === item.assistantId);
-        return (
-          <button key={`${item.assistantId}|${item.text}`} className="sg" data-assistant={item.assistantId} title={owner?.name ?? item.assistantId} onClick={() => onSend(item)}>
-            <Avatar assistantId={item.assistantId} sprite={owner?.sprite ?? "hob"} size={18} />
-            <span className="sg-text">{item.text}</span>
-          </button>
-        );
-      })}
-    </div>
   );
 }

@@ -10,6 +10,7 @@ import { localPath } from "../outbox.ts";
 import { pastedFiles } from "../pasted-files.ts";
 import { fileIcon } from "../file-icons.ts";
 import { Icon } from "../icons.tsx";
+import { listsTopics } from "../topics.ts";
 import { fmtWhen, sendName } from "../util.ts";
 import { Avatar } from "../sprites.tsx";
 import { hasConfiguredChatModel, homeStarters } from "../home.ts";
@@ -41,6 +42,7 @@ import {
   renameAssistantTopic,
   send,
   selectGroup,
+  setMobile,
   setNewTopicCwd,
   setNewTopicTitle,
   setNotice,
@@ -68,6 +70,7 @@ import { flashItem, useLeave } from "../motion.ts";
 import { isStreamingTail } from "../merge.ts";
 import { afterScroll, centerScrollTop, expectAfterResize, STICK_GAP } from "../stick.ts";
 import { GroupItemList, ItemList } from "./Items.tsx";
+import { heldAbove } from "./VirtualList.tsx";
 import { conversations } from "../image-group.ts";
 import { GroupCluster, membersOf } from "./Groups.tsx";
 import { ClosedTopic } from "./Topics.tsx";
@@ -79,8 +82,12 @@ import { ComposerPlus } from "./ComposerPlus.tsx";
 import { Disclosure } from "./Disclosure.tsx";
 import { PushPrompt } from "./PushPrompt.tsx";
 
-/** 正在说话时字自己会动，不用状态行；说完一句接着用工具（比如写一个长文件），那条还没收尾，也要照实说在做什么。 */
-const showsActivity = (busy: boolean, items: Item[], activity: RouterActivity | null | undefined) => busy && (activity?.state === "tool" || !isStreamingTail(items));
+/** 正在说话时字自己会动，不用状态行，服务端这时也收起了它；说完一句接着用工具、写到一半停住了，那条还没收尾，也要照实说在做什么。 */
+const showsActivity = (busy: boolean, items: Item[], activity: RouterActivity | null | undefined) => busy && (Boolean(activity) || !isStreamingTail(items));
+
+/** 群里可能几个人同时在忙：正写着的那位停住了就说它，不然说正在用工具的那位。 */
+const groupActivityShown = (acts: Record<string, RouterActivity | null> | undefined, items: Item[] | undefined) =>
+  acts?.[(items?.at(-1) as GroupItem | undefined)?.speaker ?? ""] ?? Object.values(acts ?? {}).find((act) => act?.state === "tool");
 
 const EMPTY_CHAT_ITEMS: Item[] = [];
 const EMPTY_RUNNING_JOBS: RunningJob[] = [];
@@ -99,7 +106,7 @@ export function conversationState(s: State) {
   const loading = Boolean((g ? gp?.initLoading : ip?.initLoading) && !loaded);
   const error = !loaded ? (g ? gp?.initError ?? null : ip?.initError ?? null) : null;
   const busy = g ? g.busy.length > 0 : isNewTopic ? false : topic ? topic.busy : Boolean(a?.busy);
-  const activity = g ? Object.values(s.groupActivity[g.id] ?? {}).find((act) => act?.state === "tool") : (topic ?? a)?.activity;
+  const activity = g ? groupActivityShown(s.groupActivity[g.id], items) : (topic ?? a)?.activity;
   return { g, a, topic, isNewTopic, items, loaded, loading, error, busy, empty: Boolean((g || a) && loaded && items.length === 0 && !busy && !error), thinking: showsActivity(busy, items, activity) };
 }
 
@@ -150,7 +157,7 @@ export function activityRowLabel(
   const label = act?.label?.trim();
   // 压缩提示照实说，不参与轮换；标签缺席时也补上这一句
   if (act?.state === "compacting") {
-    const text = label || t("正在压缩上下文…");
+    const text = label || t("正在整理前面的对话…");
     return speakerName ? t("{name}：{label}", { name: speakerName, label: text }) : text;
   }
   if (!isGenericThinkingActivity(act) && label) {
@@ -363,46 +370,15 @@ function useJumpToTarget(
 }
 
 /**
- * 往上翻加载更早的消息：分页拼到前面以后把滚动位置让回原来那条，看的人不会跳。
- * 让位是程序自己动的，跟着记进预期位置，不然贴底那边会把它当成用户往上翻。
+ * 往上翻加载更早的消息：离顶部还有两屏就先取，翻到那里时已经在了。
+ * 拼到前面以后不跳，由 VirtualList 盯住正在看的那条。
  */
-function useOlderMessages(
-  ref: React.RefObject<HTMLDivElement | null>,
-  id: string | null,
-  key: string,
-  firstId: string | undefined,
-  expect: React.RefObject<number>,
-  group = false,
-  topicId?: string | null,
-  hasMoreAfter = false,
-) {
-  const anchor = useRef<{ id: string; top: number; key: string } | null>(null);
-  const lastFirst = useRef<{ key: string; id?: string }>({ key: "" });
-  const capture = () => {
-    const el = ref.current;
-    if (!el) return;
-    const top = el.getBoundingClientRect().top;
-    const node = Array.from(el.querySelectorAll<HTMLElement>("[data-item-id]")).find((item) => item.getBoundingClientRect().bottom > top);
-    anchor.current = node ? { id: node.dataset.itemId!, top: node.getBoundingClientRect().top, key } : null;
-  };
-  useLayoutEffect(() => {
-    const el = ref.current;
-    const old = lastFirst.current;
-    if (el && old.key === key && old.id && old.id !== firstId && anchor.current?.key === key) {
-      const node = Array.from(el.querySelectorAll<HTMLElement>("[data-item-id]")).find((item) => item.dataset.itemId === anchor.current?.id);
-      if (node) {
-        el.scrollTop += node.getBoundingClientRect().top - anchor.current.top;
-        expect.current = el.scrollTop;
-      }
-    }
-    lastFirst.current = { key, id: firstId };
-  }, [ref, key, firstId, expect]);
+function useOlderMessages(ref: React.RefObject<HTMLDivElement | null>, id: string | null, group = false, topicId?: string | null, hasMoreAfter = false) {
   return () => {
     const el = ref.current;
     if (!el || !id) return;
-    capture();
-    if (el.scrollTop < 120) void (group ? loadOlderGroupItems(id) : loadOlderItems(id, false, topicId));
-    if (hasMoreAfter && el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+    if (el.scrollTop + (heldAbove.get(el) ?? 0) < el.clientHeight * 2) void (group ? loadOlderGroupItems(id) : loadOlderItems(id, false, topicId));
+    if (hasMoreAfter && el.scrollHeight - el.scrollTop - el.clientHeight < el.clientHeight * 2) {
       void (group ? loadNewerGroupItems(id) : loadNewerItems(id, false, topicId));
     }
   };
@@ -458,7 +434,7 @@ function runningJobs(s: Pick<State, "jobs">, items: Item[]): RunningJob[] {
   for (const item of items) if (item.kind === "job" && s.jobs[item.jobId]?.status === "running") cards.set(item.jobId, item.id);
   return [...cards].map(([id, itemId]) => {
     const job = s.jobs[id]!;
-    return { id, itemId, title: job.title, since: job.startedAt ?? job.createdAt };
+    return { id, itemId, title: job.title, since: job.startedAt ?? job.createdAt, agent: job.agent };
   });
 }
 
@@ -561,16 +537,15 @@ const ChatHead = memo(function ChatHead({
 });
 
 /** 交给主助手的几类事，点一下填进输入框（不直接发送）。首页什么都没有时也用这几条。 */
-export function examples(host: boolean): string[] {
-  return homeStarters(host).slice(0, 3).map((starter) => starter.prompt);
+export function examples(): string[] {
+  return homeStarters().map((starter) => starter.prompt);
 }
 
 /**
  * 还没有任何消息时：说明这个助手做什么。还没配模型就先引导去设置，否则发出去只会得到一行报错。
  */
 function EmptyChat({ a }: { a: AssistantSummary }) {
-  const ready = useAppSelect((s) => hasConfiguredChatModel(s.settings?.settings?.models));
-  const host = useAppSelect((s) => canHost(s.me));
+  const ready = useAppSelect((s) => hasConfiguredChatModel(s.settings?.settings?.models, s.me));
   return (
     <div className="hello">
       <Avatar assistantId={a.id} sprite={a.sprite} size={88} free motion="home" />
@@ -579,7 +554,7 @@ function EmptyChat({ a }: { a: AssistantSummary }) {
       {ready ? (
         a.primary ? (
           <div className="ex">
-            {examples(host).map((text) => (
+            {examples().map((text) => (
               <button
                 key={text}
                 className="hob-btn"
@@ -775,7 +750,7 @@ const ConversationBody = memo(function ConversationBody({
   const suggestions = hasMoreAfter || think.mounted ? undefined : g?.suggestions ?? topic?.suggestions ?? a?.suggestions;
   const needAssistants = Boolean(g?.parentId || topic || suggestions?.length);
   const assistants = useAppSelect((s) => (needAssistants ? s.assistants : EMPTY_ASSISTANTS));
-  const ready = useAppSelect((s) => hasConfiguredChatModel(s.settings?.settings?.models));
+  const ready = useAppSelect((s) => hasConfiguredChatModel(s.settings?.settings?.models, s.me));
   const failed = Boolean(!loaded && error);
   const colRef = useRef<HTMLDivElement>(null);
   // 推荐问消失时暂用之前列高兜底，自然高度够了或换会话再清，避免贴底气泡往下跳。
@@ -899,7 +874,7 @@ function pickConversationView(s: State) {
   const error = !loaded ? (g ? gp?.initError ?? null : ip?.initError ?? null) : null;
   const hasMoreAfter = Boolean(g ? gp?.hasMoreAfter : ip?.hasMoreAfter);
   const busy = g ? g.busy.length > 0 : isNewTopic ? false : topic ? topic.busy : Boolean(a?.busy);
-  const activity = g ? Object.values(s.groupActivity[g.id] ?? {}).find((act) => act?.state === "tool") : (topic ?? a)?.activity;
+  const activity = g ? groupActivityShown(s.groupActivity[g.id], rawItems) : (topic ?? a)?.activity;
   const gen = g ? (s.groupGen[g.id] ?? 0) : isNewTopic ? 0 : sessionKey ? (s.itemGen[sessionKey] ?? 0) : 0;
   const scrollTarget = targetKey && s.scrollTarget?.key === targetKey ? s.scrollTarget : null;
   return {
@@ -952,7 +927,7 @@ export const Chat = memo(function Chat({ covered = false }: { covered?: boolean 
   const think = useLeave(thinking, 180);
 
   const expect = useRef(0);
-  const onScroll = useOlderMessages(scrollRef, scrollId, key, items[0]?.id, expect, Boolean(g), topic?.id, hasMoreAfter);
+  const onScroll = useOlderMessages(scrollRef, scrollId, Boolean(g), topic?.id, hasMoreAfter);
   const stick = useStickToBottom(scrollRef, expect, key, items.length, items[0]?.id, isMine(items.at(-1)), jumping, hasMoreAfter);
   useJumpToTarget(scrollRef, targetKey, scrollTarget, items.length, stick.jumpTo);
 
@@ -1315,11 +1290,12 @@ export const ChatPage = memo(function ChatPage() {
   const think = useLeave(thinking, 180);
   const scrollRef = useRef<HTMLDivElement>(null);
   const jumping = Boolean(scrollTarget);
+  const listed = useAppSelect(listsTopics);
   const key = g ? `group:${g.id}|${gen}` : isNewTopic ? `${a?.id ?? ""}@new` : chatKey(sessionKey, gen);
   const scrollId = g ? g.id : sel;
 
   const expect = useRef(0);
-  const onScroll = useOlderMessages(scrollRef, scrollId, key, items[0]?.id, expect, Boolean(g), topic?.id, hasMoreAfter);
+  const onScroll = useOlderMessages(scrollRef, scrollId, Boolean(g), topic?.id, hasMoreAfter);
   const stick = useStickToBottom(scrollRef, expect, key, items.length, items[0]?.id, isMine(items.at(-1)), jumping, hasMoreAfter);
   useJumpToTarget(scrollRef, targetKey, scrollTarget, items.length, stick.jumpTo);
 
@@ -1331,6 +1307,12 @@ export const ChatPage = memo(function ChatPage() {
         </button>
         <ChatHead g={g} a={a} topic={topic} isNewTopic={isNewTopic} parent={parent} mobile />
         <div className="chead-right">
+          {/* 只有主对话的不经过话题列表，从这里去看已关闭的、新建一个 */}
+          {!g && a?.topics && !listed ? (
+            <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn right" title={t("话题")} aria-label={t("话题")} onClick={() => setMobile("topics")}>
+              <Icon name="hash" size={20} />
+            </button>
+          ) : null}
           <button className="hob-icon-btn hob-icon-btn-lg hob-icon-btn-float chead-btn right" title={g ? t("群信息") : t("助手信息")} aria-label={g ? t("群信息") : t("助手信息")} onClick={openSheet}>
             <Icon name="more" size={20} />
           </button>

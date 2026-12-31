@@ -9,7 +9,7 @@ describe("ContextMeter 上下文进度条", () => {
   it("拿不到用量时不渲染，不显示假数字；但压缩提示照常显示", () => {
     expect(renderToStaticMarkup(<ContextMeter />)).toBe("");
     const compacting = renderToStaticMarkup(<ContextMeter compacting />);
-    expect(compacting).toContain("正在压缩上下文…");
+    expect(compacting).toContain("正在整理前面的对话…");
     expect(compacting).not.toContain("% 上下文");
   });
 
@@ -20,14 +20,14 @@ describe("ContextMeter 上下文进度条", () => {
     expect(html).toContain(">62%<");
     expect(html).toContain("已用 62% 上下文");
     expect(html).toContain('aria-valuenow="62"');
-    expect(html).not.toContain("正在压缩上下文…");
+    expect(html).not.toContain("正在整理前面的对话…");
 
     setLocale("en");
     expect(renderToStaticMarkup(<ContextMeter percent={62} />)).toContain("62% of context used");
     setLocale("zh-CN");
   });
 
-  it("接近压缩点时颜色加重但不报警色，压缩时流动并照实写「正在压缩上下文…」", () => {
+  it("接近压缩点时颜色加重但不报警色，压缩时流动并照实写「正在整理前面的对话…」", () => {
     expect(renderToStaticMarkup(<ContextMeter percent={40} />)).not.toContain("high");
     const high = renderToStaticMarkup(<ContextMeter percent={84} />);
     expect(high).toContain("high");
@@ -35,6 +35,6 @@ describe("ContextMeter 上下文进度条", () => {
 
     const compacting = renderToStaticMarkup(<ContextMeter percent={84} compacting />);
     expect(compacting).toContain("compacting");
-    expect(compacting).toContain("正在压缩上下文…");
+    expect(compacting).toContain("正在整理前面的对话…");
   });
 });

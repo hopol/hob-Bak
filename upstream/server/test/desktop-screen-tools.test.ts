@@ -11,7 +11,6 @@ import { DESKTOP_APPS_CAPABILITY, DesktopToolSession, rememberFilledSecret } fro
 import { DESKTOP_FILES_CAPABILITY } from "../src/desktop-files.ts";
 import { DESKTOP_WINDOWS_CAPABILITY } from "../src/desktop-windows.ts";
 import { readLoginAuto } from "../src/login-auto.ts";
-import { answerLoginCapture } from "../src/login-capture.ts";
 import { PasskeySession, passkeySessions, trackPasskeySession } from "../src/passkey.ts";
 import { sessionKey } from "../src/place.ts";
 import { activityLabel } from "../src/router-activity.ts";
@@ -1595,7 +1594,7 @@ describe("ticket 428 QA remediation regressions", () => {
         if (a.source === "router") hob.runtime.jobs.expireApproval(a.id);
       }
 
-      // 场景 2：done 终态清理残留任务审批 + 挂载的 PasskeySession + 任务临时屏，且 answerLoginCapture 拒绝已结束任务
+      // 场景 2：done 终态清理残留任务审批 + 挂载的 PasskeySession + 任务临时屏
       let releaseDone!: () => void;
       const doneGate = new Promise<void>((resolve) => { releaseDone = resolve; });
       hob.faux.setResponses([
@@ -1613,29 +1612,22 @@ describe("ticket 428 QA remediation regressions", () => {
       });
       const doneScreenId = doneJob.desktop!.screenId!;
       await waitFor(() => hob.runtime.store.job(doneJob.id)?.status === "running");
-      const lingeringCapture: Approval = {
-        id: "q-done-capture",
+      const lingering: Approval = {
+        id: "q-done-login",
         assistantId: "hob",
-        title: "保存刚抓到的登录",
+        title: "需要登录：example.test",
         options: [{ key: "A", label: "不保存" }, { key: "B", label: "保存" }],
         status: "pending",
         source: "job",
         jobId: doneJob.id,
         login: {
           site: "example.test",
-          reason: "抓取保存",
+          reason: "用户自己登录",
           screenId: doneScreenId,
-          capture: {
-            host: "example.test",
-            pageUrl: "https://example.test/login",
-            username: "alice@example.test",
-            providers: [{ provider: "vault", name: "Fake Vault" }],
-            state: "pending",
-          },
         },
         createdAt: new Date().toISOString(),
       };
-      hob.runtime.store.saveApproval(lingeringCapture);
+      hob.runtime.store.saveApproval(lingering);
       const disposePasskey = vi.fn(async () => undefined);
       const fakePasskey = {
         ownerJobId: doneJob.id,
@@ -1648,12 +1640,10 @@ describe("ticket 428 QA remediation regressions", () => {
       await hob.runtime.jobs.waitIdle();
       await hob.runtime.router.waitIdle("hob");
       expect(hob.runtime.store.job(doneJob.id)?.status).toBe("done");
-      expect(hob.runtime.store.approval(lingeringCapture.id)?.status).toBe("expired");
+      expect(hob.runtime.store.approval(lingering.id)?.status).toBe("expired");
       expect(disposePasskey).toHaveBeenCalledTimes(1);
       expect(passkeySessions(hob.runtime)).toHaveLength(0);
       expect(hob.runtime.desktopScreens.resolve(doneScreenId)).toBeUndefined();
-      const captureLate = await answerLoginCapture(hob.runtime, lingeringCapture.id, { action: "save", provider: "vault" });
-      expect(captureLate.status).toBe(409);
       expect(vault.counts().saveCalls).toBe(0);
 
       // 场景 3：stuck 终态（Router 收到登录提问后未答复，finishUnansweredQuestions 自动收尾为 stuck）同样失效登录卡并清理临时屏

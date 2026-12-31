@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Assistant, HobEvent, TurnTranscript } from "../../shared/types.ts";
 import { deriveTurnTranscript } from "../src/transcript.ts";
@@ -215,6 +215,34 @@ describe("单轮执行过程切片与接口", () => {
       expect(during!.running).toBe(true);
       expect(during!.startedAt).toBe([...starts][0]);
       expect(during!.steps.some((step) => step.kind === "tool")).toBe(true);
+    } finally {
+      hob.close();
+    }
+  });
+
+  it("工具在跑的时候没有正在想的一行，看得到到现在为止的输出", async () => {
+    const hob = makeHob();
+    const seen: TurnTranscript[] = [];
+    hob.runtime.bus.subscribe((event) => {
+      if (event.type !== "router-activity") return;
+      const turn = hob.runtime.router.turnTranscript("hob", "current");
+      if (turn?.running) seen.push(turn);
+    });
+    try {
+      hob.faux.setResponses([
+        fauxAssistantMessage([fauxThinking("先数一数再决定"), fauxToolCall("bash", { command: "echo first; sleep 1.3; echo second; sleep 1.3; echo third" })], { stopReason: "toolUse" }),
+        text("数好了。"),
+      ]);
+      await hob.runtime.router.send("hob", { text: "数一下" });
+      await hob.runtime.router.waitIdle("hob");
+      const live = seen.filter((turn) => turn.steps.length === 1 && turn.steps[0]!.kind === "thinking");
+      const tool = seen.filter((turn) => turn.steps.some((step) => step.running));
+      expect(live.length).toBeGreaterThan(0);
+      expect(tool.length).toBeGreaterThan(0);
+      for (const turn of tool) expect(turn.steps.map((step) => step.kind)).toEqual(["thinking", "tool"]);
+      // 落盘前后是同一个编号，也从同一刻开始
+      expect(live[0]!.steps[0]).toMatchObject({ id: tool[0]!.steps[0]!.id, at: tool[0]!.steps[0]!.at });
+      expect(tool.some((turn) => turn.steps[1]!.output?.includes("first") && !turn.steps[1]!.output.includes("third"))).toBe(true);
     } finally {
       hob.close();
     }

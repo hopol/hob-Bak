@@ -19,14 +19,14 @@ describe("右栏状态切换", () => {
     expect(store.getState().routines.find((r) => r.id === routine.id)).toEqual(routine);
     expect(store.getState().panelStack.at(-1)).toEqual({ kind: "routine", id: routine.id });
   });
-  it("定时运行记录打开群任务详情，即使任务不在当前缓存", async () => {
+  it("对话里已经没有任务卡时，进对话并打开任务详情，即使任务不在当前缓存", async () => {
     const store = await import("../src/store.ts");
     const job = { id: "t-routine", assistantId: "hob", groupId: "g-topic", title: "定时", instruction: "", status: "done", createdAt: "2026-01-01", stats: { reads: 0, commands: 0, edits: 0 }, activity: [] } as const;
     Object.assign(store.getState(), { groups: [{ id: "g-topic", name: "话题", members: ["hob"], ownerId: "hob", purpose: "", createdAt: "2026-01-01", unread: 0, busy: [] }] });
     vi.spyOn(realApi, "transcript").mockResolvedValueOnce({ job, steps: [] });
     vi.spyOn(realApi, "groupItems").mockResolvedValue({ items: [], approvals: [], jobs: [], hasMore: false });
     vi.stubGlobal("requestAnimationFrame", () => 0);
-    await store.jumpToJob("hob", job.id);
+    await store.jumpToJob(job.id);
     expect(store.getState().gsel).toBe("g-topic");
     expect(store.getState().panelStack.at(-1)).toEqual({ kind: "job", id: job.id });
   });

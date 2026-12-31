@@ -103,6 +103,29 @@ describe("电脑竖栏", () => {
     expect(Math.round(rail!.x)).toBe(0);
   }, TIMEOUT);
 
+  it("鼠标停在「应用」上展开常用应用，点一个直接打开；应用页里接着开上次那个，后退能回到原来那页", async () => {
+    await open();
+    await page.hover(".rail-apps");
+    await page.locator(".apps-panel .app-tile", { hasText: "家庭账本" }).click();
+    await page.waitForSelector(".app-open .app-body.use iframe");
+    expect(await page.locator(".apps-panel").count()).toBe(0);
+    await page.locator(".side-home").click();
+    await page.waitForSelector("main.home .home-in");
+    await page.locator(".rail-apps").click();
+    expect(await page.locator(".apps-nav-row.sel").innerText()).toContain("家庭账本");
+    await page.goBack();
+    await page.waitForSelector("main.home .home-in");
+    expect(await page.locator(".apps-page").count()).toBe(0);
+  }, TIMEOUT);
+
+  it("右键把应用设为常用，它就排进「常用」", async () => {
+    await open();
+    await page.locator(".rail-apps").click();
+    await page.locator(".apps-nav-row", { hasText: "小店订单" }).click({ button: "right" });
+    await page.locator(".amenu button", { hasText: "设为常用" }).click();
+    await expect.poll(() => page.locator(".apps-nav .setnav-scroll").innerText()).toMatch(/小店订单[\s\S]*其他/);
+  }, TIMEOUT);
+
   it("竖栏上的收藏、知识库、插件、设置各自进对应页面，进去后这一格选中", async () => {
     const items = [
       [".rail-stars", ".setpage.stars-page"],

@@ -23,19 +23,19 @@ function questionElement(question: ApprovalQuestion, index: number): CardElement
   const placeholder = question.placeholder ? { placeholder: question.placeholder } : {};
 
   if (question.input === "text") {
-    return { tag: "input", name, label, ...hint, ...placeholder, input_type: "text", required: true };
+    return { tag: "input", name, label, ...hint, ...placeholder, input_type: "text" };
   }
   if (question.input === "multiline") {
-    return { tag: "input", name, label, ...hint, ...placeholder, input_type: "multiline_text", required: true };
+    return { tag: "input", name, label, ...hint, ...placeholder, input_type: "multiline_text" };
   }
   if (question.input === "number") {
-    return { tag: "input", name, label, ...hint, ...placeholder, input_type: "number", required: true };
+    return { tag: "input", name, label, ...hint, ...placeholder, input_type: "number" };
   }
   if (question.input === "date") {
-    return { tag: "date_picker", name, label, ...hint, ...placeholder, required: true };
+    return { tag: "date_picker", name, label, ...hint, ...placeholder };
   }
   if (question.input === "time") {
-    return { tag: "picker_time", name, label, ...hint, ...placeholder, required: true };
+    return { tag: "picker_time", name, label, ...hint, ...placeholder };
   }
 
   return {
@@ -45,7 +45,6 @@ function questionElement(question: ApprovalQuestion, index: number): CardElement
     ...hint,
     options: question.options.map((option) => ({ text: option.label, value: option.key })),
     ...(question.recommended ? { initial_option: question.recommended } : {}),
-    required: true,
     allow_custom: true,
     custom_placeholder: question.placeholder || t("自己写这个问题的答案"),
   };

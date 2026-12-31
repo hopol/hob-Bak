@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { Approval, Assistant, Place } from "../../shared/types.ts";
 import { answerApproval } from "../src/actions.ts";
 import { appTools } from "../src/apps-tools.ts";
-import * as loginCapture from "../src/login-capture.ts";
 import * as loginFlow from "../src/login-flow.ts";
 import * as passkey from "../src/passkey.ts";
 import { buildRouterTools } from "../src/router-tools.ts";
@@ -66,7 +65,6 @@ describe("路由审批过期与隔离", () => {
       const keepApproval = makeApproval("q-new-login", "hob", { groupId: group.id });
       hob.runtime.store.saveApproval(keepApproval);
 
-      const stopCapture = vi.spyOn(loginCapture, "stopLoginCaptureForApproval").mockImplementation(() => {});
       const cancelFlow = vi.spyOn(loginFlow, "cancelLoginFlowForApproval").mockImplementation(() => {});
       const disposePasskey = vi.spyOn(passkey, "disposePasskeySessionByKey").mockResolvedValue(undefined);
       const publishGroup = vi.spyOn(hob.runtime.groups, "publish");
@@ -81,10 +79,8 @@ describe("路由审批过期与隔离", () => {
       expect(count).toBe(1);
       expect(hob.runtime.store.approval(oldApproval.id)?.status).toBe("expired");
       expect(hob.runtime.store.approval(keepApproval.id)?.status).toBe("pending");
-      expect(stopCapture).toHaveBeenCalledWith(hob.runtime, oldApproval.id);
       expect(cancelFlow).toHaveBeenCalledWith(hob.runtime, oldApproval.id);
       expect(disposePasskey).toHaveBeenCalledWith(hob.runtime, oldApproval.id);
-      expect(stopCapture).not.toHaveBeenCalledWith(hob.runtime, keepApproval.id);
       expect(cancelFlow).not.toHaveBeenCalledWith(hob.runtime, keepApproval.id);
       expect(disposePasskey).not.toHaveBeenCalledWith(hob.runtime, keepApproval.id);
       expect(emitted).toEqual([expect.objectContaining({ id: oldApproval.id, status: "expired" })]);

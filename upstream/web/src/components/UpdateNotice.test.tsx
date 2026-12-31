@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
   update: null as UpdateCheck | null,
   desktop: undefined as { needsUpdate?: boolean; [key: string]: unknown } | undefined,
   pluginUpdates: [] as PluginUpdate[],
+  apps: [],
   page: "main",
   feed: [],
   settings: {

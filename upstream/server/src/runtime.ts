@@ -6,7 +6,8 @@ import { appScriptTools } from "./apps-tools.ts";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { settlePluginCard } from "./actions.ts";
-import { watchLoginCaptures } from "./login-capture.ts";
+import { LoginSaves } from "./login-saves.ts";
+import { SecretUse } from "./secret-use.ts";
 import { PluginHost } from "./plugin-host.ts";
 import type { OfficialMarketCache } from "./plugin-sources.ts";
 import { ProviderPluginManager, type ProviderPluginManagerOptions } from "./provider-plugins.ts";
@@ -14,6 +15,7 @@ import { ScriptToolCredentials } from "./script-tools.ts";
 import { setLocale, type Locale } from "../../shared/i18n.ts";
 import "./i18n/en/index.ts";
 import type { Bus } from "./bus.ts";
+import { EventLog } from "./event-log.ts";
 import { DesktopService } from "./desktop.ts";
 import { createMemoryManager, type MemoryManager } from "./memory/registry.ts";
 import { KnowledgeStore } from "./knowledge.ts";
@@ -33,7 +35,7 @@ import type { WebhookManager } from "./webhooks.ts";
 import type { RoutineScheduler } from "./routines.ts";
 import type { ProactiveService } from "./proactive.ts";
 import type { FeedService } from "./feed.ts";
-import type { HomeSuggestionsService } from "./home-suggestions.ts";
+import type { IdeasService } from "./ideas.ts";
 import { sandboxFor } from "./sandbox/index.ts";
 import type { LegacyModels } from "./settings.ts";
 import type { SettingsStore } from "./settings.ts";
@@ -54,7 +56,7 @@ import { WebhookManager as WebhookManagerImpl } from "./webhooks.ts";
 import { deliverWebhook } from "./webhook-delivery.ts";
 import { ProactiveService as ProactiveServiceImpl } from "./proactive.ts";
 import { FeedService as FeedServiceImpl } from "./feed.ts";
-import { HomeSuggestionsService as HomeSuggestionsServiceImpl } from "./home-suggestions.ts";
+import { IdeasService as IdeasServiceImpl } from "./ideas.ts";
 import { SettingsStore as SettingsStoreImpl } from "./settings.ts";
 import { Store as StoreImpl } from "./store.ts";
 import { UsagePrices as UsagePricesImpl } from "./usage-prices.ts";
@@ -97,6 +99,8 @@ export interface HobRuntime {
   config: HobConfig;
   store: Store;
   bus: Bus;
+  /** 推给客户端的事件，带补发 */
+  events: EventLog;
   knowledge: KnowledgeStore;
   /** 本机生成的头像角色（avatars/<系列 id>/）和它们的登记表 */
   avatars: AvatarStore;
@@ -122,6 +126,8 @@ export interface HobRuntime {
   desktopControl: DesktopControl;
   desktopScreens: DesktopScreenManager;
   desktopEvents: DesktopEvents;
+  loginSaves: LoginSaves;
+  secretUse: SecretUse;
   /** 服务商：设置里存不敏感的，Key 存 secrets.json，变动套进引擎 */
   providers: ProviderService;
   /** 引擎注册表里现在能用的模型（设置页、派任务时看） */
@@ -142,8 +148,8 @@ export interface HobRuntime {
   proactive: ProactiveService;
   /** 首页动态：每个助手的动态这一轮、存储和用户反应 */
   feed: FeedService;
-  /** 首页推荐：从手上正在发生的事里想，后台生成、落盘 */
-  homeSuggestions: HomeSuggestionsService;
+  /** 灵感：要用户点头才开始的事 */
+  ideas: IdeasService;
   /** Web Push：VAPID 密钥和订阅在 HOB_HOME/push.json，可见性只在内存里 */
   push: PushService;
   /** 停掉实时活动的计时和订阅（startRuntime 装上） */
@@ -264,11 +270,18 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     memory,
     ...(options.env ? { env: options.env } : {}),
   });
+  if (!options.pi.hasExplicitRetry) options.pi.retrySettings = () => ({
+    maxRetries: settings!.settings.models.retry?.maxRetries ?? 5,
+    maxAgentDelayMs: settings!.settings.models.retry?.maxAgentDelayMs ?? 30_000,
+    baseDelayMs: 2_000,
+  });
+  options.pi.retryExtraErrors = () => settings!.settings.models.retry?.extraErrors ?? [];
   applyNetworkProxy(settings.settings.general.proxy, settings.settings.general.noProxy);
   const sandbox = sandboxFor(options.home);
   if (sandbox.kind === "container") sandbox.timezone = () => settings.settings.general.timezone;
   // 思考档只看 Hob 自己的设置（默认规则 + 每个模型的自定义档位），不看引擎注册表里自带的映射
   const models = new ModelCatalog(options.pi, () => settings.settings.models);
+  options.pi.defaultModel = () => settings.settings.models.conversation.ref;
   const providers = new ProviderServiceImpl({
     home: options.home,
     settings,
@@ -340,6 +353,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     config: options.config,
     store,
     bus,
+    events: new EventLog(bus),
     avatars,
     faces,
     avatarSeries,
@@ -349,7 +363,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     providerPlugins,
     settings,
     memory,
-    desktop: new DesktopService(options.home, settings, options.env),
+    desktop: new DesktopService(options.home, settings, options.env, !options.config.multiUser),
     providers,
     models,
   } as HobRuntime;
@@ -360,6 +374,10 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   watchChannels(runtime);
   runtime.desktopControl = new DesktopControl(runtime);
   runtime.desktopScreens = new DesktopScreenManager(runtime, options.env ?? process.env);
+  runtime.loginSaves = new LoginSaves(runtime);
+  runtime.loginSaves.start();
+  runtime.secretUse = new SecretUse(runtime);
+  runtime.secretUse.start();
   runtime.desktopEvents = new DesktopEvents(runtime);
   runtime.desktop.onWake = () => runtime.desktopEvents.nudge();
   runtime.router = new RouterManagerImpl(runtime);
@@ -438,7 +456,7 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
   });
   runtime.proactive = new ProactiveServiceImpl(runtime);
   runtime.feed = new FeedServiceImpl(runtime);
-  runtime.homeSuggestions = new HomeSuggestionsServiceImpl(runtime);
+  runtime.ideas = new IdeasServiceImpl(runtime);
   runtime.push = new PushServiceImpl({
     home: options.home,
     email: () => runtime.settings.settings.push.email,
@@ -488,8 +506,6 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     },
     appDirs: () => runtime.apps.list().map((rec) => rec.dir),
   });
-  // 自己登录卡挂着的时候盯着浏览器，抓用户手动登录的密码（只放内存）
-  watchLoginCaptures(runtime);
   runtime.backup = new BackupService(runtime, options.env ?? process.env);
   return runtime;
 }

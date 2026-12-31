@@ -8,13 +8,15 @@ const fixture = `<!doctype html><html><body><div id="test" style="position:relat
 <script type="module">
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
 import { DesktopAgentGlow } from '/src/components/DesktopAgentGlow.tsx';
 import { DesktopMockScreen } from '/src/components/DesktopMockScreen.tsx';
 import { applyEvent } from '/src/store.ts';
 import { refreshDesktopScreensNow } from '/src/desktop-screens.ts';
 import '/src/styles.css';
 const root = createRoot(document.getElementById('test'));
-window.agent = { emit: applyEvent, refresh: refreshDesktopScreensNow, mount: (screen = 'desk', taken = false) => root.render(React.createElement(React.Fragment, null,
+// 同步渲染完再返回：不然时钟往前走时，组件的计时器可能还没登记
+window.agent = { emit: (event) => flushSync(() => applyEvent(event)), refresh: refreshDesktopScreensNow, mount: (screen = 'desk', taken = false) => root.render(React.createElement(React.Fragment, null,
   location.search.includes('mock=1') ? React.createElement(DesktopMockScreen) : null,
   React.createElement(DesktopAgentGlow, {screen, taken}))) };
 window.agent.mount();
@@ -38,12 +40,22 @@ async function waitActive(page: Page, active: boolean) {
 }
 const event = { type: "desktop-agent-activity", screen: "desk", active: true, at: 1, screenWidth: 1280, screenHeight: 800,
   content: { x: 100, y: 100, width: 1000, height: 650 } };
+/** 加载前就把时钟停住，只由测试往前拨：结果和机器快慢无关，挂载时起的计时器也归它管（真时钟的之后清不掉） */
+async function stopClock(page: Page) {
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(1_000);
+}
 async function open() {
   const page = await browser.newPage();
   page.setDefaultTimeout(8_000);
+  // 这一页没有后端：真去连的话每次重连失败都会按断线收起光标，机器慢时正好打断动作
+  await page.addInitScript(() => {
+    class Idle extends EventTarget { readyState = 0; close() {} send() {} }
+    Object.assign(window, { WebSocket: Object.assign(Idle, { CONNECTING: 0, OPEN: 1 }) });
+  });
+  await stopClock(page);
   await page.goto(`${vite.url}/__agent-glow`);
   await page.waitForSelector(".desktop-agent-glow.is-active", { state: "attached" });
-  await page.clock.install();
   return page;
 }
 
@@ -51,7 +63,7 @@ describe.skipIf(!findChromeExecutable())("desktop agent theatrics in Chrome", ()
   it("synchronizes the 20-second mock page and every toolbar/form action", async () => {
     const page = await browser.newPage({ locale: "zh-CN" });
     try {
-      await page.clock.install();
+      await stopClock(page);
       await page.goto(`${vite.url}/__agent-glow?mock=1&desktop=ready`);
       await page.waitForSelector('[data-demo-step="0"]');
       const sequence = ["navigate", "read", "click", "type", "scroll", "reload", "read", "click", "read", "back", "forward", "read"];
@@ -72,6 +84,8 @@ describe.skipIf(!findChromeExecutable())("desktop agent theatrics in Chrome", ()
       }
       await page.clock.runFor(19_500 - elapsed);
       await waitActive(page, false);
+      await page.evaluate(() => new Promise((done) => { const { port1, port2 } = new MessageChannel(); port1.onmessage = done; port2.postMessage(0); })); // 让组件把淡出计时器登记好
+      await page.clock.runFor(300); // 光标淡出 220ms
       expect(await page.locator(".desktop-agent-cursor").count()).toBe(0);
     } finally { await page.close(); }
   });

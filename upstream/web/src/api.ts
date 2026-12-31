@@ -1,6 +1,6 @@
 // 真实客户端：REST 路由见 docs/architecture.md，事件契约见 shared/types.ts。
 import type { MultiUserPatch, MultiUserView } from "../../shared/accounts.ts";
-import type { AdoptedFolders, ComputerPairing, ComputersView, ComputerView } from "../../shared/computers.ts";
+import type { AdoptedFolders, CodingAgentAccess, ComputerAgent, ComputerPairing, ComputersView, ComputerView } from "../../shared/computers.ts";
 import type { Me } from "../../shared/accounts.ts";
 import { t } from "../../shared/i18n.ts";
 import { appUrl, wsUrl } from "./base-url.ts";
@@ -54,6 +54,7 @@ import type {
   DesktopScreensView,
   DesktopView,
   DesktopTestResult,
+  EventSync,
   HobEvent,
   EmbeddingSettings,
   EmbeddingKeyView,
@@ -302,7 +303,8 @@ export interface EventHandlers {
   onEvent(ev: HobEvent): void;
   /** 第一次真正连上（不是开始连）：这之后拉的快照不会漏掉推送 */
   onOpen?(): void;
-  onReconnect(): void;
+  /** 断过又连上了。missed 是漏掉的已经补来了（jobs 是过程有变化的任务）；没有就是补不了，要整个重新拉 */
+  onReconnect(missed?: { jobs: string[] }): void;
   onDown(reason: string): void;
 }
 
@@ -326,6 +328,9 @@ export interface HobApi {
   feedReaction(id: string, reaction: NonNullable<FeedPost["reaction"]> | null): Promise<{ post: FeedPost }>;
   /** 看过这条；点「聊聊」时 chat 填 true，下一轮知道它被拿去聊过 */
   feedSeen(id: string, chat?: boolean): Promise<{ post: FeedPost }>;
+  /** 点灵感的主按钮：服务端把那句话发进这个助手的对话 */
+  startIdea(id: string): Promise<{ assistantId: string }>;
+  dismissIdea(id: string): Promise<unknown>;
   /** 应用：助手替用户挂着的后台进程，带网页的从 AppSummary.url 打开。服务端接口见票 326 */
   apps(): Promise<{ apps: AppSummary[] }>;
   /** 应用从哪个地址提供（只读，改在启动配置 config.json 的 apps 段里改） */
@@ -346,6 +351,7 @@ export interface HobApi {
   resetAppKey(id: string): Promise<{ key: string; url?: string }>;
   /** Hob 重启后要不要自动把它拉起来 */
   setAppAutostart(id: string, on: boolean): Promise<{ app: AppSummary }>;
+  setAppPinned(id: string, on: boolean): Promise<{ app: AppSummary }>;
   /** 换图标：表单里 kind 是 emoji（text）、image（file）或 default（用默认） */
   setAppIcon(id: string, form: FormData): Promise<{ app: AppSummary }>;
   installMarketApp(body: { appId: string; source?: string; assistantId: string; values?: Record<string, unknown>; start?: boolean; expectedVersion?: string; expectedSnapshot?: string }): Promise<{ app: AppSummary; error?: string }>;
@@ -422,11 +428,14 @@ export interface HobApi {
   desktopScreenFileDownloadUrl(screenId: string, relPath: string): string;
   deleteDesktopScreenFile(screenId: string, relPath: string): Promise<{ deleted: boolean }>;
 
-  saveDesktop(body: { revision: number; url: string; enabled: boolean; token?: string; defaultProxyPresetId?: string | null }): Promise<DesktopView>;
+  saveDesktop(body: { revision: number; url: string; enabled: boolean; token?: string; browserPath?: string; defaultProxyPresetId?: string | null }): Promise<DesktopView>;
   testDesktop(): Promise<DesktopTestResult>;
-  openDesktopBrowser(target: string | { assistantId?: string; screen?: string; url?: string }): Promise<{ ok: true }>;
+  openDesktopBrowser(target: string | { assistantId?: string; screen?: string; url?: string; reload?: boolean }): Promise<{ ok: true }>;
   plugins(): Promise<PluginsView>;
   pluginCatalog(): Promise<PluginCatalogView>;
+  catalogPlugin(id: string, source?: string): Promise<PluginCatalogView["plugins"][number]>;
+  routine(id: string): Promise<{ routine: Routine }>;
+  avatarGen(): Promise<AvatarGenView>;
   installPlugin(id: string, source?: string): Promise<PluginView>;
   addPluginSource(url: string): Promise<import("../../shared/types.ts").PluginSourceView>;
   deletePluginSource(id: string): Promise<{ ok: true }>;
@@ -452,6 +461,7 @@ export interface HobApi {
   savePluginLogin(id: string, body: { id?: string; service?: string; name: string; uris: string[]; username: string; password: string; folder?: string; totp?: string; notes?: string }): Promise<{ id: string; folder?: string }>;
   deletePluginLogin(id: string, loginId: string, service?: string): Promise<{ ok: true }>;
   passwords(): Promise<PasswordsView>;
+  deleteSignIn(id: string): Promise<{ ok: true }>;
   savePassword(body: PasswordInput): Promise<{ id: string }>;
   passwordSecret(id: string): Promise<PasswordSecret>;
   passwordCode(id: string): Promise<PasswordCode>;
@@ -584,13 +594,14 @@ export interface HobApi {
   deleteRule(assistantId: string, ruleId: string): Promise<void>;
   retryDelegation(id: string): Promise<void>;
   answerApproval(approvalId: string, answer: AnswerApprovalBody): Promise<{ ok?: boolean; approval?: Approval; message?: string } | void>;
-  answerLoginCapture(approvalId: string, answer: import("../../shared/types.ts").LoginCaptureAnswer): Promise<{ approval?: import("../../shared/types.ts").Approval }>;
   answerCard(cardId: string, action: import("../../shared/cards.ts").CardActionRequest): Promise<{ card?: import("../../shared/cards.ts").CardRecord }>;
+  /** 保存登录的卡：登录时的密码不在卡片记录里 */
+  cardPassword(cardId: string): Promise<{ password: string }>;
   saveCardValues(cardId: string, values: Record<string, unknown>, options?: { clientId?: string; keepalive?: boolean }): Promise<{ card?: import("../../shared/cards.ts").CardRecord }>;
   createDraft(draftId: string, options?: { topics?: boolean }): Promise<void>;
   dismissDraft(draftId: string): Promise<void>;
   createRoutine(body: Omit<Routine, "id" | "createdAt" | "runs">): Promise<{ routine: Routine }>;
-  patchRoutine(routineId: string, patch: Partial<Routine>): Promise<void>;
+  patchRoutine(routineId: string, patch: Omit<Partial<Routine>, "channel"> & { channel?: string | null }): Promise<void>;
   deleteRoutine(routineId: string): Promise<void>;
   runRoutine(routineId: string): Promise<RoutineTick | undefined>;
   /** 入站 Webhook：列出触发器、最近的投递记录和拼地址用的根地址 */
@@ -613,9 +624,14 @@ export interface HobApi {
   deleteMember(id: string): Promise<MultiUserView>;
   /** 配了发信就寄给本人，没配才给链接转交 */
   resetMember(id: string): Promise<{ url: string } | { sent: true }>;
+  /** plugins 不写就是用到它的都给；密钥不写就留着原来的 */
+  saveSignInApp(id: string, app: { clientId: string; clientSecret?: string; plugins?: string[] }): Promise<MultiUserView>;
+  deleteSignInApp(id: string): Promise<MultiUserView>;
   computers(): Promise<ComputersView>;
-  pairComputer(address?: string): Promise<ComputerPairing>;
-  patchComputer(id: string, body: { name?: string; assistants?: string[] | null }): Promise<ComputerView>;
+  /** temporary：只接入 24 小时 */
+  pairComputer(address?: string, temporary?: boolean): Promise<ComputerPairing>;
+  patchComputer(id: string, body: { name?: string; assistants?: string[] | null; agents?: Record<string, CodingAgentAccess> }): Promise<ComputerView>;
+  computerAgents(id: string): Promise<ComputerAgent[]>;
   deleteComputer(id: string): Promise<{ ok: true }>;
   adoptFolders(id: string): Promise<AdoptedFolders>;
   remoteAccess(): Promise<RemoteAccessView>;
@@ -667,7 +683,7 @@ export interface HobApi {
   markGroupRead(groupId: string): Promise<void>;
   stopGroup(groupId: string): Promise<void>;
   /** thumb：对话里显示的缩略图（长边 720），点开预览才拉原图 */
-  fileUrl(path: string, opts?: { inline?: boolean; truncate?: boolean; thumb?: boolean }): string;
+  fileUrl(path: string, opts?: { inline?: boolean; truncate?: boolean | number; thumb?: boolean }): string;
   fileMeta(path: string): Promise<FileMeta>;
   jobFiles(jobId: string, path?: string): Promise<JobFilesView>;
   push(): Promise<PushView>;
@@ -675,7 +691,7 @@ export interface HobApi {
   unsubscribePush(endpoint: string): Promise<PushView>;
   testPush(endpoint?: string): Promise<{ sent: number; removed: number; error?: string }>;
   visibility(clientId: string, visible: boolean, target: string | null, opts?: { keepalive?: boolean }): Promise<void>;
-  events(handlers: EventHandlers, clientId?: string): () => void;
+  events(handlers: EventHandlers, clientId?: string, cursor?: string): () => void;
 }
 
 export const realApi: HobApi = {
@@ -705,7 +721,7 @@ export const realApi: HobApi = {
   me: () => req<Me>("api/me"),
   login: (password) => req<void>("api/login", json({ password })),
   logout: () => req<void>("api/logout", { method: "POST" }),
-  bootstrap: () => req<Bootstrap>("api/bootstrap"),
+  bootstrap: () => req<Bootstrap>("api/bootstrap?lean=1"),
   settings: () => req<SettingsFile>("api/settings"),
   rules: () => req<{ rules: Rule[] }>("api/rules"),
   saveRules: (rules) => req<{ rules: Rule[] }>("api/rules", json({ rules }, "PUT")),
@@ -732,6 +748,8 @@ export const realApi: HobApi = {
     req<FeedWatchView>(`api/feed/watch/${encodeURIComponent(assistantId)}/${encodeURIComponent(itemId)}/resume`, { method: "POST" }),
   feedReaction: (id, reaction) => req<{ post: FeedPost }>(`api/feed/${encodeURIComponent(id)}/reaction`, json({ reaction })),
   feedSeen: (id, chat) => req<{ post: FeedPost }>(`api/feed/${encodeURIComponent(id)}/seen`, json({ chat: chat === true })),
+  startIdea: (id) => req<{ assistantId: string }>(`api/ideas/${encodeURIComponent(id)}/start`, json({})),
+  dismissIdea: (id) => req(`api/ideas/${encodeURIComponent(id)}/dismiss`, json({})),
   apps: () => req<{ apps: AppSummary[] }>("api/apps"),
   appsSettings: () => req<AppsSettings>("api/apps/settings"),
   appLog: (id) => req<{ lines: AppLogLine[] }>(`api/apps/${encodeURIComponent(id)}/log`),
@@ -743,6 +761,7 @@ export const realApi: HobApi = {
   appKey: (id) => req<{ key: string; url?: string }>(`api/apps/${encodeURIComponent(id)}/key`),
   resetAppKey: (id) => req<{ key: string; url?: string }>(`api/apps/${encodeURIComponent(id)}/key/reset`, { method: "POST" }),
   setAppAutostart: (id, on) => req<{ app: AppSummary }>(`api/apps/${encodeURIComponent(id)}/autostart`, json({ autostart: on }, "PUT")),
+  setAppPinned: (id, on) => req<{ app: AppSummary }>(`api/apps/${encodeURIComponent(id)}/pin`, json({ pinned: on }, "PUT")),
   setAppIcon: (id, form) => req<{ app: AppSummary }>(`api/apps/${encodeURIComponent(id)}/icon`, { method: "POST", body: form }),
   installMarketApp: (body) => req<{ app: AppSummary; error?: string }>("api/apps/install", json(body)),
   updateMarketApp: (id, body) => req<{ app: AppSummary }>(`api/apps/${encodeURIComponent(id)}/update`, json(body ?? {})),
@@ -856,11 +875,13 @@ export const realApi: HobApi = {
       : {
           ...(target.screen ? { screen: target.screen } : { assistantId: target.assistantId }),
           ...(target.url ? { url: target.url } : {}),
+          ...(target.reload ? { reload: true } : {}),
         };
     return req<{ ok: true }>("api/desktop/browser", json(body));
   },
   plugins: () => req<PluginsView>("api/plugins"),
-  pluginCatalog: () => req<PluginCatalogView>("api/plugins/catalog"),
+  pluginCatalog: () => req<PluginCatalogView>("api/plugins/catalog?lean=1"),
+  catalogPlugin: (id, source) => req<PluginCatalogView["plugins"][number]>(`api/plugins/catalog/${encodeURIComponent(id)}${source ? `?source=${encodeURIComponent(source)}` : ""}`),
   installPlugin: (id, source) => req<PluginView>(`api/plugins/${encodeURIComponent(id)}/install`, json({ source })),
   addPluginSource: (url) => req<import("../../shared/types.ts").PluginSourceView>("api/plugins/sources", json({ url })),
   deletePluginSource: (id) => req<{ ok: true }>(`api/plugins/sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -886,6 +907,7 @@ export const realApi: HobApi = {
   savePluginLogin: (id, body) => req<{ id: string; folder?: string }>(`api/plugins/${encodeURIComponent(id)}/logins`, json(body)),
   deletePluginLogin: (id, loginId, service) => req<{ ok: true }>(`api/plugins/${encodeURIComponent(id)}/logins/${encodeURIComponent(loginId)}${service ? `?service=${encodeURIComponent(service)}` : ""}`, { method: "DELETE" }),
   passwords: () => req<PasswordsView>("api/passwords"),
+  deleteSignIn: (id) => req<{ ok: true }>(`api/passwords/sign-ins/${encodeURIComponent(id)}`, { method: "DELETE" }),
   savePassword: (body) => req<{ id: string }>("api/passwords", json(body)),
   passwordSecret: (id) => req<PasswordSecret>(`api/passwords/${encodeURIComponent(id)}/secret`, { method: "POST" }),
   passwordCode: (id) => req<PasswordCode>(`api/passwords/${encodeURIComponent(id)}/code`, { method: "POST" }),
@@ -1051,6 +1073,7 @@ export const realApi: HobApi = {
     req<{ assistant: AssistantSummary; written: boolean; error?: string }>(`api/assistants/${encodeURIComponent(assistantId)}/look`, json({ rewrite })),
   deleteFace: (faceId) => req<{ ok: true; faces: Face[] }>(`api/faces/${encodeURIComponent(faceId)}`, { method: "DELETE" }),
   createAvatarFace: (assistantId) => req<{ faces: Face[]; assistant: AssistantSummary; error?: string }>("api/faces", json({ assistantId })),
+  avatarGen: () => req<AvatarGenView>("api/avatars"),
   avatarGenRetry: (runId) => req<{ run: AvatarGenRun }>(`api/avatar-gen/${encodeURIComponent(runId)}/retry`, json({})),
   avatarNoticeDismiss: () => req<{ ok: true }>("api/avatar-series/notice", json({})),
   /** 自己设计一整套系列：开始 / 存选角表 / 重新选角 / 定基准 / 重画 / 画其余的 / 启用；删掉整套。都返回整份头像视图。 */
@@ -1102,8 +1125,7 @@ export const realApi: HobApi = {
   retryDelegation: (id) => req<void>(`api/delegations/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   answerApproval: (approvalId, answer) =>
     req<{ ok?: boolean; approval?: Approval; message?: string } | void>(`api/approvals/${encodeURIComponent(approvalId)}`, json(answer)),
-  answerLoginCapture: (approvalId, answer) =>
-    req<{ approval?: import("../../shared/types.ts").Approval }>(`api/approvals/${encodeURIComponent(approvalId)}/capture`, json(answer)),
+  cardPassword: (cardId) => req<{ password: string }>(`api/cards/${encodeURIComponent(cardId)}/password`, { method: "POST" }),
   answerCard: (cardId, action) =>
     req<{ card?: import("../../shared/cards.ts").CardRecord }>(`api/cards/${encodeURIComponent(cardId)}`, json(action)),
   saveCardValues: (cardId, values, options) =>
@@ -1119,6 +1141,7 @@ export const realApi: HobApi = {
   dismissDraft: (draftId) =>
     req<void>(`api/drafts/${encodeURIComponent(draftId)}/dismiss`, { method: "POST" }),
   createRoutine: (body) => req<{ routine: Routine }>("api/routines", json(body)),
+  routine: (id) => req<{ routine: Routine }>(`api/routines/${encodeURIComponent(id)}`),
   patchRoutine: (routineId, patch) =>
     req<void>(`api/routines/${encodeURIComponent(routineId)}`, {
       method: "PATCH",
@@ -1142,9 +1165,12 @@ export const realApi: HobApi = {
   patchMember: (id, patch) => req<MultiUserView>(`api/multi-user/users/${encodeURIComponent(id)}`, json(patch, "PATCH")),
   deleteMember: (id) => req<MultiUserView>(`api/multi-user/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
   resetMember: (id) => req<{ url: string } | { sent: true }>(`api/multi-user/users/${encodeURIComponent(id)}/reset-link`, { method: "POST" }),
+  saveSignInApp: (id, app) => req<MultiUserView>(`api/multi-user/sign-in-apps/${encodeURIComponent(id)}`, json(app, "PUT")),
+  deleteSignInApp: (id) => req<MultiUserView>(`api/multi-user/sign-in-apps/${encodeURIComponent(id)}`, { method: "DELETE" }),
   computers: () => req<ComputersView>("api/computers"),
-  pairComputer: (address) => req<ComputerPairing>("api/computers/pairings", address ? json({ address }) : { method: "POST" }),
+  pairComputer: (address, temporary) => req<ComputerPairing>("api/computers/pairings", json({ address, temporary })),
   patchComputer: (id, body) => req<ComputerView>(`api/computers/${encodeURIComponent(id)}`, json(body, "PATCH")),
+  computerAgents: (id) => req<ComputerAgent[]>(`api/computers/${encodeURIComponent(id)}/agents`, { method: "POST" }),
   adoptFolders: (id) => req<AdoptedFolders>(`api/computers/${encodeURIComponent(id)}/folders`, { method: "POST" }),
   deleteComputer: (id) => req<{ ok: true }>(`api/computers/${encodeURIComponent(id)}`, { method: "DELETE" }),
   remoteAccess: () => req<RemoteAccessView>("api/remote-access"),
@@ -1183,7 +1209,7 @@ export const realApi: HobApi = {
     );
   },
   jobs: (query = {}) => {
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ lean: "1" });
     if (query.assistantId) params.set("assistantId", query.assistantId);
     if (query.groupId) params.set("groupId", query.groupId);
     if (query.topicId) params.set("topicId", query.topicId);
@@ -1191,8 +1217,7 @@ export const realApi: HobApi = {
     if (query.status) params.set("status", query.status);
     if (query.before) params.set("before", query.before);
     if (query.limit) params.set("limit", String(query.limit));
-    const qs = params.toString();
-    return req<JobsPage>(`api/jobs${qs ? `?${qs}` : ""}`);
+    return req<JobsPage>(`api/jobs?${params}`);
   },
   upload: async (file, target) => {
     const form = new FormData();
@@ -1225,7 +1250,7 @@ export const realApi: HobApi = {
   markGroupRead: (groupId) => req<void>(`api/groups/${encodeURIComponent(groupId)}/read`, { method: "POST" }),
   stopGroup: (groupId) => req<void>(`api/groups/${encodeURIComponent(groupId)}/stop`, { method: "POST" }),
   fileUrl: (path, opts) =>
-    appUrl(`api/files?path=${encodeURIComponent(path)}${opts?.inline ? "&inline=1" : ""}${opts?.truncate ? "&truncate=1" : ""}${opts?.thumb ? "&thumb=1" : ""}`),
+    appUrl(`api/files?path=${encodeURIComponent(path)}${opts?.inline ? "&inline=1" : ""}${opts?.truncate ? `&truncate=${Number(opts.truncate)}` : ""}${opts?.thumb ? "&thumb=1" : ""}`),
   fileMeta: (path) => req<FileMeta>(`api/files/meta?path=${encodeURIComponent(path)}`),
   jobFiles: (jobId, path) => req<JobFilesView>(`api/jobs/${encodeURIComponent(jobId)}/files${path ? `?path=${encodeURIComponent(path)}` : ""}`),
   push: () => req<PushView>("api/push"),
@@ -1245,9 +1270,10 @@ export const realApi: HobApi = {
       ...json({ clientId, visible, target }),
       ...(opts?.keepalive ? { keepalive: true } : {}),
     }),
-  events: ({ onEvent, onOpen, onReconnect, onDown }, clientId) => {
-    const query = clientId ? `?clientId=${encodeURIComponent(clientId)}` : "";
-    const url = wsUrl(`api/events/ws${query}`);
+  events: ({ onEvent, onOpen, onReconnect, onDown }, clientId, cursor = "") => {
+    const query = `?clientId=${encodeURIComponent(clientId ?? "")}`;
+    let epoch = "";
+    let syncTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     let wasDown = false;
     let opened = false;
@@ -1256,21 +1282,48 @@ export const realApi: HobApi = {
     let sse: EventSource | null = null;
     let useSse = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // 路上断了浏览器自己要很久才知道：看着页面时隔一会儿问一声，没有回音就重新连
+    let answered = false;
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
+    const probe = () => {
+      const ws = socket;
+      if (!ws || ws.readyState !== WebSocket.OPEN || globalThis.document?.visibilityState === "hidden") return;
+      ws.send("ping");
+      clearTimeout(probeTimer);
+      // 没答过的是不会答的旧版本服务端
+      if (answered) probeTimer = setTimeout(() => {
+        if (closed || socket !== ws || globalThis.document?.visibilityState === "hidden") return;
+        socket = null;
+        clearTimeout(syncTimer);
+        ws.close();
+        wasDown = true;
+        connect();
+      }, 5000);
+    };
+    const probing = setInterval(probe, 10_000);
 
-    const connected = () => {
+    // missed：断开这段时间漏掉的事件，服务端补来的；没有就是补不了，要整个重新拉
+    const connected = (missed?: EventSync) => {
+      clearTimeout(syncTimer);
       const first = !opened;
       opened = true;
       delay = 1000;
+      for (const event of missed?.events ?? []) onEvent(event);
       if (wasDown) {
         wasDown = false;
-        onReconnect();
+        onReconnect(missed && { jobs: missed.jobs ?? [] });
       } else if (first) onOpen?.();
     };
 
     const deliver = (data: unknown) => {
       if (typeof data !== "string") return;
       try {
-        onEvent(JSON.parse(data) as HobEvent);
+        const { seq, ...event } = JSON.parse(data) as (HobEvent | EventSync) & { seq?: number };
+        if ((event.type as string) === "pong") { answered = true; return; }
+        if (event.type === "synced") epoch = event.epoch;
+        if (seq !== undefined) cursor = `${epoch}.${seq}`;
+        if (event.type === "synced") connected(event.replayed ? event as EventSync : undefined);
+        else onEvent(event);
       } catch {
         /* 坏事件丢弃，不影响其他事件 */
       }
@@ -1311,18 +1364,24 @@ export const realApi: HobApi = {
 
     const connect = () => {
       if (closed) return;
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(wsUrl(`api/events/ws${query}&since=${cursor}`));
+      let open = false;
       socket = ws;
+      // 连上后服务端先补漏掉的，补完才算接上；服务端退回了不会补的旧版本就按没补上算
       ws.onopen = () => {
-        if (!closed && socket === ws) connected();
+        open = true;
+        syncTimer = setTimeout(() => { if (!closed && socket === ws) connected(); }, 2000);
       };
       ws.onmessage = (e) => {
-        if (!closed && socket === ws) deliver(e.data);
+        if (closed || socket !== ws) return;
+        clearTimeout(probeTimer);
+        deliver(e.data);
       };
       ws.onclose = () => {
         if (closed || socket !== ws) return;
         socket = null;
-        if (!opened) {
+        clearTimeout(syncTimer);
+        if (!opened && !open) {
           connectSse();
           return;
         }
@@ -1340,13 +1399,20 @@ export const realApi: HobApi = {
       if (useSse) connectSse();
       else connect();
     };
+    // 手机上切回来时可能正等着十几秒后的下一次重试，不等了
+    const onVisible = () => { if (document.visibilityState === "visible") { onOnline(); probe(); } };
     globalThis.addEventListener?.("online", onOnline);
+    globalThis.document?.addEventListener?.("visibilitychange", onVisible);
     connect();
 
     return () => {
       closed = true;
       clearTimeout(timer);
+      clearTimeout(syncTimer);
+      clearTimeout(probeTimer);
+      clearInterval(probing);
       globalThis.removeEventListener?.("online", onOnline);
+      globalThis.document?.removeEventListener?.("visibilitychange", onVisible);
       const current = socket;
       socket = null;
       current?.close();

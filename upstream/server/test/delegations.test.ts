@@ -104,7 +104,7 @@ describe("交回 Hob", () => {
       expect(tool).toBeDefined();
       hob.faux.setResponses([text("我来处理代理问题")]);
       const result = await tool.execute("call", { text: "检查代理", reason: "不负责代理" }) as { terminate?: boolean };
-      expect(result.terminate).toBe(true);
+      expect(result.terminate).not.toBe(true);
       const forwarded = hob.runtime.router.items("hob").items.find((item) => item.kind === "user" && item.from?.assistantId === "ops");
       expect(forwarded).toMatchObject({ text: "检查代理", from: { assistantId: "ops", name: "服务器" } });
       const id = forwarded?.kind === "user" ? forwarded.from!.delegationId : "";
@@ -139,7 +139,7 @@ describe("交回 Hob", () => {
       hob.faux.setResponses([text("写作已完成"), text("已收到")]);
       const tool = buildRouterTools(hob.runtime, "ops").find((item) => item.name === "message_assistant")!;
       const result = await tool.execute("call", { assistantId: "write", note: "按规范整理" }) as { terminate?: boolean };
-      expect(result.terminate).toBe(true);
+      expect(result.terminate).not.toBe(true);
       const delegation = hob.runtime.store.delegations().find((item) => item.from === "ops" && item.to === "write")!;
       expect(hob.runtime.router.items("ops").items).toContainEqual(expect.objectContaining({ kind: "delegation", delegationId: delegation.id }));
       expect(hob.runtime.router.items("write").items).toContainEqual(expect.objectContaining({ kind: "user", from: { assistantId: "ops", name: "服务器", delegationId: delegation.id } }));
@@ -347,7 +347,7 @@ describe("交回 Hob", () => {
     } finally { hob.close(); }
   });
 
-  it("卡片和转来消息立即落盘，工具结束本轮", async () => {
+  it("卡片和转来消息立即落盘，这一轮接着走", async () => {
     const hob = setup();
     try {
       hob.faux.setResponses([text("收到"), text("已收到")]);
@@ -355,7 +355,7 @@ describe("交回 Hob", () => {
       await hob.runtime.router.waitIdle("hob");
       const tool = buildRouterTools(hob.runtime, "hob").find((item) => item.name === "message_assistant")!;
       const result = await tool.execute("call", { assistantId: "ops", note: "检查服务器" }) as { terminate?: boolean };
-      expect(result.terminate).toBe(true);
+      expect(result.terminate).not.toBe(true);
       const delegation = hob.runtime.store.delegations()[0];
       expect(hob.runtime.router.items("hob").items).toContainEqual(expect.objectContaining({ kind: "delegation", delegationId: delegation.id }));
       expect(delegation.text).toBe("检查服务器");
@@ -765,6 +765,26 @@ describe("转交与交回结果在会话释放/未打开时的投递", () => {
       const ok = await hob.runtime.router.delegationResult("hob", "dg-reopen", "转交结果到了");
       expect(ok).toBe(true);
       expect(hob.runtime.router.items("hob").items).toContainEqual(expect.objectContaining({ kind: "assistant", text: "重开后收到事件" }));
+    } finally { hob.close(); }
+  });
+});
+
+describe("一次说了几件事", () => {
+  it("转交其中一件以后接着安排别的，最后说一句；接手的结果照常回来", async () => {
+    const hob = makeHob({}, { scriptAfterHandoff: true });
+    try {
+      hob.runtime.store.saveAssistant({ ...hob.runtime.store.assistant("hob")!, id: "ops", name: "服务器", duty: "看服务器", primary: false });
+      vi.spyOn(hob.runtime.delegations, "start").mockResolvedValue(undefined as never);
+      hob.faux.setResponses([
+        call("message_assistant", { assistantId: "ops", note: "检查磁盘" }),
+        call("update_todos", { items: [{ text: "列购物清单", status: "doing" }] }),
+        text("磁盘交给服务器去看了，购物清单我在列。"),
+      ]);
+      await hob.runtime.router.send("hob", { text: "查一下磁盘，再帮我列个购物清单" });
+      await hob.runtime.router.waitIdle("hob");
+      expect(hob.faux.state.callCount).toBe(3);
+      expect(hob.runtime.router.summary(hob.runtime.store.assistant("hob")!).todos).toEqual([{ text: "列购物清单", status: "doing" }]);
+      expect(hob.runtime.router.items("hob").items.at(-1)).toMatchObject({ kind: "assistant", text: "磁盘交给服务器去看了，购物清单我在列。" });
     } finally { hob.close(); }
   });
 });

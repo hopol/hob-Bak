@@ -98,6 +98,8 @@ describe("面板退场从当前位置开始", () => {
             const raw = getComputedStyle(el).transform;
             const tx = raw && raw !== "none" ? new DOMMatrix(raw).m41 : 0;
             frames.push({ t: performance.now() - start, tx, leaving: el.classList.contains("leaving") });
+            // 慢机器上 100ms 后动画可能已经放完：放慢进场，才一定停在半路
+            if (!el.classList.contains("leaving")) for (const animation of el.getAnimations()) animation.playbackRate = 0.3;
           }
           if (active) requestAnimationFrame(step);
         };

@@ -513,6 +513,8 @@ async function pruneOldVersions(home: string, codeRoot: string, keepVersions: Se
 }
 
 export interface UpdateMarketAppOptions {
+  /** 新版本在哪；不填就到市场来源里找。Hob 自带的应用从自己的安装目录更新 */
+  from?: { entry: Pick<SourceAppEntry, "path" | "source" | "sourceName">; manifest: AppManifest };
   confirmOverwrite?: boolean;
   values?: Record<string, unknown>;
   expectedVersion?: string;
@@ -532,7 +534,7 @@ export async function updateMarketApp(
     throw new Error("本地改动会被新版本覆盖，请确认后再更新。");
   }
 
-  const { entry, manifest } = resolveCatalogEntry(runtime.plugins.store.sources, rec.source.appId, rec.source.sourceId);
+  const { entry, manifest } = options.from ?? resolveCatalogEntry(runtime.plugins.store.sources, rec.source.appId, rec.source.sourceId);
   checkMinHobVersion(manifest);
   if (options.expectedVersion !== undefined || options.expectedSnapshot !== undefined) {
     const currentDigest = computeAppSnapshotDigest(runtime.plugins.store.sources, entry, manifest);

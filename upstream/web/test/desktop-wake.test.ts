@@ -186,4 +186,28 @@ describe("云桌面唤醒时自动展开右栏", () => {
     expect(tracker.lastWokenScreen).toBe("ep-only");
     expect(tracker.observe([], ["hob"], [], true, false, true, "a:hob", true)).toBe("restore");
   });
+
+  it("自动展开后用户收起过，这个会话不再自动展开；用户自己展开过才恢复", () => {
+    const tracker = new DesktopWakeTracker();
+    see(tracker, false);
+    expect(see(tracker, true)).toBe("expand");
+    see(tracker, true, { nowWide: true });
+    see(tracker, true, { nowWide: false });
+    see(tracker, false);
+    expect(see(tracker, true)).toBeUndefined();
+    see(tracker, true, { nowWide: true });
+    see(tracker, false);
+    expect(see(tracker, true)).toBe("expand");
+  });
+
+  it("停一下又接着用、还没收回时：不再弹一次，最后停用仍由我们收回", () => {
+    const tracker = new DesktopWakeTracker();
+    see(tracker, false);
+    expect(see(tracker, true)).toBe("expand");
+    see(tracker, true, { nowWide: true });
+    expect(see(tracker, false, { nowWide: true })).toBe("restore");
+    expect(see(tracker, false, { nowWide: true })).toBeUndefined();
+    expect(see(tracker, true, { nowWide: true })).toBeUndefined();
+    expect(see(tracker, false, { nowWide: true })).toBe("restore");
+  });
 });

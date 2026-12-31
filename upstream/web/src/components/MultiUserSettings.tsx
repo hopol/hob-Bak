@@ -1,7 +1,7 @@
 // 设置 → 多用户：主人管其他用户，定开不开放注册、给大家用什么。
 import { useEffect, useState } from "react";
 import { t } from "../../../shared/i18n.ts";
-import { SHARED_WAYS, type MemberView, type MultiUserPatch, type MultiUserView, type SharedWay } from "../../../shared/accounts.ts";
+import { SHARED_WAYS, type MemberView, type MultiUserPatch, type MultiUserView, type SharedWay, type SignInAppView } from "../../../shared/accounts.ts";
 import { BrandIcon, brandForRef } from "../brand-icons.tsx";
 import { copyText } from "../clipboard.ts";
 import { Icon, type IconName } from "../icons.tsx";
@@ -41,6 +41,7 @@ export function MultiUserSection() {
       {!view ? failed ? <ErrorState title={t("用户列表加载失败")} error={failed} onRetry={load} /> : <DelayedSkeleton kind="detail" /> : <>
         <Users view={view} run={run} search={search} setSearch={setSearch} />
         <Shared view={view} run={run} />
+        <SignInApps view={view} run={run} />
       </>}
     </>
   );
@@ -81,7 +82,7 @@ function Users({ view, run, search, setSearch }: { view: MultiUserView; run: Run
         </div>
       ) : <div className="note">{search ? t("没有匹配的用户。") : t("暂无其他用户。")}</div>}
       {total > users.length ? <div className="note">{t("仅显示前 {n} 位，共 {total} 位。可搜索名字或邮箱查找。", { n: users.length, total })}</div> : null}
-      <div className="note">{t("如需手动添加用户，可以接入支持 OIDC 的登录系统（如 Casdoor、Keycloak、Logto）统一管理。")} <a href="https://github.com/FFatTiger/hob/blob/main/deploy/server/README.md" target="_blank" rel="noreferrer">{t("查看说明")}</a></div>
+      <div className="note">{t("如需手动添加用户，可以接入支持 OIDC 的登录系统（如 Casdoor、Keycloak、Logto）统一管理。")} <a href="https://github.com/hob-bot/hob-bot/blob/main/deploy/server/README.md" target="_blank" rel="noreferrer">{t("查看说明")}</a></div>
     </Group>
     </>
   );
@@ -109,6 +110,55 @@ const WAYS: Record<SharedWay, { icon: IconName; section: SettingsSection; label:
 
 function Toggle({ on, label, disabled, onChange }: { on: boolean; label: string; disabled?: boolean; onChange: (on: boolean) => void }) {
   return <button type="button" className={`tog${on ? "" : " off"}`} role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => onChange(!on)} />;
+}
+
+const appName = (app: SignInAppView) => app.plugins.map(({ name }) => name).join(t("、")) || app.id;
+
+function SignInApps({ view, run }: { view: MultiUserView; run: Run }) {
+  const [editing, setEditing] = useState<SignInAppView[] | null>(null);
+  if (!view.signInApps.length) return null;
+  const saved = view.signInApps.filter((app) => app.clientId), rest = view.signInApps.filter((app) => !app.clientId);
+  return (
+    <Group>
+      <div className="lbl">{t("插件的登录应用")}</div>
+      <div className="hob-group mu-list">
+        {saved.map((app) => (
+          <button type="button" className="hob-row cp-row" key={app.id} onClick={() => setEditing([app])}>
+            <span className="cp-text"><strong>{appName(app)}</strong><small>{app.clientId}</small></span>
+            <Icon name="chev" size={14} />
+          </button>
+        ))}
+        {rest.length ? <button type="button" className="hob-row cp-row" onClick={() => setEditing(rest)}><Icon name="plus" size={16} /><span className="cp-text"><strong>{t("添加登录应用")}</strong></span></button> : null}
+      </div>
+      <div className="note">{t("部分插件需先在服务方登记应用才能登录。在此填写后，其他用户安装插件即可直接登录，密钥不对其他用户显示。")}</div>
+      {editing ? <SignInAppDialog apps={editing} callbackUrl={view.callbackUrl} run={run} onClose={() => setEditing(null)} /> : null}
+    </Group>
+  );
+}
+
+/** apps 只有一个是在改它，有几个是先挑一个再登记 */
+function SignInAppDialog({ apps, callbackUrl, run, onClose }: { apps: SignInAppView[]; callbackUrl: string; run: Run; onClose: () => void }) {
+  const [app, setApp] = useState(apps[0]!), [off, setOff] = useState(app.plugins.filter((plugin) => !plugin.on).map(({ id }) => id));
+  const [clientId, setClientId] = useState(app.clientId ?? ""), [clientSecret, setClientSecret] = useState("");
+  const [copied, setCopied] = useState(false), [busy, setBusy] = useState(false);
+  const on = app.plugins.filter(({ id }) => !off.includes(id)).map(({ id }) => id);
+  const act = (work: () => Promise<MultiUserView>) => { setBusy(true); void run(work).then((done) => { setBusy(false); if (done) onClose(); }); };
+  const submit = () => act(() => api.saveSignInApp(app.id, { clientId: clientId.trim(), ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}), ...(off.length ? { plugins: on } : {}) }));
+  return (
+    <DialogShell label={t("登录应用")} title={app.clientId ? appName(app) : t("添加登录应用")} onClose={onClose} onSubmit={(e) => { e.preventDefault(); submit(); }}
+      actions={<>{app.clientId ? <button type="button" className="hob-btn hob-btn-danger" disabled={busy} onClick={() => act(() => api.deleteSignInApp(app.id))}>{t("删除")}</button> : null}<span className="sp" /><button type="button" className="hob-btn" onClick={onClose}>{t("取消")}</button><button type="submit" className="hob-btn hob-btn-primary" disabled={busy || !clientId.trim() || (app.plugins.length > 0 && !on.length)}>{t("保存")}</button></>}>
+      {app.clientId ? null : <label className="lbl">{t("服务")}<select className="field" value={app.id} onChange={(e) => { setApp(apps.find(({ id }) => id === e.target.value)!); setOff([]); }}>{apps.map((one) => <option key={one.id} value={one.id}>{appName(one)}</option>)}</select></label>}
+      <div className="lbl">{t("回调地址")}
+        <div className="ctl"><div className="field mu-link"><input readOnly value={callbackUrl} aria-label={t("回调地址")} onFocus={(e) => e.currentTarget.select()} /></div><button type="button" className="hob-btn" onClick={() => void copyText(callbackUrl).then(setCopied)}>{copied ? t("已复制") : t("复制")}</button></div>
+        <div className="note">{t("在服务方的开发者页面登记应用时填写。")}</div>
+      </div>
+      <label className="lbl">{t("应用编号（Client ID）")}<input className="field" required autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} /></label>
+      <label className="lbl">{t("应用密钥（Client Secret）")}<input className="field" type="password" autoComplete="new-password" placeholder={app.hasSecret ? t("已填，留空不改") : undefined} value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} /></label>
+      {app.plugins.length > 1 ? <div className="lbl">{t("用于")}
+        <div className="hob-group">{app.plugins.map(({ id, name }) => <div className="hob-row dev" key={id}><span className="n">{name}</span><span className="sp" /><Toggle on={on.includes(id)} label={name} onChange={(next) => setOff(next ? off.filter((one) => one !== id) : [...off, id])} /></div>)}</div>
+      </div> : null}
+    </DialogShell>
+  );
 }
 
 function Shared({ view, run }: { view: MultiUserView; run: Run }) {

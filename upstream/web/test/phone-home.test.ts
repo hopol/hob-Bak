@@ -1,6 +1,6 @@
-// 350：手机底部标签栏（首页、对话、动态、应用、我）和手机首页。
+// 350：手机底部标签栏（首页、对话、发现、应用、我）和手机首页。
 // 演示模式（?mock=1&scene=s1）下点真页面：标签切得过去、切走再回来位置还在、三格数字滚到对应区段、
-// 推荐胶囊发给对应助手、等你处理的卡能直接答。
+// 灵感最多三条、等你处理的卡能直接答。
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,13 +54,13 @@ async function openTab(label: string): Promise<void> {
 }
 
 describe("手机底部标签栏", () => {
-  it("五个标签：首页、对话、动态、应用、我，每个都切得过去", async () => {
+  it("五个标签：首页、对话、发现、应用、我，每个都切得过去", async () => {
     await openHome();
-    expect(await page.locator(".mtab-label").allInnerTexts()).toEqual(["首页", "对话", "动态", "应用", "我"]);
+    expect(await page.locator(".mtab-label").allInnerTexts()).toEqual(["首页", "对话", "发现", "应用", "我"]);
     const pages = [
       ["首页", ".mtabpage.mhome main.ph"],
       ["对话", ".mtabpage:not([hidden]) .mlist"],
-      ["动态", ".feedpage"],
+      ["发现", ".feedpage"],
       ["应用", ".mtabpage.mapps .setpage.apps-page"],
       ["我", ".mme .setitem"],
     ] as const;
@@ -101,16 +101,13 @@ describe("手机底部标签栏", () => {
     }
   }, TIMEOUT);
 
-  it("点推荐胶囊：发给那颗胶囊对应的助手，并进它的对话", async () => {
+  it("等你处理排在「发现」前面；「发现」最多三张，点了灵感就开始，打开那个助手的对话", async () => {
     await openHome();
-    const pill = page.locator('.ph-sug .sg[data-assistant="page"]').first();
-    const text = (await pill.innerText()).trim();
-    expect(text.length).toBeGreaterThan(0);
-    await pill.click();
+    await page.waitForSelector("main.ph .home-disc [data-feed-preview]");
+    expect(await page.locator("main.ph > section").evaluateAll((els) => els.slice(0, 3).map((el) => (el as HTMLElement).dataset.part))).toEqual(["asks", "ideas", "live"]);
+    expect(await page.locator("main.ph .disc-row").count()).toBe(3);
+    await page.locator("main.ph [data-idea]").nth(1).click();
     await page.waitForSelector(".mpane.chat .mmsgs");
-    expect((await page.locator(".mpane.chat .ccap-nm").innerText()).trim()).toBe("写作");
-    // 演示对话里有时间更晚的旧消息排在后面，所以只看这条有没有发进来
-    await expect.poll(() => page.locator(".mpane.chat .hov.right .u-text").allInnerTexts(), { timeout: 10_000 }).toContain(text);
   }, TIMEOUT);
 
   it("等你处理的卡能直接答，答完这张就不在首页了", async () => {
@@ -137,9 +134,9 @@ describe("手机底部标签栏", () => {
 
   it("闲时手机首页首屏可继续上次并自然露出动态：不改未读角标，点击动态跳动态页并定位", async () => {
     await openHome("home-idle");
-    await page.waitForSelector("main.ph .hs-feed-card");
+    await page.waitForSelector("main.ph [data-feed-preview]");
     expect(await page.locator("main.ph .hs-resume-row").count()).toBe(3);
-    expect(await page.locator("main.ph .hs-feed-card").count()).toBe(2);
+    expect(await page.locator("main.ph [data-feed-preview]").count()).toBe(2);
     const homeText = await page.locator("main.ph").innerText();
     expect(homeText).toContain("整理季度复盘提纲");
     expect(homeText).toContain("周末扩容方案");
@@ -149,54 +146,40 @@ describe("手机底部标签栏", () => {
     expect(homeText).not.toContain("读书方法论");
     expect(homeText).not.toContain("山里白天 18 度");
 
-    // 底部动态角标保持未读数，不被首页预览清掉
-    const badgeBefore = (await page.locator(".mtab", { hasText: "动态" }).locator(".tab-count").innerText()).trim();
+    // 底部「发现」角标保持未读数，不被首页预览清掉
+    const badgeBefore = (await page.locator(".mtab", { hasText: "发现" }).locator(".tab-count").innerText()).trim();
     expect(Number(badgeBefore)).toBeGreaterThan(0);
 
     // 3 条继续上次与第 1 条动态预览卡都在 390×844 首屏底栏之上完整可见
     const fits = await page.evaluate(() => {
       const tab = document.querySelector(".mtabs")?.getBoundingClientRect();
       const rows = [...document.querySelectorAll("main.ph .hs-resume-row")].map((el) => el.getBoundingClientRect());
-      const firstFeed = document.querySelector("main.ph .hs-feed-card")?.getBoundingClientRect();
+      const firstFeed = document.querySelector("main.ph [data-feed-preview]")?.getBoundingClientRect();
       return Boolean(tab && rows.length === 3 && firstFeed && firstFeed.bottom <= tab.top);
     });
     expect(fits).toBe(true);
 
-    // 点动态预览切到动态标签页并定位到对应完整卡片
-    await page.locator('main.ph .hs-feed-card[data-feed-preview="feed-fish"]').click();
+    // 点动态预览切到「发现」并定位到对应完整卡片
+    await page.locator('main.ph [data-feed-preview="feed-fish"]').click();
     await page.waitForSelector('.mtabpage.mfeed:not([hidden]) .feed-card[data-feed-id="feed-fish"]');
-    expect(await page.locator(".mtab.on .mtab-label").innerText()).toBe("动态");
+    expect(await page.locator(".mtab.on .mtab-label").innerText()).toBe("发现");
 
-    // 回到首页点已完成任务直达任务结果页
+    // 回到首页点已完成任务进它的对话，停在任务卡上，不开详情
     await openTab("首页");
     await page.waitForSelector("main.ph .hs-resume-row");
     await page.locator("main.ph .hs-resume-row", { hasText: "整理季度复盘提纲" }).click();
-    await page.waitForSelector(".jd");
-    expect(await page.locator(".jd").innerText()).toContain("整理季度复盘提纲");
+    await page.waitForSelector('.mpane.chat [data-item-id="idle-report-card"]');
+    expect(await page.locator(".jd").count()).toBe(0);
   }, TIMEOUT);
 
-  it("完全无历史时手机首页展示上手建议，点选只预填不发送且不覆盖已有草稿", async () => {
+  it("还没说过话时手机首页只摆三件事，点一下就进对话并发出", async () => {
     await openHome("home-empty");
     await page.waitForSelector("main.ph .hs-starter");
-    expect(await page.locator("main.ph .hs-starter").count()).toBe(4);
-    expect(await page.locator("main.ph .ph-sug").count()).toBe(0);
-    expect(await page.locator("main.ph .hs-tiles").count()).toBe(0);
-    expect(await page.locator("main.ph").innerText()).not.toContain("今天暂无待办事项");
-
+    expect(await page.locator("main.ph .hs-starter").count()).toBe(3);
+    expect(await page.locator("main.ph :is(.hs-tiles, .home-disc)").count()).toBe(0);
     const prompt = (await page.locator("main.ph .hs-starter .hs-starter-p").first().innerText()).trim();
     await page.locator("main.ph .hs-starter").first().click();
-    await page.waitForSelector(".mpane.chat .mcomp textarea");
-    await expect.poll(() => page.locator(".mpane.chat .mcomp textarea").inputValue()).toBe(prompt);
-    // 未自动发送
-    expect(await page.locator(".mpane.chat .hov.right").count()).toBe(0);
-
-    // 改写草稿后回到首页点另一条，绝不覆盖草稿
-    await page.locator(".mpane.chat .mcomp textarea").fill("保留我的手机草稿");
-    await page.locator(".chead.mobile .chead-btn.left").click();
-    await openTab("首页");
-    await page.waitForSelector("main.ph .hs-starter");
-    await page.locator("main.ph .hs-starter").nth(1).click();
-    await page.waitForSelector(".mpane.chat .mcomp textarea");
-    await expect.poll(() => page.locator(".mpane.chat .mcomp textarea").inputValue()).toBe("保留我的手机草稿");
+    await page.waitForSelector(".mpane.chat .hov.right");
+    expect(await page.locator(".mpane.chat .hov.right").first().innerText()).toContain(prompt);
   }, TIMEOUT);
 });

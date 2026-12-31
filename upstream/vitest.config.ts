@@ -3,6 +3,8 @@ import { configDefaults, defineConfig } from "vitest/config";
 // 使用 vi.mock / vi.stubEnv / vi.stubGlobal / vi.resetModules / vi.useFakeTimers、
 // 改写 process.env 或全局状态的服务端测试留在隔离组，其余服务端测试共享模块图。
 const ISOLATED_SERVER_TESTS = [
+  "server/test/computer-tools.test.ts",
+  "server/test/plugin-api-host.test.ts",
   "server/test/browser-tool.test.ts",
   "server/test/desktop-place.test.ts",
   "server/test/live-activity.test.ts",
@@ -15,10 +17,13 @@ const ISOLATED_SERVER_TESTS = [
   "server/test/cards-plugin.test.ts",
   "server/test/channels-sandbox.test.ts",
   "server/test/claude-bridge.test.ts",
+  "server/test/cli-acp-turn.test.ts",
+  "server/test/cli-login.test.ts",
   "server/test/computers.test.ts",
   "server/test/default-plugins.test.ts",
   "server/test/desktop-agent-glow.test.ts",
   "server/test/desktop.test.ts",
+  "server/test/local-browser.test.ts",
   "server/test/events-ws.test.ts",
   "server/test/sandbox-desktop.test.ts",
   "server/test/egress-fake-address.test.ts",
@@ -28,6 +33,7 @@ const ISOLATED_SERVER_TESTS = [
   "server/test/feed-diversity.test.ts",
   "server/test/feed-watch-service.test.ts",
   "server/test/feed.test.ts",
+  "server/test/ideas.test.ts",
   "server/test/fill-login-e2e.test.ts",
   "server/test/gateway.test.ts",
   "server/test/hosted/*.test.ts",
@@ -78,6 +84,8 @@ const ISOLATED_SERVER_TESTS = [
 export default defineConfig({
   test: {
     root: ".",
+    // 本机装了浏览器时，别的测试不该多出一个云桌面；测它的那份自己打开
+    env: { HOB_LOCAL_BROWSER: "off" },
     testTimeout: 30_000,
     hookTimeout: 30_000,
     // expect.poll 默认只等 1 秒，机器一忙就会误报
@@ -102,6 +110,7 @@ export default defineConfig({
           include: [
             ...ISOLATED_SERVER_TESTS,
             "web/test/**/*.test.ts",
+            "web/test/**/*.test.tsx",
             "web/src/**/*.test.ts",
             "web/src/**/*.test.tsx",
           ],

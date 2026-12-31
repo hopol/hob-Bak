@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { pluginConfig, providerDeclarations, resolvePluginMcp, validatePluginValues } from "../src/plugin-config.ts";
+import { currentLocale, setLocale } from "../../shared/i18n.ts";
+import { fieldTexts, pluginConfig, providerDeclarations, resolvePluginMcp, validatePluginValues } from "../src/plugin-config.ts";
 
 describe("plugin configuration", () => {
   it("validates the bundled plugin manifests and MCP templates", () => {
@@ -72,5 +73,16 @@ describe("plugin configuration", () => {
     expect(validatePluginValues(config, Object.create({ FLAG: true }))).toEqual(["FLAG"]);
     expect(() => validatePluginValues(config, { FLAG: false, N: 3 })).toThrow(/N/);
     expect(() => validatePluginValues(config, { FLAG: false, CHOICE: ["c"] })).toThrow(/CHOICE/);
+  });
+
+  it("配置项的文字按界面语言取，没写的用原来的", () => {
+    const manifest = { extensions: { "com.hob.plugins": { fields: { KEY: { title: { en: "API key" }, description: { en: "From **Settings**", zh: "" } }, BAD: "x" } } } };
+    const before = currentLocale();
+    try {
+      setLocale("en");
+      expect(fieldTexts(manifest, "KEY")).toEqual({ title: "API key", description: "From **Settings**" });
+      setLocale("zh-CN");
+      for (const key of ["KEY", "BAD", "OTHER"]) expect(fieldTexts(manifest, key)).toEqual({});
+    } finally { setLocale(before); }
   });
 });

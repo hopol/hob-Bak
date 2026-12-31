@@ -1,4 +1,4 @@
-import { currentLocale, t } from "../../../shared/i18n.ts";
+import { currentLocale, sendName, t } from "../../../shared/i18n.ts";
 import { newerPluginVersion } from "../../../shared/plugin-version.ts";
 import type { PluginCatalogView, PluginProviderSpec, PluginServiceStatus, PluginServiceView, PluginUpdate, PluginView } from "../../../shared/types.ts";
 import type { IconName } from "../icons.tsx";
@@ -12,7 +12,7 @@ export function pluginDescription(manifest: Record<string, unknown>, id: string)
 }
 
 export function categoryName(slug: string): string {
-  return ({ providers: t("供应商"), communication: t("沟通"), productivity: t("效率"), development: t("开发工具"), data: t("数据"), search: t("搜索"), design: t("设计"), media: t("媒体"), finance: t("财务"), home: t("家居"), other: t("其他") } as Record<string, string>)[slug] ?? slug;
+  return ({ providers: t("供应商"), communication: t("沟通"), productivity: t("效率"), development: t("开发工具"), data: t("数据"), search: t("搜索"), design: t("设计"), media: t("媒体"), social: t("社交"), reading: t("阅读与笔记"), health: t("运动与健康"), finance: t("财务"), travel: t("出行"), maps: t("天气与地图"), shopping: t("购物"), home: t("家居"), other: t("其他") } as Record<string, string>)[slug] ?? slug;
 }
 
 /** 这个服务能不能点「登录」。自己填的远程地址不会写明要登录，连一次被拒了才知道 */
@@ -175,6 +175,12 @@ export function pluginServiceStatusOf(item: PluginView): PluginServiceStatus | u
 /** 只能免登录启用的供应商（如公共免费模型）：没有账号可言，界面不出账号组，状态写「已启用」。 */
 export function keylessOnly(providers: { methods: { keyless?: boolean; hasPrompts?: boolean }[] }[]): boolean {
   return providers.length > 0 && providers.every((p) => p.methods.length > 0 && p.methods.every((m) => m.keyless && !m.hasPrompts));
+}
+
+/** 密码库同时只用一个：启用它以前告诉用户哪一个会停用。没有别的开着，或者用户同意了，返回 true */
+export function confirmVaultSwitch(name: string, id: string, plugins: readonly PluginView[] = []): boolean {
+  const other = plugins.find((item) => item.vault && item.plugin.enabled && item.plugin.id !== id);
+  return !other || window.confirm(t("启用{name}后，{other}会停用，已保存的登录会保留。", { name: sendName(name, true), other: other.plugin.id === "vault" ? t("自带密码库") : sendName(pluginName(other.manifest, other.plugin.id)).trimStart() }));
 }
 
 export function pluginOverallStatus(item: PluginView): PluginBadgeStatus | null {

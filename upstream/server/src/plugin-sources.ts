@@ -4,6 +4,8 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, r
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { getMimeType } from "hono/utils/mime";
+import { t } from "../../shared/i18n.ts";
+import type { CommunityView } from "../../shared/types.ts";
 import { userDb } from "./db.ts";
 import { APP_ID_RE, parseAppManifest, resolveSafeAppPath, type AppManifest } from "./app-manifest.ts";
 import { avatarSeriesDeclarations, pluginConfig, providerDeclarations } from "./plugin-config.ts";
@@ -16,7 +18,7 @@ import { readZip } from "./zip.ts";
 
 export const OFFICIAL_SOURCE = "official";
 export const OFFICIAL_SOURCE_URL = "https://hob-bot.com/market/index.json";
-export const OFFICIAL_FALLBACK_GIT_URL = "https://github.com/FFatTiger/hob-plugins";
+export const OFFICIAL_FALLBACK_GIT_URL = "https://github.com/hob-bot/hob-plugins";
 /** 官方市场索引的验签公钥（Ed25519，SPKI）。两把都认：第二把备用，哪天第一把要换，已经装出去的版本照样能读。 */
 export const OFFICIAL_MARKET_KEYS: readonly string[] = [
   "MCowBQYDK2VwAyEAjKQDJhAjGdK/9cyzk/qk1I+At4Dj1moggjHrGsewXlI=",
@@ -34,12 +36,25 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const exec = promisify(execFile);
 type Obj = Record<string, unknown>;
 const object = (value: unknown): value is Obj => value !== null && typeof value === "object" && !Array.isArray(value);
+/** 索引里的插件。`more` 是 2.0.1 和更早的版本读不懂的那些，它们只认 `plugins`；两边都有的用 `more` 里的 */
+function indexedPlugins(index: Obj): unknown[] {
+  const more = Array.isArray(index.more) ? index.more : [], ids = new Set(more.map((item) => object(item) ? item.id : undefined));
+  return [...(Array.isArray(index.plugins) ? index.plugins : []).filter((item) => !object(item) || !ids.has(item.id)), ...more];
+}
 const json = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
 const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+/** 插件清单的 `requires` 里能写的：要 Hob 会这些才用得了，不认识的就是比这一版新。`client-metadata` 是用公开的应用说明登录 */
+const ABILITIES = new Set<unknown>(["client-metadata"]);
+/** 社区投稿的条目由谁提供 */
+function communityOf(item: unknown): { community?: CommunityView } {
+  const from = object(item) ? item.community : undefined;
+  if (!object(from) || typeof from.publisher !== "string") return {};
+  return { community: { publisher: from.publisher, ...(from.verified === true ? { verified: true } : {}), ...(typeof from.contact === "string" ? { contact: from.contact } : {}) } };
+}
 
 export interface PluginSource { id: string; url: string; name: string; subtitle?: string; updatedAt?: string; error?: string }
-export interface SourceEntry { id: string; version: string; manifest: Obj; source: string; sourceName: string; sourceSubtitle?: string; path: string; hasProviders?: boolean; error?: string }
-export interface SourceAppEntry { id: string; version: string; manifest: AppManifest; source: string; sourceName: string; sourceSubtitle?: string; path: string; error?: string }
+export interface SourceEntry { id: string; version: string; manifest: Obj; source: string; sourceName: string; sourceSubtitle?: string; path: string; hasProviders?: boolean; community?: CommunityView; error?: string }
+export interface SourceAppEntry { id: string; version: string; manifest: AppManifest; source: string; sourceName: string; sourceSubtitle?: string; path: string; community?: CommunityView; error?: string }
 
 interface SourceCacheMeta {
   format?: number;
@@ -278,8 +293,8 @@ async function cloneGit(ctx: PullContext, gitUrl: string, temp: string): Promise
   rmSync(join(temp, ".git"), { recursive: true, force: true });
   checkTree(temp);
   const index = json(join(temp, "index.json"));
-  if (!object(index) || !Array.isArray(index.plugins) || (index.apps !== undefined && !Array.isArray(index.apps))) throw new Error("插件源索引无效");
-  for (const item of [...index.plugins, ...(Array.isArray(index.apps) ? index.apps : [])]) if (object(item) && item.path !== undefined) safePath(item.path);
+  if (!object(index) || !Array.isArray(index.plugins) || (index.more !== undefined && !Array.isArray(index.more)) || (index.apps !== undefined && !Array.isArray(index.apps))) throw new Error("插件源索引无效");
+  for (const item of [...indexedPlugins(index), ...(Array.isArray(index.apps) ? index.apps : [])]) if (object(item) && item.path !== undefined) safePath(item.path);
 }
 
 async function downloadFormat1(
@@ -326,13 +341,13 @@ async function downloadFormat1(
   };
 
   // 图标各是一个小文件，一起取：两百个一个个取，第一次打开市场要等上半分钟。取不到的留给下面按条处理
-  const icons = [...index.plugins as unknown[], ...(Array.isArray(index.apps) ? index.apps : [])].map((item) => object(item) ? item.icon : undefined);
+  const icons = [...indexedPlugins(index), ...(Array.isArray(index.apps) ? index.apps : [])].map((item) => object(item) ? item.icon : undefined);
   const queue = [...new Set(icons)];
   await Promise.all(Array.from({ length: 8 }, async () => { while (queue.length) await obtainIcon(queue.pop()).catch(() => {}); }));
 
   // 从索引写好每个插件的 plugin.json / mcp.json 和图标，刷新阶段不下载插件包
   const livePackageHashes = new Set<string>();
-  for (const item of index.plugins as unknown[]) {
+  for (const item of indexedPlugins(index)) {
     if (!object(item) || typeof item.id !== "string" || !ID.test(item.id)) continue;
     if (typeof item.sha256 === "string" && SHA256_RE.test(item.sha256)) livePackageHashes.add(item.sha256.toLowerCase());
     if (!object(item.manifest)) continue;
@@ -473,7 +488,7 @@ async function downloadLegacyJson(ctx: PullContext, address: string, temp: strin
       }
     }
   };
-  await downloadEntries(Array.isArray(index.plugins) ? index.plugins : [], ["plugin.json", "mcp.json"], ["mcp.json", "plugin.json"], "plugin.json", (manifest) => {
+  await downloadEntries(indexedPlugins(index), ["plugin.json", "mcp.json"], ["mcp.json", "plugin.json"], "plugin.json", (manifest) => {
     const extensions = object(manifest) ? manifest.extensions : undefined;
     const hob = object(extensions) ? extensions["com.hob.plugins"] : undefined;
     return object(hob) && typeof hob.icon === "string" ? [hob.icon] : [];
@@ -548,7 +563,7 @@ async function pullSource(ctx: PullContext): Promise<{ subtitle?: string; update
         const index: unknown = JSON.parse(res.bytes.toString("utf8"));
         if (!object(index)) throw new Error("插件源索引无效");
         const format = validateFormat(index);
-        if (!Array.isArray(index.plugins) || (index.apps !== undefined && !Array.isArray(index.apps))) {
+        if (!Array.isArray(index.plugins) || (index.more !== undefined && !Array.isArray(index.more)) || (index.apps !== undefined && !Array.isArray(index.apps))) {
           throw new Error("插件源索引无效");
         }
         meta = format === 1
@@ -590,6 +605,9 @@ async function pullSource(ctx: PullContext): Promise<{ subtitle?: string; update
   }
 }
 
+/** Node 会一直留着被中止的 AbortSignal.any 信号和它的原因。在方法里新建错误的话，调用栈带着整个实例，停掉的用户就回收不了。 */
+const STOPPING = new Error("Hob 正在停止");
+
 /**
  * 官方插件市场共享缓存（多人服务器上整台机器共用一份索引、图标和插件包，不按用户各拉一份也不进沙箱）。
  */
@@ -611,7 +629,8 @@ export class OfficialMarketCache {
     options: Pick<PluginSourcesOptions, "officialKeys" | "fallbackUrl" | "fetchImpl"> = {},
   ) {
     this.officialKeys = options.officialKeys;
-    this.fallbackUrl = options.fallbackUrl ?? OFFICIAL_FALLBACK_GIT_URL;
+    // 换了市场地址的，连不上时不退回我们的仓库：那不是他要的市场
+    this.fallbackUrl = options.fallbackUrl ?? (officialUrl === OFFICIAL_SOURCE_URL ? OFFICIAL_FALLBACK_GIT_URL : "");
     this.customFetch = options.fetchImpl;
   }
 
@@ -716,7 +735,7 @@ export class OfficialMarketCache {
   }
 
   async close(): Promise<void> {
-    this.stopped.abort(new Error("Hob 正在停止"));
+    this.stopped.abort(STOPPING);
     await Promise.allSettled([
       ...(this.pending ? [this.pending] : []),
       ...this.packagePending.values(),
@@ -734,7 +753,7 @@ async function ensureFormat1PluginPackage(options: {
   pendingMap: Map<string, Promise<string>>;
 }): Promise<string> {
   const { id, index, root, baseUrl, fetchFn, signal, pendingMap } = options;
-  const plugins = Array.isArray(index.plugins) ? index.plugins : [];
+  const plugins = indexedPlugins(index);
   const item = plugins.find((entry) => object(entry) && entry.id === id);
   if (!object(item)) throw new Error(`插件源没有插件 ${id}`);
   if (!object(item.manifest)) throw new Error(`插件 ${id} 索引缺少清单`);
@@ -951,7 +970,7 @@ export class PluginSources {
   /** 停掉这个用户时调：只停他自己的源并解绑共享官方源监听；多人服务器上不会替大家把共享拉取停掉。 */
   async close(): Promise<void> {
     this.official.listeners.delete(this.onOfficialChanged);
-    this.stopped.abort(new Error("Hob 正在停止"));
+    this.stopped.abort(STOPPING);
     if (this.ownsOfficial) await this.official.close();
     await Promise.allSettled([...this.pending.values(), ...this.packagePending.values()]);
   }
@@ -1030,7 +1049,7 @@ export class PluginSources {
     if (!existsSync(indexPath)) return entry.path;
     const index = json(indexPath);
     if (!object(index) || index.format !== SUPPORTED_FORMAT) return entry.path;
-    const plugins = Array.isArray(index.plugins) ? index.plugins : [];
+    const plugins = indexedPlugins(index);
     const item = plugins.find((p) => object(p) && p.id === id);
     if (!object(item) || !object(item.manifest)) throw new Error(`插件源没有插件 ${id}`);
     const { sha256 } = validateMarketPackageSpec(item);
@@ -1047,9 +1066,9 @@ export class PluginSources {
       const root = this.dir(source.id);
       if (!existsSync(join(root, "index.json"))) continue;
       const index = json(join(root, "index.json"));
-      if (!object(index) || !Array.isArray(index.plugins)) throw new Error(`插件源「${source.name}」索引无效`);
+      if (!object(index) || !Array.isArray(index.plugins) || (index.more !== undefined && !Array.isArray(index.more))) throw new Error(`插件源「${source.name}」索引无效`);
       const format1 = index.format === SUPPORTED_FORMAT;
-      for (const item of index.plugins) {
+      for (const item of indexedPlugins(index)) {
         const id = object(item) && typeof item.id === "string" ? item.id : "";
         try {
           if (!ID.test(id)) throw new Error("插件 id 无效");
@@ -1071,8 +1090,10 @@ export class PluginSources {
               : (() => { throw new Error("缺少 mcp.json"); })();
           if (!object(manifest) || typeof manifest.version !== "string" || !manifest.version) throw new Error("插件清单缺少版本");
           pluginConfig(manifest, mcp);
-          entries.push({ id, version: manifest.version, manifest, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: dir, ...(providers.length > 0 ? { hasProviders: true } : {}) });
-        } catch (error) { entries.push({ id, version: "", manifest: {}, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: "", error: failureReason(error) }); }
+          const { extensions } = manifest, hob = object(extensions) ? extensions["com.hob.plugins"] : undefined;
+          if (object(hob) && Array.isArray(hob.requires) && hob.requires.some((need) => !ABILITIES.has(need))) throw new Error(t("需要更新 Hob 后才能使用"));
+          entries.push({ id, version: manifest.version, manifest, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: dir, ...(providers.length > 0 ? { hasProviders: true } : {}), ...communityOf(item) });
+        } catch (error) { entries.push({ id, version: "", manifest: {}, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: "", ...communityOf(item), error: failureReason(error) }); }
       }
     }
     return entries;
@@ -1099,9 +1120,9 @@ export class PluginSources {
           const raw = json(join(dir, "app.json"));
           const manifest = parseAppManifest(raw, dir);
           if (manifest.id !== id) throw new Error(`应用清单的 id（${manifest.id}）与索引 id（${id}）不一致`);
-          entries.push({ id, version: manifest.version, manifest, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: dir });
+          entries.push({ id, version: manifest.version, manifest, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: dir, ...communityOf(item) });
         } catch (error) {
-          entries.push({ id, version: "", manifest: {} as AppManifest, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: "", error: failureReason(error) });
+          entries.push({ id, version: "", manifest: {} as AppManifest, source: source.id, sourceName: source.name, ...(source.subtitle ? { sourceSubtitle: source.subtitle } : {}), path: "", ...communityOf(item), error: failureReason(error) });
         }
       }
     }

@@ -320,6 +320,15 @@ if [ "$(id -u)" -eq 0 ]; then
     chown -h hob:hob /shared 2>/dev/null || true
   fi
 
+  # 透传进来的显卡归宿主机的 render 组，组号每台机器不同；--init-groups 只认 /etc/group，把 hob 加进去才用得上
+  for node in /dev/dri/renderD*; do
+    [ -c "$node" ] || continue
+    gid="$(stat -c %g "$node")"
+    [ "$gid" -ne 0 ] || continue
+    getent group "$gid" >/dev/null || groupadd -g "$gid" "hob-render-$gid"
+    usermod -aG "$(getent group "$gid" | cut -d: -f1)" hob
+  done
+
   export HOME="$DATA_DIR/home"
   export USER=hob
   export LOGNAME=hob

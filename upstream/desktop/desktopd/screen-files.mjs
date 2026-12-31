@@ -628,7 +628,7 @@ export async function uploadScreenFile(dataDir, screenId, relPath, readable, { c
 
   const tmpName = `.hob-up-${crypto.randomBytes(8).toString("hex")}.tmp`;
   const tmpPath = path.join(parentDir, tmpName);
-  const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
+  const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
 
   let fh = null;
   let renamed = false;
@@ -765,7 +765,7 @@ export async function openScreenFileForDownload(dataDir, screenId, relPath) {
     throw new ScreenFileError(400, "not_a_file", "目标不是普通文件");
   }
 
-  const openFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0);
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
   let fh;
   try {
     fh = await fs.promises.open(resolved.targetPath, openFlags);
@@ -897,7 +897,7 @@ export function gcOrphanEphemeralFiles(dataDir, { orphanMs, now = Date.now(), sk
   return removed;
 }
 
-export function alignChromiumPreferences(userDir, screenFiles, { proxyEnabled = false } = {}) {
+export function alignChromiumPreferences(userDir, screenFiles, { proxyEnabled = false, extra } = {}) {
   const defaultDir = path.join(userDir, "Default");
   let dirStat = lstatOrNull(defaultDir);
   if (!dirStat) {
@@ -971,7 +971,7 @@ export function alignChromiumPreferences(userDir, screenFiles, { proxyEnabled = 
   }
 
   const tmp = `${prefsFile}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify(extra ? extra(merged) : merged, null, 2) + "\n", { mode: 0o600 });
   fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, prefsFile);
   return { updated: true, prefsFile };

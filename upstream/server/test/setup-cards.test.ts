@@ -47,6 +47,17 @@ describe("用户自己运行命令", () => {
     expect(told).toHaveLength(1);
   });
 
+  it("只接入 24 小时的：卡上写明，重新获取还是 24 小时，接好了告诉助手", async () => {
+    await use("connect_computer", { computers: [{ name: "a", system: "unix" }], run_by: "user", temporary: true });
+    expect(JSON.stringify(cards()[0]!.card)).toContain("24 小时后自动断开。");
+    await press(cards()[0]!, "renew");
+    expect(cards()[0]!.setup).toMatchObject({ temporary: true });
+    const { id } = pair(cards()[0]!.setup!.unix.both, "a")!;
+    expect(hob.runtime.computers.list()[0]!.expiresAt).toBeTruthy();
+    comesOnline(id);
+    expect(told[0]).toContain("只接入 24 小时");
+  });
+
   it("重新获取后旧命令作废；取消后新命令也作废", async () => {
     await use("connect_computer", { computers: [{ name: "a", system: "unix" }], run_by: "user" });
     const first = cards()[0]!.setup!.unix.both;
@@ -116,6 +127,15 @@ describe("改设置", () => {
     expect(hob.runtime.computers.list()[0]).toMatchObject({ name: "画图机", assistants: ["hob"] });
     expect((await use("update_settings", { area: "computers", changes: { id, assistants: ["nobody"] } })).text).toContain("nobody");
     expect((await use("update_settings", { area: "computers", changes: { id: "nope", name: "x" } })).text).toContain(id);
+  });
+
+  it("看设置能看到每台电脑上的编程助手开没开启；开关不在这里改", async () => {
+    join("studio");
+    const shown = (await use("show_settings", { area: "computers" })).text;
+    expect(shown).toMatch(/"Claude Code":\s*"没有开启"/);
+    expect(shown).toContain("由用户本人定");
+    expect((await use("update_settings", { area: "computers", changes: { id: "studio", agents: { claude: "full" } } })).text).not.toContain("已立即生效");
+    expect(hob.runtime.computers.allowedAgents("studio")).toEqual({});
   });
 
   it("移除要用户在卡上确认，确认前那台还在", async () => {

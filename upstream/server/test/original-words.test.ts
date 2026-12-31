@@ -49,7 +49,7 @@ describe("交接只使用助手写的说明", () => {
       hob.runtime.store.saveAssistant({ ...base, id: "ops", name: "服务器", primary: false });
       const delegation = vi.spyOn(hob.runtime.delegations, "start").mockResolvedValue({ id: "dg-test" } as never);
       const result = await toolOf(hob, "message_assistant").execute("c", { assistantId: "ops", note: "检查服务状态，失败时写清原因。", files: ["/check.txt"] });
-      expect(result.terminate).toBe(true);
+      expect(result.terminate).not.toBe(true);
       expect(delegation).toHaveBeenCalledWith("hob", "ops", "检查服务状态，失败时写清原因。", ["/check.txt"], undefined);
     } finally { hob.close(); }
   });
@@ -61,7 +61,7 @@ describe("交接只使用助手写的说明", () => {
       hob.runtime.store.saveAssistant({ ...base, id: "ops", name: "服务器", primary: false });
       const group = hob.runtime.groups.create({ name: "协作", purpose: "处理资料", ownerId: "hob", members: ["hob", "ops"] });
       const result = await toolOf(hob, "message_group").execute("c", { groupId: group.id, title: "清理资料", note: "只处理重复文件，保留原始目录。", files: ["/index.txt"] });
-      expect(result.terminate).toBe(true);
+      expect(result.terminate).not.toBe(true);
       const topic = hob.runtime.groups.topicsOf(group.id)[0]!;
       const first = hob.runtime.store.groupItems(topic.id).find((item) => item.kind === "user");
       expect(first).toMatchObject({ text: "只处理重复文件，保留原始目录。", files: ["/index.txt"], forwardedFrom: { assistantId: "hob" } });

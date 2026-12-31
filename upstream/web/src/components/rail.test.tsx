@@ -1,4 +1,4 @@
-// 电脑最左边的竖栏：首页 / 动态 / 应用在上，「我」在最底下。
+// 电脑最左边的竖栏：首页 / 发现 / 应用在上，「我」在最底下。
 // 首页这一栏里就是对话：右边是首页或是某个对话，都算在「首页」上；动态是整页，应用也是。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
   sel: null as string | null,
   gsel: null as string | null,
   feed: [],
+  apps: [],
   update: null,
   pluginUpdates: [],
   stars: [],
@@ -44,10 +45,10 @@ function selected(html: string): string[] {
 }
 
 describe("电脑竖栏", () => {
-  it("首页、动态、应用、收藏、知识库、插件在上，设置在最底下，没有单独的「对话」", () => {
+  it("首页、发现、应用、收藏、知识库、插件在上，设置在最底下，没有单独的「对话」", () => {
     state.page = "main";
     const html = renderToStaticMarkup(<Rail />);
-    expect([...html.matchAll(/class="rail-t">([^<]+)<\/span>/g)].map((match) => match[1])).toEqual(["首页", "动态", "应用", "收藏", "知识库", "插件", "设置"]);
+    expect([...html.matchAll(/class="rail-t">([^<]+)<\/span>/g)].map((match) => match[1])).toEqual(["首页", "发现", "应用", "收藏", "知识库", "插件", "设置"]);
     expect(html).not.toContain("rail-chats");
     expect(html).not.toContain("rail-me");
     expect(html).toContain("side-home");

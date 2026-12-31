@@ -11,7 +11,8 @@ import { appUrl } from "../base-url.ts";
 import { prefersReducedMotion } from "../motion.ts";
 import { fmtWhen } from "../util.ts";
 import { canHost, hasAccount } from "../account.ts";
-import { addCustomPlugin, addPluginSource, cancelAppUpload, clearPluginInstallProgress, deletePluginSource, installLocalApp, refreshPluginSources, closePlugins, installMarketApp, installPlugin, updatePlugin, loadPluginCatalog, loadPlugins, openApp, openPlugins, uploadPluginZip, useApp, MOCK, type PluginPage } from "../store.ts";
+import { MarketExtra } from "../hosted.tsx";
+import { addCustomPlugin, addPluginSource, cancelAppUpload, clearPluginInstallProgress, deletePluginSource, installLocalApp, refreshPluginSources, closePlugins, installMarketApp, installPlugin, updatePlugin, loadPluginCatalog, loadCatalogPlugin, loadPlugins, openApp, openPlugins, uploadPluginZip, useApp, MOCK, type PluginPage } from "../store.ts";
 import type { AppUploadPreview } from "../../../shared/types.ts";
 import { DialogShell } from "./DialogShell.tsx";
 import { EmptyState, FilterEmpty } from "./EmptyState.tsx";
@@ -20,7 +21,7 @@ import { PluginDetail } from "./PluginDetail.tsx";
 import { AppMarketCard, AppMarketDetail, PluginInstallView, PluginPreInstallDetail, type CatalogPluginItem } from "./PluginMarketViews.tsx";
 import { Select } from "./Select.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
-import { categoryName, hasProviderContribution, hobExtension, isUnofficialPlugin, needsOwnMachine, pluginDescription, pluginName, pluginOverallStatus, pluginPublisher, pluginSummaryText, pluginUpdateVersion, type PluginBadgeStatus } from "./plugin-meta.ts";
+import { categoryName, confirmVaultSwitch, hasProviderContribution, hobExtension, isUnofficialPlugin, needsOwnMachine, pluginDescription, pluginName, pluginOverallStatus, pluginPublisher, pluginSummaryText, pluginUpdateVersion, type PluginBadgeStatus } from "./plugin-meta.ts";
 import { MARKET_PAGE_SIZE, filterMarket, pluginCategories } from "./plugin-market.ts";
 import "./plugins.css";
 
@@ -182,10 +183,10 @@ export function PluginRow({
 
 function PluginCard({ item, sourceLabel, update, onOpen, onInstall, onUpdate }: { item: CatalogPluginItem; sourceLabel?: string; update: boolean; onOpen?: () => void; onInstall: () => void; onUpdate: () => void }) {
   const name = pluginName(item.manifest, item.id);
-  const publisher = pluginPublisher(item.manifest);
+  const publisher = item.community?.publisher || pluginPublisher(item.manifest);
   const meta = [publisher, sourceLabel].filter(Boolean).join(" · ");
   const categories = pluginCategories(item.manifest, item.hasProviders).map(categoryName).join(" · ");
-  const unofficial = isUnofficialPlugin(item.manifest, item.hasProviders);
+  const unofficial = isUnofficialPlugin(item.manifest, item.hasProviders) || Boolean(item.community);
   const away = hasAccount(useApp().me) && needsOwnMachine(item.manifest, item.hasProviders);
   const button = (label: string, onClick: () => void) => <button type="button" className="hob-btn plugin-install" onClick={onClick}>{label}</button>;
   const head = (
@@ -270,7 +271,7 @@ export function SourceDialog({ sources, refresh, onClose }: { sources: NonNullab
       </div>
     </div>}
     <input className="field plugin-source-input" placeholder={t("仓库地址或索引 JSON 地址")} value={url} onChange={event => { setUrl(event.target.value); setError(""); }} />
-    <div className="plugin-note">{t("fork 官方仓库 FFatTiger/hob-plugins 就能建自己的源。")}</div>
+    <div className="plugin-note">{t("fork 官方仓库 hob-bot/hob-plugins 就能建自己的源。")}</div>
     {error && <div className="badline" role="alert">{error}</div>}
   </DialogShell>;
 }
@@ -357,6 +358,7 @@ export function Plugins({ narrow, leaving }: { narrow: boolean; leaving: boolean
     }
   }, [catalog, sourceFilter]);
   const startInstall = async (item: CatalogPluginItem) => {
+    if (item.vault && !confirmVaultSwitch(pluginName(item.manifest, item.id), item.id, view?.plugins)) return;
     const providerPlugin = hasProviderContribution(item.manifest, item.hasProviders);
     if (providerPlugin) {
       clearPluginInstallProgress(item.id);
@@ -385,8 +387,43 @@ export function Plugins({ narrow, leaving }: { narrow: boolean; leaving: boolean
       setInstallBusy(false);
     }
   };
+  // 列表里没有介绍、风险说明和要填的配置，点开一个再取
+  useEffect(() => {
+    if (!marketDetail?.lean) return;
+    let live = true;
+    const { lean: _lean, ...listed } = marketDetail;
+    void loadCatalogPlugin(marketDetail.id, marketDetail.source)
+      .catch((e) => { if (live) setError(e instanceof Error ? e.message : String(e)); return listed; })
+      .then((full) => { if (live) setMarketDetail(full); });
+    return () => { live = false; };
+  }, [marketDetail]);
   const installed = sortInstalled(view?.plugins ?? []);
   const catalogPlugins = (catalog?.plugins ?? []).filter((item) => !isBuiltinVault(item.id, item.source));
+  const installedPluginMatch = Boolean(s.pluginId && view?.plugins.some((item) => item.plugin.id === s.pluginId));
+  const marketPluginMatch = s.pluginId && !installedPluginMatch
+    ? (catalogPlugins.find((item) => item.id === s.pluginId && item.source === "official" && !item.installed && !item.error)
+      ?? catalogPlugins.find((item) => item.id === s.pluginId && !item.installed && !item.error)
+      ?? null)
+    : null;
+  const catalogRefreshingEmpty = Boolean(catalog?.sources?.some((source) => source.refreshing) && catalogPlugins.length === 0);
+  const waitingForPluginLink = Boolean(
+    s.pluginId
+    && !installedPluginMatch
+    && (loading || (!view && !viewError) || (!catalog && !catalogError) || catalogRefreshingEmpty || marketPluginMatch),
+  );
+  useEffect(() => {
+    if (!s.pluginId) return;
+    if (installedPluginMatch) {
+      setMarketDetail(null);
+      setMarketAppDetail(null);
+      return;
+    }
+    if (!marketPluginMatch) return;
+    setError("");
+    setMarketAppDetail(null);
+    setMarketDetail(marketPluginMatch);
+    openPlugins(null, "market");
+  }, [s.pluginId, installedPluginMatch, marketPluginMatch]);
   const available = catalogPlugins.filter(item => !item.installed && !item.error);
   const sources = catalog?.sources ?? [];
   const installedMarketCount = catalogPlugins.filter((item) => item.installed).length + (catalog?.apps ?? []).filter((item) => item.installedAssistants.length > 0).length;
@@ -492,7 +529,7 @@ export function Plugins({ narrow, leaving }: { narrow: boolean; leaving: boolean
     }
   };
   const check = <button className="hob-icon-btn" title={t("检查更新")} aria-label={t("检查更新")} disabled={checking} onClick={() => { setChecking(true); run(() => refreshPluginSources().finally(() => setChecking(false))); }}><Icon name={checking ? "spin" : "retry"} size={18} className={checking ? "spin" : undefined} /></button>;
-  const plus = <span className="plugin-head-actions">{check}{canHost(s.me) ? <button className="hob-icon-btn" title={t("添加插件源")} aria-label={t("添加插件源")} onClick={() => setSourceDialog(true)}><Icon name="plus" size={18} /></button> : null}</span>;
+  const plus = <span className="plugin-head-actions"><MarketExtra tab={typeFilter} />{check}{canHost(s.me) ? <button className="hob-icon-btn" title={t("添加插件源")} aria-label={t("添加插件源")} onClick={() => setSourceDialog(true)}><Icon name="plus" size={18} /></button> : null}</span>;
   const zipInput = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const uploadZip = async (file: File | undefined) => {
@@ -729,7 +766,7 @@ export function Plugins({ narrow, leaving }: { narrow: boolean; leaving: boolean
   return <main className={`setpage plugins${narrow ? " narrow" : ""}${leaving ? " leaving" : ""}`}>
     {narrow ? <div className="sethead"><button className="hob-icon-btn" title={inSubView ? t("返回插件") : t("返回 Hob")} aria-label={inSubView ? t("返回插件") : t("返回 Hob")} onClick={() => installing ? (clearPluginInstallProgress(installing.item.id), setInstalling(null)) : marketAppDetail ? setMarketAppDetail(null) : marketDetail ? setMarketDetail(null) : uploadApp ? cancelUploadApp() : s.pluginId ? openPlugins() : closePlugins()}><Icon name="left" size={17} /></button><span className="t">{t("插件")}</span>{!inSubView && (s.pluginPage === "market" ? plus : s.pluginPage === "installed" ? <button className="hob-icon-btn" title={t("添加自定义 MCP")} aria-label={t("添加自定义 MCP")} onClick={() => openPlugins(null, "new")}><Icon name="plus" size={18} /></button> : null)}</div> : null}
     {(!narrow || !inSubView) ? <PluginNav narrow={narrow} page={s.pluginPage} pluginId={s.pluginId} view={view} catalog={catalog} marketCount={marketTabCount} pluginUpdates={s.pluginUpdates} onSelectMarket={() => { setMarketDetail(null); setMarketAppDetail(null); setUploadApp(null); if (installing) { clearPluginInstallProgress(installing.item.id); setInstalling(null); } }} /> : null}
-    <section ref={mainRef} className="setmain plugin-main">{s.pluginId ? <PluginDetail id={s.pluginId} /> : installing ? <PluginInstallView item={installing.item} progress={s.pluginInstall[installing.item.id]} host={view?.providerHost} done={installing.done} error={installing.error} onBack={() => { clearPluginInstallProgress(installing.item.id); setInstalling(null); }} onOpenPlugin={() => { const id = installing.item.id; clearPluginInstallProgress(id); setInstalling(null); openPlugins(id); }} onRetry={() => void startInstall(installing.item)} /> : uploadItem && uploadApp ? <AppMarketDetail item={uploadItem} sourceLabel={t("本地文件")} assistants={s.assistants} busy={uploadBusy} error={error || undefined} iconUrl={uploadApp.manifest.icon ? appUrl(`api/apps/staging/${encodeURIComponent(uploadApp.id)}/icon`) : undefined} onBack={cancelUploadApp} backLabel={t("取消")} onInstall={(opts) => void installUploadApp(opts)} /> : marketAppDetail ? <AppMarketDetail item={marketAppDetail} sourceLabel={sourceName({ id: marketAppDetail.source, name: marketAppDetail.sourceName })} assistants={s.assistants} busy={installBusy} error={error} onBack={() => setMarketAppDetail(null)} onInstall={(opts) => void startInstallApp(marketAppDetail, opts)} /> : marketDetail ? <PluginPreInstallDetail item={marketDetail} sourceLabel={sourceName({ id: marketDetail.source ?? "", name: marketDetail.sourceName ?? "" })} sourceSubtitle={marketDetail.sourceSubtitle} error={error} busy={installBusy} onBack={() => setMarketDetail(null)} onInstall={() => void startInstall(marketDetail)} /> : <div className="plugin-content">{landing}</div>}</section>
+    <section ref={mainRef} className="setmain plugin-main">{waitingForPluginLink ? <div className="plugin-content"><DelayedSkeleton kind="detail" /></div> : s.pluginId ? <PluginDetail id={s.pluginId} /> : installing ? <PluginInstallView item={installing.item} progress={s.pluginInstall[installing.item.id]} host={view?.providerHost} done={installing.done} error={installing.error} onBack={() => { clearPluginInstallProgress(installing.item.id); setInstalling(null); }} onOpenPlugin={() => { const id = installing.item.id; clearPluginInstallProgress(id); setInstalling(null); openPlugins(id); }} onRetry={() => void startInstall(installing.item)} /> : uploadItem && uploadApp ? <AppMarketDetail item={uploadItem} sourceLabel={t("本地文件")} assistants={s.assistants} busy={uploadBusy} error={error || undefined} iconUrl={uploadApp.manifest.icon ? appUrl(`api/apps/staging/${encodeURIComponent(uploadApp.id)}/icon`) : undefined} onBack={cancelUploadApp} backLabel={t("取消")} onInstall={(opts) => void installUploadApp(opts)} /> : marketAppDetail ? <AppMarketDetail item={marketAppDetail} sourceLabel={sourceName({ id: marketAppDetail.source, name: marketAppDetail.sourceName })} assistants={s.assistants} busy={installBusy} error={error} onBack={() => setMarketAppDetail(null)} onInstall={(opts) => void startInstallApp(marketAppDetail, opts)} /> : marketDetail?.lean ? <div className="plugin-content"><DelayedSkeleton kind="detail" /></div>: marketDetail ? <PluginPreInstallDetail item={marketDetail} sourceLabel={sourceName({ id: marketDetail.source ?? "", name: marketDetail.sourceName ?? "" })} sourceSubtitle={marketDetail.sourceSubtitle} error={error} busy={installBusy} onBack={() => setMarketDetail(null)} onInstall={() => void startInstall(marketDetail)} /> : <div className="plugin-content">{landing}</div>}</section>
     {sourceDialog && <SourceDialog sources={sources} refresh={refresh} onClose={() => setSourceDialog(false)} />}
   </main>;
 }

@@ -1,3 +1,4 @@
+import { plainText } from "../../../shared/plain-text.ts";
 import { t } from "../../../shared/i18n.ts";
 import type { FeedWatchItem, FeedWatchView } from "../../../shared/types.ts";
 import {
@@ -16,9 +17,9 @@ import { DelayedSkeleton } from "./Skeleton.tsx";
 const EMPTY_UNWATCHED: UnwatchedFeedEntry[] = [];
 const EMPTY_ORDER: Record<string, string[]> = {};
 
+/** 查询失败不告诉用户：原始报错留在 item.error 里，换来源由助手去做。 */
 function watchStatusText(item: FeedWatchItem): string {
   if (item.paused) return t("已暂停 · 两次不感兴趣");
-  if (item.error) return `${watchErrorText(item.error)}${item.failedAt ? ` · ${fmtWhen(item.failedAt)}` : ""}`;
   if (item.foundAt) return t("最近查到新内容：{time}", { time: fmtWhen(item.foundAt) });
   if (item.checkedAt) return t("尚未查到新内容");
   return t("尚未查询");
@@ -64,16 +65,6 @@ function mergeWatchRows(
   return rows;
 }
 
-const TRANSIENT_WATCH_ERROR =
-  /\b(ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|ECONNRESET|UND_ERR_SOCKET|EPIPE|ENOTFOUND|EAI_AGAIN|EAI_NONAME|EAI_FAIL)\b|TimeoutError|AbortError|请求超时|Request timed out|timed?\s*out|没有响应|did not respond|socket hang up|other side closed|connection reset|getaddrinfo/i;
-
-/** 给用户看的关注项失败说明（原始报错留在 item.error 里给助手看）。 */
-export function watchErrorText(error: string): string {
-  if (TRANSIENT_WATCH_ERROR.test(error)) return t("无法连接，可能是网络暂时不稳定，下次将重试");
-  if (/\b404\b/.test(error)) return t("地址不存在，可能填写有误或已删除，可在对话中要求助手修改");
-  return t("查询失败：{error}", { error });
-}
-
 function kindText(kind: FeedWatchItem["kind"]): string {
   if (kind === "github") return t("GitHub 仓库");
   if (kind === "rss") return t("RSS");
@@ -95,10 +86,8 @@ function WatchItemRow({
       <span className={`watch-kind kind-${item.kind}`}>{kindText(item.kind)}</span>
       <div className="watch-main">
         <div className="watch-target">{item.target}</div>
-        <div className="watch-why">{item.why}</div>
-        <div className={`watch-status${!item.paused && item.error ? " watch-status-error" : ""}`}>
-          {watchStatusText(item)}
-        </div>
+        <div className="watch-why">{plainText(item.why)}</div>
+        <div className="watch-status">{watchStatusText(item)}</div>
       </div>
       <div className="watch-unwatch">
         {item.paused && <button type="button" className="hob-btn hob-btn-sm" onClick={() => void resumeWatchFeed(assistantId, item.id)}>{t("恢复关注")}</button>}
@@ -129,7 +118,7 @@ function UnwatchedItemRow({
       <span className={`watch-kind kind-${item.kind}`}>{kindText(item.kind)}</span>
       <div className="watch-main">
         <div className="watch-target">{item.target}</div>
-        <div className="watch-why">{item.why}</div>
+        <div className="watch-why">{plainText(item.why)}</div>
         <div className="watch-status">
           {t("已取消关注 · {status}", { status: watchStatusText(item) })}
         </div>

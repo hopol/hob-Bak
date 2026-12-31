@@ -125,7 +125,7 @@ describe("任务依赖（after）", () => {
       await hob.runtime.jobs.waitIdle();
 
       const planned = await tool.execute("call", { title: "再写总结", note: "按文件数写一句总结", after: [a.id] }) as { content: { text: string }[] };
-      expect(planned.content[0].text).toMatch(/^任务「再写总结」（t-\w+）已排上，等「先查目录」做完就开始。$/);
+      expect(planned.content[0].text).toMatch(/^任务「再写总结」已排上，等「先查目录」做完就开始。\njobId：t-\w+$/);
       expect(hob.runtime.store.jobs().find((job) => job.title === "再写总结")?.after).toEqual([a.id]);
       await hob.runtime.jobs.waitIdle();
 

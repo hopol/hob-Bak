@@ -1,24 +1,24 @@
-// 「动态」一整页：每条卡片底下常驻「聊聊」「收藏」「不感兴趣」；不感兴趣的收成一行「已减少这类推荐 · 撤销」；收藏过的写「已收藏」。
+// 「动态」一整页：「聊聊」「收藏」「不感兴趣」收在每条右上角的「…」；不感兴趣的收成一行「已减少这类推荐 · 撤销」；收藏过的带一颗星。
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AssistantSummary } from "../../../shared/types.ts";
+import type { AssistantSummary, Idea } from "../../../shared/types.ts";
 import type { FeedPost } from "../api.ts";
 
-const actions = vi.hoisted(() => ({ chatFeed: vi.fn(), reactFeed: vi.fn(), seenFeed: vi.fn(), starFeed: vi.fn(), unwatchFeed: vi.fn(), openFeed: vi.fn(), clearFeedFocus: vi.fn(), openApps: vi.fn(), openApp: vi.fn(), getKnowledgeEntry: vi.fn(), openEmbeddedImage: vi.fn(), openFilePreview: vi.fn(), setNotice: vi.fn() }));
-const feed = vi.hoisted(() => ({ posts: [] as FeedPost[] }));
+const actions = vi.hoisted(() => ({ chatFeed: vi.fn(), reactFeed: vi.fn(), seenFeed: vi.fn(), starFeed: vi.fn(), chatIdea: vi.fn(), dismissIdea: vi.fn(), startIdea: vi.fn(), openFeedWatch: vi.fn(), unwatchFeed: vi.fn(), openFeed: vi.fn(), clearFeedFocus: vi.fn(), jumpToItem: vi.fn(), photoUrl: (path: string) => path, fileUrl: (path: string) => path, openApps: vi.fn(), openApp: vi.fn(), getKnowledgeEntry: vi.fn(), openEmbeddedImage: vi.fn(), openFilePreview: vi.fn(), setNotice: vi.fn() }));
+const feed = vi.hoisted(() => ({ posts: [] as FeedPost[], ideas: [] as Idea[] }));
 
 vi.mock("../store.ts", () => ({
-  useApp: () => ({ assistants: [{ id: "hob", name: "Hob", sprite: "hob" }] as AssistantSummary[], feed: feed.posts, feedLoaded: true, feedError: null, feedFocusId: null }),
+  useApp: () => ({ assistants: [{ id: "hob", name: "Hob", sprite: "hob" }] as AssistantSummary[], feed: feed.posts, feedLoaded: true, feedError: null, feedFocusId: null, ideas: feed.ideas }),
   ...actions,
 }));
 vi.mock("../sprites.tsx", () => ({ Avatar: () => <span className="avatar" /> }));
 vi.mock("./Chat.tsx", () => ({ examples: () => [], sendName: (name: string) => name }));
-vi.mock("./HomeSections.tsx", () => ({ openJobRow: vi.fn() }));
+// 「…」里有哪几项直接摊开来看，点开菜单由 touch-hover 在浏览器里测
+vi.mock("./CardMore.tsx", () => ({ CardMore: ({ items }: { items: { label: string }[] }) => <span className="card-more">{items.map((item) => item.label).join(" ")}</span>, onCard: () => () => undefined }));
 vi.mock("./Panel.tsx", () => ({ activityParts: () => ["", ""] }));
 
 import type { AppSummary } from "../../../shared/types.ts";
-import { HomeSuggest } from "./Home.tsx";
 import { Apps, FeedPage, FeedRow, isFeedTextLong } from "./HomeBoard.tsx";
 
 const at = "2026-11-27T01:30:00.000Z";
@@ -38,17 +38,32 @@ describe("动态一整页", () => {
     feed.posts = [{ id: "f-done", kind: "done", jobId: "t-guide", assistantId: "hob", at, text: "整理了观测条件对比。" }];
     const html = renderToStaticMarkup(<FeedPage />);
     expect(html).toContain("替你做了");
-    expect(html).toContain("查看任务和产出");
-    expect(html).toContain("#/chat/hob/job/t-guide");
+    expect(html).toContain("在对话中查看");
+    expect(html).toContain('href="#/chat/hob"');
     expect(html).toContain("有用");
     expect(html).toContain("不再执行此类事项");
     expect(html).not.toContain("不感兴趣");
     feed.posts = [{ ...feed.posts[0], reaction: "stop" }];
     expect(renderToStaticMarkup(<FeedPage />)).toContain("已反馈：不再执行此类事项");
   });
-  it("每张卡片底下有三个动作；不感兴趣的收成一行，可以撤销", () => {
+  it("有回到对话的结果：列出文件、换成「去对话」，不再给任务入口；旧的照旧", () => {
+    feed.posts = [{ id: "f-new", kind: "done", jobId: "t-guide", itemId: "i-told", files: [{ path: "/srv/out/行李清单.md", name: "行李清单.md", meta: "两页" }, { path: "/srv/out/路线.png", name: "路线.png" }], assistantId: "hob", at, text: "清单整理好了。" }];
+    const html = renderToStaticMarkup(<FeedPage />);
+    expect(html).toContain("去对话");
+    expect(html).not.toContain("聊聊");
+    expect(html).not.toContain("在对话中查看");
+    expect(html).toContain("filecard");
+    expect(html).toContain("行李清单.md");
+    expect(html).toContain("imgcard");
+    feed.posts = [{ id: "f-old", kind: "done", jobId: "t-guide", assistantId: "hob", at, text: "整理行李清单" }];
+    const old = renderToStaticMarkup(<FeedPage />);
+    expect(old).toContain("在对话中查看");
+    expect(old).toContain("聊聊");
+    expect(old).not.toContain("去对话");
+  });
+  it("每张卡片右上角收着三个动作；不感兴趣的收成一行，可以撤销", () => {
     const html = renderFeed();
-    expect(html).toContain("hf-foot");
+    expect(html).toContain("card-more");
     expect(html).toContain("聊聊");
     expect(html).toContain("收藏");
     expect(html).toContain("不感兴趣");
@@ -57,9 +72,10 @@ describe("动态一整页", () => {
     expect(html).not.toContain("这条已经标了不感兴趣。");
   });
 
-  it("收藏过的写「已收藏」；没看过的带未读点", () => {
+  it("收藏过的带一颗星、「…」里换成取消收藏；没看过的带未读点", () => {
     const html = renderFeed();
-    expect(html).toContain("已收藏");
+    expect(html).toContain("hf-starred");
+    expect(html).toContain("取消收藏");
     expect(html).toContain("未查看");
   });
 
@@ -71,6 +87,15 @@ describe("动态一整页", () => {
     expect(html).toContain("<br>");
     expect(html).toContain("<ul>");
     expect(html).toContain("<li>列表一</li>");
+  });
+
+  it("灵感在动态上面；一条都没有就不出现", () => {
+    feed.ideas = [{ id: "i-1", assistantId: "hob", at, text: "周末理一遍书架？", action: "来吧", say: "来吧。", why: "你提过两次。" }];
+    const html = renderFeed();
+    expect(html).toContain("<h1>发现</h1>");
+    expect(html.indexOf("周末理一遍书架？")).toBeLessThan(html.indexOf("周末的路线更新了。"));
+    feed.ideas = [];
+    expect(renderFeed()).not.toContain("灵感");
   });
 
   it("没有动态时说实话，不用空卡片占位，不显示副标题说明句", () => {
@@ -318,23 +343,6 @@ describe("动态正文展开/收起交互", () => {
     await act(async () => {
       root.unmount();
     });
-  });
-});
-
-describe("首页推荐胶囊", () => {
-  const assistants = [{ id: "hob", name: "Hob", sprite: "hob" }, { id: "page", name: "写作", sprite: "page" }] as AssistantSummary[];
-
-  it("一颗小头像加一句话，记着这句话发给哪个助手", () => {
-    const html = renderToStaticMarkup(<HomeSuggest items={[{ assistantId: "page", text: "提纲先给我看" }]} assistants={assistants} onSend={() => {}} />);
-    expect(html).toContain("home-sug");
-    expect(html).toContain("提纲先给我看");
-    expect(html).toContain("title=\"写作\"");
-    expect(html).toContain("data-assistant=\"page\"");
-    expect(html).toContain("avatar");
-  });
-
-  it("没有推荐时整行不出现", () => {
-    expect(renderToStaticMarkup(<HomeSuggest items={[]} assistants={assistants} onSend={() => {}} />)).toBe("");
   });
 });
 

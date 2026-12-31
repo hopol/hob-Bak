@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readSecrets } from "./secrets.ts";
-import { pluginOAuthLoggedIn, pluginOAuthNeedsRelogin, pluginOAuthProvider, type PluginOAuthConfig } from "./plugin-oauth.ts";
+import { pluginOAuthLoggedIn, pluginOAuthNeedsRelogin, pluginOAuthProvider, type OAuthTarget, type PluginOAuthConfig } from "./plugin-oauth.ts";
 import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import { JSON_RPC_ERROR_CODES, McpAbortError, McpAuthRequiredError, McpClient, McpError, McpHttpError, McpTimeoutError, PipeTransport, StdioTransport, StreamableHttpTransport, limitMcpContent, normalizeMcpInputSchema, toLlmContent, validateMcpServerConfig, type CallToolResult, type McpServerConfigResult, type Tool } from "@earendil-works/pi-mcp";
 import type { Card, CardActionRequest, CardActionResult } from "../../shared/cards.ts";
@@ -24,6 +24,7 @@ import { memoryRegistry, type MemoryRegistry } from "./memory/registry.ts";
 import { runInSandbox, sandboxFor } from "./sandbox/index.ts";
 import { scrubSubprocessEnv } from "./subprocess-env.ts";
 import { createBuiltinVaultTransport } from "./vault-mcp.ts";
+import { createApiTransport, readApi } from "./plugin-api.ts";
 
 export type PluginConnectionStatus = "pending_config" | "connecting" | "idle" | "connected" | "needs_login" | "needs_relogin" | "error";
 export interface PluginServiceState { pluginId: string; name: string; status: PluginConnectionStatus; missing?: string[]; error?: string; tools: Tool[]; toolErrors?: { name: string; reason: string }[]; oauth?: { declared: boolean; loggedIn: boolean }; login?: { roles: PluginLoginRole[]; status?: PluginToolLoginStatus } }
@@ -140,6 +141,8 @@ type Connection = {
   requestTimeoutMs?: number;
   stopped: boolean;
   hadCredentials?: boolean;
+  /** 只有数据的服务这次调用没拿到令牌：工具只回了一句报错，这里记着是登录的事 */
+  authError?: unknown;
   /** 并发时临时多开、专门跑一次调用的连接，闲下来就关掉 */
   spare: boolean;
 };
@@ -165,6 +168,9 @@ export const PLUGIN_SPARE_IDLE_MS = 60 * 1000;
 export const PLUGIN_START_TIMEOUT_MS = 120 * 1000;
 type Transport = StdioTransport | PipeTransport | StreamableHttpTransport;
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+/** 只有数据的服务：mcp.json 里写 api，指向插件里的一份 JSON */
+type DataService = { api: string; oauth?: PluginOAuthConfig; headers?: Record<string, string>; query?: Record<string, string>; basic?: { username: string; password: string } };
+const isDataService = (raw: unknown): raw is DataService => isObject(raw) && typeof raw.api === "string";
 const LOGIN_ROLES = new Set<PluginLoginRole>(["status", "start", "poll", "logout"]);
 
 function loginToolsIn(tools: Tool[]): Partial<Record<PluginLoginRole, Tool>> {
@@ -366,9 +372,29 @@ export class PluginHost {
   supportsPasskeys(pluginId: string): boolean {
     return (["list", "secret", "save"] as PluginCredentialRole[]).every((role) => this.providersForPlugin(pluginId, role).some((provider) => provider.passkeys));
   }
+  /** 装之前就看得出是密码库的：自带的、Bitwarden，或者清单里写了 credentials: true */
+  static offersVault(id: string, manifest: unknown): boolean {
+    const ext = isObject(manifest) && isObject(manifest.extensions) ? manifest.extensions["com.hob.plugins"] : undefined;
+    return id === "vault" || id === "bitwarden" || (isObject(ext) && ext.credentials === true);
+  }
+  isVault(id: string): boolean {
+    const plugin = this.store.list().find((item) => item.id === id);
+    return Boolean(plugin && this.isKnownCredentialPlugin(plugin));
+  }
+  /** 这个助手在用的密码库的名字，没连上的也算 */
+  vaultName(assistantId: string): string | undefined {
+    const plugin = this.store.list().find((item) => item.enabled && (!item.assistants || item.assistants.includes(assistantId)) && this.isKnownCredentialPlugin(item));
+    return plugin && this.displayName(plugin.id);
+  }
+  /** 密码库同时只用一个：启用一个，别的就停用；外接的停用或卸载了，换回自带的 */
+  async keepOneVault(id: string, enabled: boolean): Promise<void> {
+    if (!this.isVault(id)) return;
+    const others = this.store.list().filter((item) => item.id !== id && this.isKnownCredentialPlugin(item));
+    const next = enabled ? others.filter((item) => item.enabled) : others.some((item) => item.enabled) ? [] : others.filter((item) => item.id === "vault");
+    for (const item of next) { this.store.patch(item.id, { enabled: !enabled }); await this.reload(item.id); }
+  }
   private isKnownCredentialPlugin(plugin: InstalledPlugin): boolean {
     if (this.knownCredentialPlugins.has(plugin.id)) return true;
-    if (plugin.id === "vault" || plugin.id === "bitwarden") return true;
     if (plugin.fillTotp !== undefined || plugin.usePasskeys !== undefined) return true;
     for (const service of this.services.values()) {
       if (service.pluginId !== plugin.id) continue;
@@ -377,12 +403,9 @@ export class PluginHost {
         return true;
       }
     }
-    try {
-      const { manifest } = this.store.files(plugin.id);
-      const ext = isObject(manifest.extensions) ? manifest.extensions["com.hob.plugins"] : undefined;
-      if (isObject(ext) && ext.credentials === true) return true;
-    } catch { /* manifest 不可读时忽略 */ }
-    return false;
+    let manifest: unknown;
+    try { manifest = this.store.files(plugin.id).manifest; } catch { /* manifest 不可读时忽略 */ }
+    return PluginHost.offersVault(plugin.id, manifest);
   }
   private capabilitiesForPlugin(pluginId: string): CredentialProviderCapabilities {
     return {
@@ -826,7 +849,7 @@ export class PluginHost {
     if (!plugin.enabled) return;
     let files: ReturnType<PluginStore["files"]>;
     let values: ReturnType<PluginStore["values"]> = {};
-    try { files = this.store.files(id); values = plugin.profiles ? {} : this.store.values(id); }
+    try { files = this.store.files(id); values = plugin.profiles ? {} : this.store.filled(id); }
     catch (error) {
       const reason = this.redact(id, error instanceof Error ? error.message : String(error));
       this.services.set(this.key(id, id), this.createService(id, id, { pluginId: id, name: id, status: "error", error: reason, tools: [] }));
@@ -840,7 +863,7 @@ export class PluginHost {
       ? (profileValues!.length ? [] : plugin.profiles.length ? [...new Set(plugin.profiles.flatMap(profile => this.store.profileMissing(id, profile.id)))] : Object.entries(config).filter(([, field]) => field.required).map(([key]) => key))
       : validatePluginValues(config, values);
     if (missing.length) {
-      for (const [name, entry] of Object.entries(mcp.mcpServers)) this.services.set(this.key(id, name), this.createService(id, name, { pluginId: id, name, status: "pending_config", missing, tools: [], ...(isObject(entry) && typeof entry.url === "string" ? { oauth: { declared: isObject(entry.oauth), loggedIn: false } } : {}) }, entry));
+      for (const [name, entry] of Object.entries(mcp.mcpServers)) this.services.set(this.key(id, name), this.createService(id, name, { pluginId: id, name, status: "pending_config", missing, tools: [], ...(isObject(entry) && (typeof entry.url === "string" || (isDataService(entry) && entry.oauth)) ? { oauth: { declared: isObject(entry.oauth), loggedIn: false } } : {}) }, entry));
       return;
     }
     try {
@@ -890,14 +913,16 @@ export class PluginHost {
     // 记不下来只是下次启动要多连一次，不算插件的错
     try { mkdirSync(dirname(this.toolsFile()), { recursive: true }); writeFileSync(this.toolsFile(), JSON.stringify(all)); } catch (error) { console.error("没有记下插件的工具", error); }
   }
-  oauthTarget(id: string, service: string): { home: string; id: string; service: string; url: string; config: PluginOAuthConfig } {
+  oauthTarget(id: string, service: string): OAuthTarget {
     const { mcp, config } = this.store.files(id);
-    const values = this.store.values(id);
+    const values = this.store.filled(id);
     const resolved = resolvePluginMcp(mcp, config, values, this.paths(id));
     const server = isObject(resolved.mcpServers) ? resolved.mcpServers[service] : undefined;
-    if (!isObject(server) || typeof server.url !== "string") throw new Error(`插件服务 ${id}/${service} 不是远程服务`);
-    const oauth = isObject(server.oauth) ? server.oauth as PluginOAuthConfig : {};
-    return { home: this.store.home, id, service, url: server.url, config: oauth };
+    const oauth = isObject(server) && isObject(server.oauth) ? server.oauth as PluginOAuthConfig : {};
+    // 没有 MCP 地址的，这份登录按换令牌的地址认
+    const url = isDataService(server) ? oauth.tokenUrl : isObject(server) ? server.url : undefined;
+    if (typeof url !== "string") throw new Error(`插件服务 ${id}/${service} 不用登录`);
+    return { home: this.store.home, id, service, url, config: oauth };
   }
   /** 服务下新开一条连接；非多开的那条就是主连接（连接状态、重试、闲置停止都归它）。 */
   private addConn(service: Service, spare: boolean): Connection {
@@ -918,6 +943,12 @@ export class PluginHost {
     connection.idle = undefined;
     if (connection.retry) clearTimeout(connection.retry);
     connection.retry = undefined;
+  }
+  /** 这次调用不再占用连接：停用插件时可能正等着它，不论调用成没成都要告诉那边。 */
+  private freeConn(connection: Connection): void {
+    connection.busy = false;
+    for (const resolve of connection.onIdle ?? []) resolve();
+    connection.onIdle?.clear();
   }
   private async closeClient(connection: Connection): Promise<void> {
     if (connection.closing) { await connection.closing; return; }
@@ -1032,7 +1063,31 @@ export class PluginHost {
     delete service.state.login;
     this.scheduleRetry(connection);
   }
-  private makeTransport(service: Service, parsed: Extract<McpServerConfigResult, { kind: "stdio" | "http" }>): Transport {
+  private parse(service: Service): McpServerConfigResult {
+    // 只有数据的服务没有地址，其余设置（时限、停用）照远程服务核对
+    return validateMcpServerConfig(service.name, isDataService(service.raw) ? { ...service.raw, url: "https://api.invalid", oauth: undefined } : service.raw);
+  }
+  /** 照 api.json 发请求的服务：在 Hob 进程里，不启子进程 */
+  private apiTransport(connection: Connection, raw: DataService): Transport {
+    const { pluginId, name } = connection.service, { config } = this.store.files(pluginId), values = this.store.filled(pluginId);
+    const definition = readApi(this.store.pluginDir(pluginId), raw.api, new Set(Object.keys(config)));
+    const baseUrl = definition.baseUrl.replace(/\$\{user_config\.(\w+)\}/g, (_, key: string) => String(values[key] ?? config[key]?.default ?? ""));
+    const target = raw.oauth && this.oauthTarget(pluginId, name), auth = target && pluginOAuthProvider(target);
+    return createApiTransport(name, {
+      definition: { ...definition, baseUrl }, headers: raw.headers, query: raw.query, basic: raw.basic, tokenType: raw.oauth?.tokenType,
+      ...(auth ? { token: async (refused?: string) => {
+        try {
+          if (refused) await auth.onUnauthorized!({ response: new Response(null, { status: 401 }), serverUrl: new URL(target.url), fetch, token: refused });
+          const token = await auth.token();
+          if (!token) throw new McpOAuthAuthorizationRequiredError();
+          return token;
+        } catch (error) { connection.authError = error; throw error; }
+      } } : {}),
+    });
+  }
+  private makeTransport(connection: Connection, parsed: Extract<McpServerConfigResult, { kind: "stdio" | "http" }>): Transport {
+    const { service } = connection;
+    if (isDataService(service.raw)) return this.apiTransport(connection, service.raw);
     // 自带密码库在 Hob 进程里直连，不启子进程、不碰用户沙箱
     if (parsed.kind === "stdio" && this.isBuiltinVault(service.pluginId)) {
       return createBuiltinVaultTransport(this.store.home);
@@ -1062,7 +1117,7 @@ export class PluginHost {
   private async connectSpare(connection: Connection): Promise<void> {
     const { service } = connection;
     if (connection.stopped || service.stopped || this.closed) return;
-    const parsed = validateMcpServerConfig(service.name, service.raw);
+    const parsed = this.parse(service);
     if (parsed.kind === "invalid") {
       this.dropConn(service, connection);
       throw new Error(this.redact(service.pluginId, parsed.error));
@@ -1071,7 +1126,7 @@ export class PluginHost {
     const startTimeoutMs = this.resolveStartTimeoutMs(parsed.config.startTimeout);
     const requestTimeoutMs = (parsed.config.timeout ?? 15) * 1000;
     const client = this.newClient(connection, startTimeoutMs, requestTimeoutMs);
-    const transport = this.makeTransport(service, parsed);
+    const transport = this.makeTransport(connection, parsed);
     let connecting = true;
     try {
       await client.connect(transport);
@@ -1114,7 +1169,7 @@ export class PluginHost {
     // 断线（error）时工具不再给新开的会话，重连上以后也要通知，那段时间开的会话才拿得到工具
     const wasUnexposed = state.status === "needs_login" || state.status === "needs_relogin" || state.status === "error";
     state.status = "connecting"; delete state.error;
-    const parsed = validateMcpServerConfig(service.name, service.raw);
+    const parsed = this.parse(service);
     if (parsed.kind === "invalid") { state.status = "error"; state.error = this.redact(service.pluginId, parsed.error); this.scheduleRetry(connection); return; }
     connection.kind = parsed.kind;
     const startTimeoutMs = this.resolveStartTimeoutMs(parsed.config.startTimeout);
@@ -1124,11 +1179,11 @@ export class PluginHost {
     let transport: Transport | undefined;
     let connecting = true;
     try {
-      if (parsed.kind === "http") {
+      if (parsed.kind === "http" && (!isDataService(service.raw) || service.raw.oauth)) {
         connection.hadCredentials = hadCredentials = pluginOAuthLoggedIn(this.oauthTarget(service.pluginId, service.name));
         state.oauth = { declared: isObject(service.raw) && isObject((service.raw as Record<string, unknown>).oauth), loggedIn: hadCredentials };
       }
-      transport = this.makeTransport(service, parsed);
+      transport = this.makeTransport(connection, parsed);
       await client.connect(transport);
       connecting = false;
       const tools = await client.listTools({ timeoutMs: requestTimeoutMs });
@@ -1156,8 +1211,10 @@ export class PluginHost {
         delete state.login;
       }
       // 有的服务不登录也能列出工具（如 Gmail），没登录就不算连上：工具留着给插件页看，不交给助手
-      if (state.oauth?.declared && !hadCredentials) {
-        state.status = "needs_login"; state.error = undefined;
+      // 只有数据的服务连上时不碰对方，上次换令牌失败的在这里看出来
+      const expired = Boolean(state.oauth) && isDataService(service.raw) && pluginOAuthNeedsRelogin(this.oauthTarget(service.pluginId, service.name));
+      if (state.oauth?.declared && (!hadCredentials || expired)) {
+        state.status = expired ? "needs_relogin" : "needs_login"; state.error = undefined;
         await this.closeClient(connection);
         if (!wasUnexposed && prevTools !== "[]") this.notifyToolsChanged(service.pluginId);
       } else {
@@ -1172,7 +1229,7 @@ export class PluginHost {
     } catch (error) {
       if (connection.stopped || this.closed) return;
       const authError = error instanceof McpOAuthAuthorizationRequiredError || error instanceof McpAuthRequiredError || (error instanceof McpHttpError && (error.status === 401 || error.status === 403));
-      state.status = authError ? (hadCredentials || (parsed.kind === "http" && pluginOAuthNeedsRelogin(this.oauthTarget(service.pluginId, service.name))) ? "needs_relogin" : "needs_login") : "error";
+      state.status = authError ? (hadCredentials || (state.oauth && pluginOAuthNeedsRelogin(this.oauthTarget(service.pluginId, service.name))) ? "needs_relogin" : "needs_login") : "error";
       const message = transport ? this.describeConnectError(error, transport, connecting ? startTimeoutMs : undefined) : (error instanceof Error ? error.message : String(error));
       state.error = state.status === "needs_login" ? undefined : this.redact(service.pluginId, message);
       if (connection.client === client) connection.client = undefined;
@@ -1243,7 +1300,7 @@ export class PluginHost {
         await this.ensureConnected(connection);
         return { connection, release };
       } catch (error) {
-        connection.busy = false;
+        this.freeConn(connection);
         if (connection.spare) {
           this.dropConn(service, connection);
           void this.closeClient(connection);
@@ -1384,11 +1441,11 @@ export class PluginHost {
     const { connection, release } = await this.acquire(slot, signal);
     const client = connection.client;
     if (!client) {
-      connection.busy = false;
+      this.freeConn(connection);
       release();
       throw new Error(slot.state.error ?? `插件服务 ${id}/${service} 未连接`);
     }
-    const hadCredentials = connection.hadCredentials === true;
+    const hadCredentials = (connection.spare ? slot.primary : connection)?.hadCredentials === true;
     // 超时照服务配置的秒数算，但表单卡挂着时停表：用户填表的时间不算插件响应慢。McpClient 自己的计时停不掉，这里自己计、把它的关掉。
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -1403,7 +1460,10 @@ export class PluginHost {
     try {
       for (let attempt = 0; ; attempt++) {
         try {
-          return await client.callTool(tool, args, { signal: controller.signal, timeoutMs: 0 });
+          connection.authError = undefined;
+          const result = await client.callTool(tool, args, { signal: controller.signal, timeoutMs: 0 });
+          if (connection.authError) throw connection.authError;
+          return result;
         } catch (error) {
           if (timer.expired) throw new McpTimeoutError(timeoutMs);
           const urlElicitations = callContext && attempt < MAX_URL_ELICITATION_RETRIES
@@ -1440,9 +1500,7 @@ export class PluginHost {
       timer.stop();
       signal?.removeEventListener("abort", abort);
       connection.active = undefined;
-      connection.busy = false;
-      for (const resolve of connection.onIdle ?? []) resolve();
-      connection.onIdle?.clear();
+      this.freeConn(connection);
       this.armIdle(connection);
       // 只开一条连接的服务：把位置让给排着的下一个调用
       release();

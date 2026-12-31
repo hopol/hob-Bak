@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Approval, AssistantSummary, AssistantTopicSummary, GroupItem, GroupSummary, Item } from "../../shared/types.ts";
+import type { Approval, AssistantSummary, AssistantTopicSummary, GroupItem, GroupSummary, Item, Job } from "../../shared/types.ts";
 
 const makeAssistant = (id: string, name: string, extra: Partial<AssistantSummary> = {}): AssistantSummary => ({
   id,
@@ -142,6 +142,55 @@ describe("消息定位与分页加载", () => {
     await store.jumpToHistory({ kind: "assistant", id: "planner" }, "main-1");
     expect(store.getState().mobile).toBe("chat");
     expect(store.getState().scrollTarget).toMatchObject({ key: "planner", itemId: "main-1", ready: true });
+  });
+
+  it("从对话外面点任务进它的对话，停在最近一张任务卡；翻到任务创建之前就停，卡片不在了才开详情", async () => {
+    const { realApi } = await import("../src/api.ts");
+    const store = await import("../src/store.ts");
+    const job = (id: string, createdAt: string, extra: Partial<Job> = {}): Job => ({ id, assistantId: "hob", title: id, instruction: "", status: "done", createdAt, stats: { reads: 0, commands: 0, edits: 0 }, activity: [], ...extra });
+    const card = (id: string, jobId: string, day: number, round?: number): Item => ({ kind: "job", id, at: `2026-01-0${day}T00:00:00Z`, jobId, ...(round ? { round } : {}) });
+    Object.assign(store.getState(), {
+      assistants: [makeAssistant("hob", "Hob")],
+      groups: [makeGroup("g-1", "项目群"), makeGroup("gt-1", "上线清单", "g-1")],
+      jobs: {
+        "j-twice": job("j-twice", "2026-01-05T00:00:00Z"),
+        "j-old": job("j-old", "2026-01-02T00:00:00Z"),
+        "j-lost": job("j-lost", "2026-01-04T00:00:00Z"),
+        "j-group": job("j-group", "2026-01-05T00:00:00Z", { groupId: "gt-1" }),
+        "j-gone": job("j-gone", "2026-01-05T00:00:00Z", { assistantId: "deleted" }),
+      },
+    });
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.spyOn(realApi, "visibility").mockResolvedValue(undefined);
+    vi.spyOn(realApi, "transcript").mockResolvedValue({ job: job("j-lost", "2026-01-04T00:00:00Z"), steps: [] });
+    vi.spyOn(realApi, "profile").mockResolvedValue({ assistant: store.getState().assistants[0]!, rules: [], routines: [], worklog: [] });
+    const pages: Record<string, { items: Item[]; hasMore: boolean }> = {
+      "": { items: [card("c-1", "j-twice", 5), card("c-2", "j-twice", 6, 2)], hasMore: true },
+      "c-1": { items: [{ ...msg("m-3"), at: "2026-01-03T00:00:00Z" }], hasMore: true },
+      "m-3": { items: [card("c-old", "j-old", 2)], hasMore: true },
+    };
+    const items = vi.spyOn(realApi, "items").mockImplementation(async (_id, query) => ({ ...pages[(query as string | undefined) ?? ""]!, jobs: [], approvals: [], drafts: [] }));
+    vi.spyOn(realApi, "groupItems").mockResolvedValue({ items: [{ kind: "job", id: "gc-1", at: "2026-01-05T00:00:00Z", jobId: "j-group", speaker: "hob" } as GroupItem], hasMore: false, jobs: [], approvals: [] });
+
+    // 接着做过的任务停在最后一张卡
+    await store.jumpToJob("j-twice");
+    expect(store.getState()).toMatchObject({ sel: "hob", mobile: "chat", panelStack: [], scrollTarget: { key: "hob", itemId: "c-2", ready: true } });
+
+    // 对话里没有这张卡：翻到比它创建还早的 m-3 就停，改开详情
+    await store.jumpToJob("j-lost");
+    expect(items).toHaveBeenCalledTimes(2);
+    expect(store.getState()).toMatchObject({ sel: "hob", panelStack: [{ kind: "job", id: "j-lost" }], scrollTarget: null });
+
+    // 更早的卡接着往前翻，详情收起
+    await store.jumpToJob("j-old");
+    expect(items).toHaveBeenCalledTimes(3);
+    expect(store.getState()).toMatchObject({ panelStack: [], scrollTarget: { key: "hob", itemId: "c-old", ready: true } });
+
+    await store.jumpToJob("j-group");
+    expect(store.getState()).toMatchObject({ gsel: "gt-1", panelStack: [], scrollTarget: { key: "group:gt-1", itemId: "gc-1", ready: true } });
+
+    await store.jumpToJob("j-gone");
+    expect(store.getState().panelStack).toEqual([{ kind: "job", id: "j-gone" }]);
   });
 
   it("点当前对话未加载的引用走 around= 一次直达，前后翻页与回到最新正确拼接且不接收旧段上的实时推送", async () => {

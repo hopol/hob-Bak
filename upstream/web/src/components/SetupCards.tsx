@@ -175,7 +175,7 @@ function ComputerSetup({ record, setup, readOnly }: { record: CardRecord; setup:
             <pre className={`setup-command${expired ? " off" : ""}`}>{command}</pre>
             {expired ? <p className="setup-wait">{t("命令已过期，请重新获取。")}</p>
               : <p className="setup-wait" role="status"><Icon name="spin" size={14} className="spin" />{t("正在等待电脑连接。命令 10 分钟内有效，仅可使用一次。")}</p>}
-            <p className="aac-risk">{t("电脑上需要安装 Node.js 22 或更高版本。接入后，助手能以当前系统用户的身份在这台电脑上执行命令、读写文件，并在开机或登录后自动连接。")}</p>
+            <p className="aac-risk">{t("电脑上需要安装 Node.js 22 或更高版本。接入后，助手能以当前系统用户的身份在这台电脑上执行命令、读写文件，并在开机或登录后自动连接。")}{setup.temporary ? ` ${t("24 小时后自动断开。")}` : null}</p>
           </>
         )}
         {problem}

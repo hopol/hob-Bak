@@ -46,28 +46,30 @@ afterAll(async () => {
 });
 
 describe("动态一整页的操作", () => {
-  it("手机上切到「动态」标签，每张卡片底下的操作一直显示，点「不感兴趣」真的生效", async () => {
+  it("手机上切到「发现」标签，每张卡片的「…」一直显示，里面点「不感兴趣」真的生效", async () => {
     await phone.goto(`${base}/?mock=1&scene=s1&tab=feed`, { waitUntil: "load" });
-    await phone.waitForSelector(".feedpage .feed-card .hf-foot");
+    await phone.waitForSelector(".feedpage .feed-card .card-more");
     expect(await phone.evaluate(() => innerWidth)).toBe(PHONE.width);
-    expect(await opacityOf(phone, ".hf:not(.hf-less) .hf-foot")).toBe(1);
+    expect(await opacityOf(phone, ".hf:not(.hf-less) .card-more")).toBe(1);
 
     const less = await phone.locator(".hf-less").count();
-    await phone.locator(".hf:not(.hf-less) .hf-foot button", { hasText: "不感兴趣" }).first().click();
+    await phone.locator(".hf:not(.hf-less) .card-more").first().click();
+    await phone.locator(".amenu button", { hasText: "不感兴趣" }).click();
     await phone.waitForFunction((n) => document.querySelectorAll(".hf-less").length === n + 1, less);
     expect(await phone.locator(".hf-less .hf-undo").count()).toBeGreaterThan(0);
   }, TIMEOUT);
 
-  it("电脑上竖栏「动态」打开同一页，操作也不用悬停", async () => {
+  it("电脑上竖栏「发现」打开同一页，操作也不用悬停", async () => {
     const context = await browser.newContext({ viewport: DESKTOP, locale: "zh-CN" });
     const page = await context.newPage();
     page.setDefaultTimeout(60_000);
     try {
       await page.goto(`${base}/?mock=1&scene=s1`, { waitUntil: "load" });
       await page.locator(".side-feed").click();
-      await page.waitForSelector(".feedpage .feed-card .hf-foot");
-      expect(await opacityOf(page, ".hf:not(.hf-less) .hf-foot")).toBe(1);
-      expect(await page.locator(".hf:not(.hf-less) .hf-foot button", { hasText: "不感兴趣" }).first().isVisible()).toBe(true);
+      await page.waitForSelector(".feedpage .feed-card .card-more");
+      expect(await opacityOf(page, ".hf:not(.hf-less) .card-more")).toBe(1);
+      await page.locator(".hf:not(.hf-less) .card-more").first().click();
+      expect(await page.locator(".amenu button", { hasText: "不感兴趣" }).isVisible()).toBe(true);
     } finally {
       await context.close();
     }

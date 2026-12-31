@@ -564,8 +564,8 @@ describe("没有服务商", () => {
         expect(first.status).toBe(200);
         const firstView = (await first.json()) as ProvidersView;
         expect(firstView.settings.settings.models.roster.map((entry) => entry.ref)).toEqual(["my-proxy/gpt-first", "my-proxy/gpt-second"]);
-        expect(firstView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "low" });
-        expect(firstView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
+        expect(firstView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
+        expect(firstView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "medium" });
 
         // 已有可用模型和默认设置时，再加服务商不覆盖既有名单和默认模型
         const second = await app.request("/api/providers/other-proxy", {
@@ -583,8 +583,8 @@ describe("没有服务商", () => {
         expect(second.status).toBe(200);
         const secondView = (await second.json()) as ProvidersView;
         expect(secondView.settings.settings.models.roster.map((entry) => entry.ref)).toEqual(["my-proxy/gpt-first", "my-proxy/gpt-second"]);
-        expect(secondView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "low" });
-        expect(secondView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
+        expect(secondView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
+        expect(secondView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "medium" });
       } finally {
         runtime.router.disposeAll();
       }

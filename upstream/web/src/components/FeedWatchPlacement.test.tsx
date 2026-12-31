@@ -76,6 +76,7 @@ const state = vi.hoisted(() => ({
   knowledge: { collections: [], collectionsLoaded: true, loading: false, error: null },
   desktop: { profiles: {}, screens: [], users: {} } as any,
   feed: [],
+  ideas: [],
   feedError: null as string | null,
   feedWatch: null as FeedWatchView | null,
   feedWatchError: null as string | null,
@@ -135,7 +136,11 @@ vi.mock("../store.ts", () => ({
   loadFeedWatch: state.loadFeedWatch,
   ensureFeedWatch: () => {},
   goHome: vi.fn(),
+  clearFeedFocus: vi.fn(),
   openFeed: vi.fn(),
+  chatIdea: vi.fn(),
+  dismissIdea: vi.fn(),
+  startIdea: vi.fn(),
   openKnowledge: vi.fn(),
   openPlugins: vi.fn(),
   openSettings: vi.fn(),
@@ -228,12 +233,11 @@ vi.mock("./AvatarPicker.tsx", () => ({ AvatarPicker: () => null }));
 vi.mock("./SeriesDetail.tsx", () => ({ SeriesDetail: () => null }));
 vi.mock("./SeriesDesign.tsx", () => ({ SeriesDesign: () => null }));
 
-import { FeedWatchList, watchErrorText } from "./FeedWatchList.tsx";
+import { FeedWatchList } from "./FeedWatchList.tsx";
 import { FeedPage, FeedWatchPage } from "./HomeBoard.tsx";
 import { Panel } from "./Panel.tsx";
 import { PanelRootDetails } from "./PanelRootDetails.tsx";
 import { SettingsPage } from "./Settings.tsx";
-import { fmtWhen } from "../util.ts";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -248,22 +252,11 @@ beforeEach(() => {
   state.settings.settings.general.feed = { enabled: true, dailyLimit: 5, searchBudget: 30 };
 });
 
-describe("watchErrorText 错误分类", () => {
-  it("区分临时网络问题、404 与其他报错", () => {
-    expect(watchErrorText("请求超时")).toBe("无法连接，可能是网络暂时不稳定，下次将重试");
-    expect(watchErrorText("read ECONNRESET")).toBe("无法连接，可能是网络暂时不稳定，下次将重试");
-    expect(watchErrorText("getaddrinfo ENOTFOUND example.test")).toBe("无法连接，可能是网络暂时不稳定，下次将重试");
-    expect(watchErrorText("订阅返回 404 Not Found。")).toBe("地址不存在，可能填写有误或已删除，可在对话中要求助手修改");
-    expect(watchErrorText("CERT_HAS_EXPIRED: certificate has expired")).toBe("查询失败：CERT_HAS_EXPIRED: certificate has expired");
-  });
-});
-
 describe("动态页关注入口与清单页", () => {
-  it("有关注项时显示入口和失败数，没有时不显示，动态关着时仍显示", () => {
+  it("有关注项时显示入口、不提查询失败，没有时不显示，动态关着时仍显示", () => {
     const html = renderToStaticMarkup(<FeedPage full />);
     expect(html).toContain("正在关注 · 3 项");
-    expect(html).toContain("feed-watch-warn");
-    expect(html).toContain("其中 1 项最近查不到");
+    expect(html).not.toContain("查不到");
 
     state.settings.settings.general.feed = { enabled: false, dailyLimit: 5, searchBudget: 30 };
     const disabledFeedHtml = renderToStaticMarkup(<FeedPage full />);
@@ -275,16 +268,15 @@ describe("动态页关注入口与清单页", () => {
     expect(emptyHtml).not.toContain("正在关注");
   });
 
-  it("清单页按助手分组展示，包含说明、取消关注按钮、用户可读报错和失败时间", () => {
+  it("清单页按助手分组展示，包含说明、取消关注按钮，不显示查询失败", () => {
     const html = renderToStaticMarkup(<FeedWatchPage />);
     expect(html).toContain("助手列出来、代码定时去查的东西。不需要的可以直接取消关注；想新增或修改，在对话里跟助手说。");
     expect(html).toContain("取消关注");
     expect(html).toContain("Hob");
     expect(html).toContain("旅行助手");
     expect(html).toContain("acme/planner");
-    expect(html).toContain("无法连接，可能是网络暂时不稳定，下次将重试");
-    expect(html).toContain(fmtWhen("2026-12-07T09:15:00Z"));
-    expect(html).not.toContain("上次查询失败");
+    expect(html).not.toContain("无法连接");
+    expect(html).not.toContain("失败");
   });
 });
 
@@ -330,7 +322,6 @@ describe("右栏助手信息的关注行与子面板", () => {
     expect(html).toContain("已暂停 · 两次不感兴趣");
     expect(html).toContain("恢复关注");
     expect(html).toContain("取消关注");
-    expect(html).not.toContain("watch-status-error");
     expect(renderToStaticMarkup(<FeedWatchList view={sampleWatch} error={null} assistantId="hob" />)).not.toContain("恢复关注");
   });
 
@@ -347,7 +338,7 @@ describe("设置页后台功能里的关注行", () => {
     state.page = "settings";
     state.section = "background";
     const html = renderToStaticMarkup(<SettingsPage narrow={false} leaving={false} />);
-    expect(html).toContain("正在关注 3 项，在动态页查看");
+    expect(html).toContain("正在关注 3 项，在发现页查看");
     expect(html).not.toContain("acme/planner");
     expect(html).not.toContain("watch-groups");
 

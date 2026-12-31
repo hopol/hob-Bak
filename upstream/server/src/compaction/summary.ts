@@ -25,6 +25,7 @@ import {
   type CompactionRecoveryTools,
   type RecoverableToolList,
 } from "./anchors.ts";
+import type { ThinkingLevel } from "../config.ts";
 import {
   buildCompactionHandoffPrefix,
   clipOneLine,
@@ -153,6 +154,8 @@ export interface GenerateHobCompactionParams {
   customInstructions?: string;
   signal: AbortSignal;
   streamFn?: StreamFn;
+  /** 写摘要用的思考档；off 或不传就不思考 */
+  thinking?: ThinkingLevel;
   retry?: RetryPolicy;
   /** 被替换区域的估算 token，用于计算篇幅目标与小会话确定性段自适应上限。 */
   replacedEstimatedTokens?: number;
@@ -1055,6 +1058,7 @@ export async function generateHobCompactionResult(
     customInstructions,
     signal,
     streamFn,
+    thinking,
     retry,
     replacedEstimatedTokens,
     knownSecrets,
@@ -1137,11 +1141,12 @@ export async function generateHobCompactionResult(
     messages,
   });
 
-  // A20：不传 maxTokens；不写提示缓存；不继承会话思考档
+  // A20：不传 maxTokens；不写提示缓存；思考档由「整理」决定，不继承会话的
   const requestOptions = {
     signal,
     cacheRetention: "none" as const,
     sessionId: uuidv7(),
+    ...(model.reasoning && thinking && thinking !== "off" ? { reasoning: thinking } : {}),
   };
 
   const produce = async () =>

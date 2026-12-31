@@ -1,4 +1,5 @@
 import { restrictLoginScope } from "./login-auto.ts";
+import { optionalFields, SECRET_USE } from "../../shared/cards.ts";
 import { t } from "../../shared/i18n.ts";
 import { allowAlwaysRuleText, askFirstRuleText, matchesRememberRule } from "../../shared/rules.ts";
 import { parseSprite } from "../../shared/sprites.ts";
@@ -28,6 +29,7 @@ import {
 } from "./desktop-browser-ui.ts";
 import { DesktopScreenError } from "./desktop-screens.ts";
 import { candidateId, fillCandidate, fillLoginPage, findMatchingCredential, hideSecrets, isIsolatedScreen, MAX_LOGIN_NOTES, pageInfo, presentPasskeyLogin, registerPasskey, rememberAutoLogin, savedUriFor, settlePasskeyOutcome, siteNameOf, type LoginDesktopTarget } from "./login.ts";
+import { LOGINS_CAPABILITY } from "./login-saves.ts";
 import { cancelLoginFlowForApproval, LoginTargetMismatchError, recheckSelfLoginOutcome } from "./login-flow.ts";
 import { disposePasskeySessionByKey, type PasskeyOutcome } from "./passkey.ts";
 import { credentialUriText } from "./uri-match.ts";
@@ -77,7 +79,7 @@ function isValidDateTime(value: string): boolean {
   return true;
 }
 
-/** 一张卡问了几个问题时的答案：每个问题都要有，缺一个就不收。 */
+/** 一张卡问了几个问题时的答案：没答的留空，如实告诉助手，不拦提交；答了的要合规。 */
 function readAnswers(questions: ApprovalQuestion[], input: AnswerApprovalBody): { answers: ApprovalAnswer[] } | { error: string } {
   const given = Array.isArray(input.answers) ? input.answers : [];
   const answers: ApprovalAnswer[] = [];
@@ -88,7 +90,7 @@ function readAnswers(questions: ApprovalQuestion[], input: AnswerApprovalBody): 
     const text = typeof item?.text === "string" ? item.text.trim() : "";
     if (question.input) {
       if (key) return { error: `第 ${n} 个问题是填空题，不能按选项回答` };
-      if (!text) return { error: `第 ${n} 个问题还没答：请填写「${question.title}」。` };
+      if (!text) { answers.push({}); continue; }
       if (text.length > MAX_ANSWER_TEXT) return { error: `第 ${n} 个问题的回答最多 ${MAX_ANSWER_TEXT} 字` };
       if (question.input === "number" && !Number.isFinite(Number(text))) {
         return { error: `第 ${n} 个问题需要填写有效数字：「${text}」不是数字。` };
@@ -104,9 +106,8 @@ function readAnswers(questions: ApprovalQuestion[], input: AnswerApprovalBody): 
     }
     const option = key ? question.options.find((choice) => choice.key === key) : undefined;
     if (key && !option) return { error: `第 ${n} 个问题没有这个选项：${key}` };
-    if (!option && !text) return { error: `第 ${n} 个问题还没答：「${question.title}」要选一个选项，或者自己写一句。` };
     if (text.length > MAX_ANSWER_TEXT) return { error: `第 ${n} 个问题的回答最多 ${MAX_ANSWER_TEXT} 字` };
-    answers.push(option ? { key: option.key } : { text });
+    answers.push(option ? { key: option.key } : text ? { text } : {});
   }
   return { answers };
 }
@@ -116,8 +117,10 @@ function answersText(approval: Approval, questions: ApprovalQuestion[], answers:
   const lines = [`用户回答了「${approval.title}」：`];
   questions.forEach((question, index) => {
     const answer = answers[index]!;
-    if (question.input) {
-      lines.push(`${index + 1}. ${question.title}：${answer.text ?? ""}`);
+    if (!answer.key && !answer.text) {
+      lines.push(`${index + 1}. ${question.title}：（没填）`);
+    } else if (question.input) {
+      lines.push(`${index + 1}. ${question.title}：${answer.text}`);
     } else if (answer.key) {
       const label = question.options.find((option) => option.key === answer.key)?.label ?? "";
       const tip = question.recommended && question.recommended !== answer.key ? `（推荐的是 ${question.recommended}）` : "";
@@ -575,14 +578,15 @@ export function saveCardValues(runtime: HobRuntime, cardId: string, input: CardV
   const { store, bus } = runtime;
   const record = store.card(cardId);
   if (!record) return { status: 404, body: { error: "卡片不存在" } };
-  if (record.owner.type !== "assistant" || record.secret || record.appInstall || record.appEnv || record.setup || record.confirm) return { status: 400, body: { error: "这张卡片不支持保存字段值" } };
+  if (record.owner.type !== "assistant" || record.secret || record.appInstall || record.appEnv || record.setup) return { status: 400, body: { error: "这张卡片不支持保存字段值" } };
   if (record.status !== "open") return { status: 409, body: { error: "这张卡片已操作" } };
   if (!input || !recordObject(input.values)) return { status: 400, body: { error: "卡片字段值无效" } };
   if (jsonByteLength(input) > MAX_CARD_VALUES_BODY_BYTES) {
     return { status: 413, body: { error: `卡片存值请求不能超过 ${MAX_CARD_VALUES_BODY_BYTES} 字节` } };
   }
 
-  const entries = Object.entries(input.values);
+  // 密码和密钥只在提交时交上来，不存草稿
+  const entries = Object.entries(input.values).filter(([name]) => { if (record.confirm?.action === SECRET_USE && name === "secret") return false; const field = cardField(record, name)?.element; return !(field?.tag === "input" && field.input_type === "password"); });
   for (const [name, value] of entries) {
     const sizeErr = checkFieldByteLimit(name, value);
     if (sizeErr) return { status: 413, body: { error: sizeErr } };
@@ -650,10 +654,12 @@ export async function answerCard(runtime: HobRuntime, cardId: string, input: Car
     for (const [fieldName, fieldVal] of Object.entries(input.form_value)) {
       const sizeErr = checkFieldByteLimit(fieldName, fieldVal);
       if (sizeErr) return { status: 413, body: { error: sizeErr } };
+      // 选了「自己写」只敲了空格，当没填
+      if (fieldName.endsWith("__custom") && typeof fieldVal === "string" && !fieldVal.trim()) input.form_value[fieldName] = "";
     }
   }
   const now = new Date().toISOString();
-  const outcome = applyCardAction(record, record.card, input, {
+  const outcome = applyCardAction(record, optionalFields(record.card), input, {
     now,
     isSameClientVersion: (clientVersion, currentVersion, clientId) =>
       versionsOnlyFromSameClient(runtime, cardId, clientVersion, currentVersion, clientId),
@@ -895,12 +901,12 @@ function approvalDesktopTarget(runtime: HobRuntime, approval: Approval, screenId
   };
 }
 
-/** 用户在卡上点「我自己登录」：同一张卡换成自己登录卡的样子，还挂着等用户登完，不回模型。 */
+/** 用户在卡上点「去网页上登录」：同一张卡换成自己登录卡的样子，还挂着等用户登完，不回模型。 */
 function switchLoginToSelf(runtime: HobRuntime, approval: Approval): ActionResult {
   const { store, bus } = runtime;
   const login = approval.login!;
-  if (!login.fillLogin && !login.entry) return { status: 400, body: { error: "这张卡没有「我自己登录」" } };
-  if (login.fillLogin?.passkey?.register) return { status: 400, body: { error: "添加通行密钥的卡没有「我自己登录」" } };
+  if (!login.fillLogin && !login.entry) return { status: 400, body: { error: "这张卡没有「去网页上登录」" } };
+  if (login.fillLogin?.passkey?.register) return { status: 400, body: { error: "添加通行密钥的卡没有「去网页上登录」" } };
   const checked = checkApprovalScreen(runtime, approval);
   if ("error" in checked) return checked.error;
   cancelLoginFlowForApproval(runtime, approval.id);
@@ -1212,26 +1218,32 @@ async function answerLoginEntryApproval(runtime: HobRuntime, approval: Approval,
     const name = existing?.name || baseName;
     const savedUris = existing?.uris.length ? existing.uris.map(credentialUriText) : [baseUri];
     const candidateUris = existing?.uris.length ? existing.uris : [baseUri];
-    let savedId: string;
-    try {
-      const saved = await runtime.plugins.callCredential(provider, { ...(existing ? { id: existing.id } : {}), name, uris: savedUris, username, password, ...(notes ? { notes } : {}) });
-      savedId = typeof saved.id === "string" ? saved.id : existing?.id ?? "";
-      if (!savedId) throw new Error("密码管理器没有返回已保存条目的 id。");
-    } catch (error) {
-      const cancelledOnSaveErr = cancelIfJobStopped(runtime, approval);
-      if (cancelledOnSaveErr) return cancelledOnSaveErr;
-      // 没存上：卡上写原因，表单保持可填，不回模型；密码先脱敏再存给界面
-      const message = `${provider.providerName} 没有保存：${hideSecrets(error, [password])}`;
-      const failed: Approval = { ...approval, login: { ...approval.login!, entry: { ...entry, error: message } } };
-      store.saveApproval(failed);
-      if (failed.groupId) runtime.groups.publish(failed.groupId);
-      runtime.bus.emit({ type: "approval", approval: failed });
-      return { status: 400, body: { error: message } };
+    // 能看出登录成没成的云桌面：登录成功再存，填错的密码不进密码库。旧镜像看不出来，先存再填
+    const later = runtime.desktopScreens.hasCapability(LOGINS_CAPABILITY);
+    let savedId = existing?.id ?? approval.id;
+    if (!later) {
+      try {
+        const saved = await runtime.plugins.callCredential(provider, { ...(existing ? { id: existing.id } : {}), name, uris: savedUris, username, password, ...(notes ? { notes } : {}) });
+        savedId = typeof saved.id === "string" ? saved.id : existing?.id ?? "";
+        if (!savedId) throw new Error("密码管理器没有返回已保存条目的 id。");
+      } catch (error) {
+        const cancelledOnSaveErr = cancelIfJobStopped(runtime, approval);
+        if (cancelledOnSaveErr) return cancelledOnSaveErr;
+        // 没存上：卡上写原因，表单保持可填，不回模型；密码先脱敏再存给界面
+        const message = `${provider.providerName} 没有保存：${hideSecrets(error, [password])}`;
+        const failed: Approval = { ...approval, login: { ...approval.login!, entry: { ...entry, error: message } } };
+        store.saveApproval(failed);
+        if (failed.groupId) runtime.groups.publish(failed.groupId);
+        runtime.bus.emit({ type: "approval", approval: failed });
+        return { status: 400, body: { error: message } };
+      }
     }
     const cancelledBeforeFill = cancelIfJobStopped(runtime, approval);
     if (cancelledBeforeFill) return cancelledBeforeFill;
     const candidate = { service: provider.service, provider: provider.pluginId, providerName: provider.providerName, id: savedId, uris: candidateUris };
     const autoSubmit = Boolean(entry.scope?.autoSubmit);
+    const kept = later ? `登录成功后 Hob 会自动存进${provider.providerName}` : `Hob 已存进${provider.providerName}`;
+    if (later) runtime.loginSaves.expect({ candidate, autoSubmit, approvalId: approval.id, assistantId: approval.assistantId, screenId: checked.screenId, host: entry.host, ...(entry.pageUrl ? { pageUrl: entry.pageUrl } : {}), site, username, password, provider: provider.pluginId, ...(notes ? { notes } : {}) });
     try {
       const result = await fillLoginPage(runtime, approval.assistantId, candidate, entry.host, async () => ({ username, password }), entry.pageUrl, {
         ...target,
@@ -1244,28 +1256,32 @@ async function answerLoginEntryApproval(runtime: HobRuntime, approval: Approval,
       const withoutError = { ...entry };
       delete withoutError.error;
       const flow = result.flow;
+      if (result.kind === "username") runtime.loginSaves.half(approval.id);
       nextFlow = flow;
       if (!flow || flow.reason === "filled_only") {
         next = { ...withoutError, provider: provider.pluginId, username, twoStep: result.kind === "username", state: "filled", result: result.kind === "username" ? "已填好用户名" : "已填好" };
         reply = result.kind === "username"
-          ? `用户在卡片上填了 ${entry.host} 的账号，Hob 已存进${provider.providerName}，并填好用户名 ${username}，点下一步后再调一次 login 填密码。`
-          : `用户在卡片上填了 ${entry.host} 的账号，Hob 已存进${provider.providerName}，并填好 ${username} 的账号和密码，接下来点登录按钮。`;
+          ? `用户在卡片上填了 ${entry.host} 的账号，${kept}，并填好用户名 ${username}，点下一步后再调一次 login 填密码。`
+          : `用户在卡片上填了 ${entry.host} 的账号，${kept}，并填好 ${username} 的账号和密码，接下来点登录按钮。`;
       } else if (flow.phase === "completed") {
         next = { ...withoutError, provider: provider.pluginId, username, twoStep: false, state: "filled", result: "已提交登录，页面已离开登录页" };
-        reply = `用户在卡片上填了 ${entry.host} 的账号，Hob 已存进${provider.providerName}，${result.text}`;
+        reply = `用户在卡片上填了 ${entry.host} 的账号，${kept}，${result.text}`;
       } else if (flow.phase === "failed") {
+        runtime.loginSaves.forget(approval.id);
         next = { ...withoutError, provider: provider.pluginId, username, twoStep: false, state: "failed", result: flow.siteError ? `网站未通过验证：${flow.siteError}` : "网站未通过验证" };
-        reply = `用户在卡片上填了 ${entry.host} 的账号，Hob 已存进${provider.providerName}，${result.text}`;
+        reply = `用户在卡片上填了 ${entry.host} 的账号，${later ? "没有登录成功，不存进密码库" : kept}，${result.text}`;
       } else if (flow.phase === "cancelled") {
+        if (flow.reason !== "user_takeover") runtime.loginSaves.forget(approval.id);
         next = { ...withoutError, provider: provider.pluginId, username, twoStep: false, state: "failed", result: flow.reason === "user_takeover" ? "用户接管了云桌面，已暂停自动登录" : "已停止自动登录" };
-        reply = `用户在卡片上填了 ${entry.host} 的账号，Hob 已存进${provider.providerName}，但${result.text}`;
+        reply = `用户在卡片上填了 ${entry.host} 的账号，${kept}，但${result.text}`;
       } else {
         next = { ...withoutError, provider: provider.pluginId, username, twoStep: result.kind === "username", state: "filled", result: flow.phase === "needs_verification" || flow.phase === "needs_user" ? "已提交密码 · 仍需进一步验证" : "已填写并提交 · 待核实页面状态" };
-        reply = `用户在卡片上填了 ${entry.host} 的账号，Hob 已存进${provider.providerName}，${result.text}`;
+        reply = `用户在卡片上填了 ${entry.host} 的账号，${kept}，${result.text}`;
       }
     } catch (error) {
       const cancelledOnFillErr = cancelIfJobStopped(runtime, approval);
       if (cancelledOnFillErr) return cancelledOnFillErr;
+      runtime.loginSaves.forget(approval.id);
       const reason = hideSecrets(error, [password]);
       const flowReason = error instanceof LoginTargetMismatchError ? error.reason : "site_rejected";
       next = { ...entry, provider: provider.pluginId, username, state: "failed", result: reason };
@@ -1278,8 +1294,10 @@ async function answerLoginEntryApproval(runtime: HobRuntime, approval: Approval,
         siteError: reason,
         updatedAt: new Date().toISOString(),
       };
-      reply = `用户在卡片上填了 ${entry.host} 的账号，Hob 已存进${provider.providerName}，但没有填上：${reason}`;
+      reply = `用户在卡片上填了 ${entry.host} 的账号，${later ? "没有存进密码库" : kept}，网页上没有填上：${reason}`;
     }
+    // 登录得快的，走到这里时已经存好了
+    if (later) next = { ...next, saved: runtime.store.approval(approval.id)?.login?.entry?.saved ?? false };
   }
   const finalCancelled = cancelIfJobStopped(runtime, approval);
   if (finalCancelled) return finalCancelled;
@@ -1781,6 +1799,16 @@ export async function answerApproval(runtime: HobRuntime, approvalId: string, in
     }
     if (approval.app) return await runtime.apps.answerAccess(approval, input.key);
     if (approval.appRelease) return await answerAppReleaseApproval(runtime, approval, input.key);
+    if (approval.agentAsk) {
+      const chosen = input.key ? approval.options.find((item) => item.key === input.key) : undefined;
+      if (!chosen) return { status: 400, body: { error: "没有这个选项" } };
+      const answered: Approval = { ...approval, status: "answered", chosen: chosen.key, answeredAt: new Date().toISOString() };
+      store.saveApproval(answered);
+      if (answered.groupId) runtime.groups.publish(answered.groupId);
+      bus.emit({ type: "approval", approval: answered });
+      jobs.resolveAsk(answered, chosen.key);
+      return { status: 200, body: { approval: answered } };
+    }
     if (approval.desktopScreenDelete) return await answerDesktopScreenDeleteApproval(runtime, approval, input);
     if (approval.browserHandoff) return await answerBrowserHandoffApproval(runtime, approval, input);
     if (approval.browserUi) return await answerBrowserUiApproval(runtime, approval, input);

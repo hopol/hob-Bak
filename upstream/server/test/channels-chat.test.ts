@@ -339,7 +339,7 @@ describe("边写边显示", () => {
     hob.faux.setResponses([reply(LONG)] as never);
     fake.say("说详细点");
     await waitFor(() => fake.sent.length > 0);
-    expect(items().at(-1)).toMatchObject({ kind: "user" });
+    expect(items().at(-1)).toMatchObject({ kind: "assistant", streaming: true });
     await hob.runtime.router.waitIdle("hob");
     await settle();
     expect(fake.texts().join("\n\n")).toBe(LONG);
@@ -392,7 +392,7 @@ describe("一条线路拖不垮别人", () => {
 });
 
 describe("在聊天里答卡片", () => {
-  it("有按钮的平台：选项点一下，要打字的问一句，改的都是原来那条；没填全提示；交上去以后模型收到，按钮收起来", async () => {
+  it("有按钮的平台：选项点一下，要打字的问一句，改的都是原来那条；交上去以后模型收到，按钮收起来", async () => {
     const { fake } = await setup(FULL);
     hob.faux.setResponses([text(FORM), reply("订好了，下午两点码头见。")] as never);
     fake.say("帮我订船");
@@ -403,9 +403,6 @@ describe("在聊天里答卡片", () => {
     fake.press("下午");
     await settle();
     expect(labels()).toEqual(["上午", "✓ 下午", "✎ 电话", "订"]);
-    fake.press("订");
-    await settle();
-    expect(fake.notices.at(-1)).toBe("尚未填写：电话");
     fake.press("✎ 电话");
     await settle();
     expect(fake.sent.at(-1)!.text).toContain("请发送「电话」。");

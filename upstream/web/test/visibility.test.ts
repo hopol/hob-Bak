@@ -32,8 +32,9 @@ vi.mock("../src/api.ts", async (importOriginal) => {
       visibility: async (clientId: string, visible: boolean, target: string | null, opts?: { keepalive?: boolean }) => {
         visibilityCalls.push({ clientId, visible, target, opts });
       },
-      events: (h: { onReconnect: () => void }) => {
+      events: (h: { onOpen: () => void; onReconnect: () => void }) => {
         handlers.onReconnect = h.onReconnect;
+        h.onOpen();
         return () => undefined;
       },
     },
@@ -156,5 +157,25 @@ describe("reportVisibility 去重与重连补报", () => {
     emitDoc("visibilitychange");
     expect(visibilityCalls).toHaveLength(7);
     expect(visibilityCalls[6]).toMatchObject({ visible: true, target: "group:g1" });
+  });
+
+  it("一分钟没碰键盘鼠标就报看不见，再动一下马上报看得见", async () => {
+    await store.start();
+    await store.select("hob");
+    const now = vi.spyOn(Date, "now");
+    const t0 = Date.now();
+    now.mockReturnValue(t0);
+    emitWindow("pointermove");
+    visibilityCalls.length = 0;
+
+    now.mockReturnValue(t0 + 59_000);
+    store.reportVisibility();
+    expect(visibilityCalls).toEqual([]);
+    now.mockReturnValue(t0 + 61_000);
+    store.reportVisibility();
+    expect(visibilityCalls.map((call) => call.visible)).toEqual([false]);
+    emitWindow("keydown");
+    expect(visibilityCalls.map((call) => call.visible)).toEqual([false, true]);
+    now.mockRestore();
   });
 });

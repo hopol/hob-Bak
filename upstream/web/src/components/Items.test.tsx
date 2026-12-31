@@ -35,7 +35,7 @@ vi.mock("../store.ts", () => {
   };
 });
 vi.mock("./ImageGen.tsx", () => ({ ImageGenCard: ({ itemId }: { itemId: string }) => <div data-item-id={itemId}>生成的图片</div> }));
-vi.mock("./Markdown.tsx", () => ({ Markdown: () => null }));
+vi.mock("./Markdown.tsx", () => ({ Markdown: ({ text, className }: { text: string; className?: string }) => <div className={className}>{text}</div> }));
 
 import { ItemList, visibleItems } from "./Items.tsx";
 
@@ -254,7 +254,7 @@ describe("对话卡片出处", () => {
     expect(fillLoginFilled).not.toContain("reader@example.net");
     expect(fillLoginFilled).not.toContain("qacts");
     expect(fillLoginFilled).not.toContain("不允许");
-    expect(fillLoginFilled).not.toContain("我自己登录");
+    expect(fillLoginFilled).not.toContain("去网页上登录");
 
     const fillLoginSameUser = renderApproval({
       ...fillLoginBase,
@@ -389,7 +389,7 @@ describe("对话卡片出处", () => {
     vi.unstubAllGlobals();
   });
 
-  it("通行密钥的卡：登录那张和填密码同一套按钮；添加通行密钥那张只有「不允许」「允许」，没有「以后都允许」和「我自己登录」；来源行写「Hob · 通行密钥」", () => {
+  it("通行密钥的卡：登录那张和填密码同一套按钮；添加通行密钥那张只有「不允许」「允许」，没有「以后都允许」和「去网页上登录」；来源行写「Hob · 通行密钥」", () => {
     vi.stubGlobal("window", { matchMedia: () => ({ matches: false }) });
     const renderApproval = (approval: Approval) => {
       state.approvals = { [approval.id]: approval };
@@ -408,7 +408,7 @@ describe("对话卡片出处", () => {
     };
     const signIn = renderApproval(base);
     expect(signIn).toContain("Hob · 通行密钥");
-    expect(signIn).toContain("我自己登录");
+    expect(signIn).toContain("去网页上登录");
     expect(signIn).toContain("这次允许");
     expect(signIn).toContain("这个网站以后都允许");
     const register = renderApproval({
@@ -421,35 +421,10 @@ describe("对话卡片出处", () => {
     expect(register).toContain(">允许<");
     expect(register).not.toContain("这次允许");
     expect(register).not.toContain("以后都允许");
-    expect(register).not.toContain("我自己登录");
+    expect(register).not.toContain("去网页上登录");
   });
 
-  it("自己登录卡抓到登录以后多出一块：主机名、用户名、备注和存到哪；已有条目时是更新密码", () => {
-    vi.stubGlobal("window", { matchMedia: () => ({ matches: false }) });
-    const capture = { host: "chat.example.org", username: "lin@example.com", providers: [{ provider: "vault", providerName: "密码库" }, { provider: "bitwarden", providerName: "Bitwarden" }], state: "pending" as const };
-    const approval: Approval = {
-      id: "q-capture", assistantId: "hob", title: "需要登录：chat.example.org", options: [{ key: "A", label: "已登录" }],
-      status: "pending", source: "router", createdAt: "2026-01-01T00:00:00Z",
-      login: { site: "chat.example.org", reason: "这个网站只能用第三方账号登录", capture },
-    };
-    const html = (value: Approval) => {
-      state.approvals = { "q-capture": value };
-      return renderToStaticMarkup(<ItemList items={[{ kind: "question", id: "qi", at: "2026-01-01T00:00:00Z", approvalId: "q-capture" }]} />);
-    };
-    const fresh = html(approval);
-    expect(fresh).toContain("检测到已在 chat.example.org 登录 lin@example.com");
-    expect(fresh).toContain("备注");
-    expect(fresh).toContain("存进 密码库");
-    expect(fresh).toContain("不用");
-    expect(fresh).toContain("存到");
-    const existing = html({ ...approval, login: { ...approval.login!, capture: { ...capture, existing: { provider: "vault", providerName: "密码库", id: "v1", name: "chat.example.org", uris: ["https://chat.example.org"] } } } });
-    expect(existing).toContain("更新密码");
-    expect(existing).not.toContain("存进 密码库");
-    state.approvals = {};
-    vi.unstubAllGlobals();
-  });
-
-  it("群管理提示是按钮，旧提示和普通提示仍是文字", () => {
+  it("群管理提示点了去那个群，旧提示和普通提示不跳转，只限制长度", () => {
     vi.stubGlobal("window", { matchMedia: () => ({ matches: false }) });
     try {
       const at = "2026-01-01T00:00:00Z";
@@ -458,8 +433,8 @@ describe("对话卡片出处", () => {
       const ordinary: Item = { kind: "note", id: "n3", at, icon: "rule", text: "已修改规则" };
       const html = renderToStaticMarkup(<ItemList items={[linked, legacy, ordinary]} />);
       expect(html).toMatch(/<button class="sys-group"[^>]*>[\s\S]*?已修改群<\/button>/);
-      expect(html).not.toMatch(/<button[^>]*>[^<]*旧提示/);
-      expect(html).not.toMatch(/<button[^>]*>[^<]*已修改规则/);
+      expect(html).toMatch(/<button[^>]*class="sys-text two"[^>]*>旧提示/);
+      expect(html).toMatch(/<button[^>]*class="sys-text"[^>]*>已修改规则/);
       expect(html).toContain("旧提示");
       expect(html).toContain("已修改规则");
     } finally { vi.unstubAllGlobals(); }
@@ -576,7 +551,7 @@ describe("对话卡片出处", () => {
           },
         },
       });
-      expect(isolatedPassword).toContain("我自己登录");
+      expect(isolatedPassword).toContain("去网页上登录");
       expect(isolatedPassword).toContain("不允许");
       expect(isolatedPassword).toContain("这次允许");
       expect(isolatedPassword).toMatch(/hob-btn hob-btn-primary[^>]*>这次允许<\/button>/);
@@ -603,7 +578,7 @@ describe("对话卡片出处", () => {
           },
         },
       });
-      expect(isolatedPasskey).toContain("我自己登录");
+      expect(isolatedPasskey).toContain("去网页上登录");
       expect(isolatedPasskey).toMatch(/hob-btn hob-btn-primary[^>]*>这次允许<\/button>/);
       expect(isolatedPasskey).not.toContain("这个网站以后都允许");
 
@@ -694,7 +669,7 @@ describe("对话卡片出处", () => {
       expect(isolatedMultiPending).toContain("qfill-acts-three");
       expect(isolatedMultiPending).not.toContain("qfill-acts-multi");
       expect(isolatedMultiPending).not.toContain("这个网站以后都允许");
-      expect(isolatedMultiPending).toContain("我自己登录");
+      expect(isolatedMultiPending).toContain("去网页上登录");
 
       const isolatedAnswered = renderApproval({
         id: "ap-iso-answered",
@@ -833,6 +808,16 @@ describe("对话卡片出处", () => {
           createdAt: at,
           browserHandoff: { task: "拖动滑块完成 shop.example.com 的验证", url: "https://shop.example.com/verify", screenId: "sc-demo" },
         },
+        "ap-handoff-list": {
+          id: "ap-handoff-list",
+          assistantId: "hob",
+          title: "在浏览器打开",
+          options: [{ key: "A", label: "已完成" }],
+          status: "pending",
+          source: "router",
+          createdAt: at,
+          browserHandoff: { task: "请依次处理两个页面：\n1. 课表：用 `demo@example.org` 登录\n2. 相册：点「允许」" },
+        },
         "ap-handoff-done": {
           id: "ap-handoff-done",
           assistantId: "hob",
@@ -861,6 +846,10 @@ describe("对话卡片出处", () => {
       expect(primaryHtml).not.toContain("qhandoff-screen");
       expect(primaryHtml).not.toContain("qlogin-screen");
       expect(primaryHtml).not.toContain("项目演示后台");
+
+      const listHtml = renderToStaticMarkup(<ItemList items={[{ kind: "question", id: "q9", at, approvalId: "ap-handoff-list" }]} />);
+      // 正文交给 Markdown 画，换行和列表不丢
+      expect(listHtml).toContain('<div class="qhandoff-task">请依次处理两个页面：\n1. 课表');
 
       const namedHtml = renderToStaticMarkup(<ItemList items={[{ kind: "question", id: "q2", at, approvalId: "ap-named" }]} />);
       expect(namedHtml).toContain("登录 demo.example.org");

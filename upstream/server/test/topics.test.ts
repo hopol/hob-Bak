@@ -321,9 +321,10 @@ describe("话题的接口", () => {
       await waitFor(() => hob.runtime.store.groupItems(topic.id).some((item) => item.kind === "assistant"));
       await waitFor(() => hob.runtime.groups.summary(topic.id).busy.length === 0);
 
-      // 综合里：话题卡是群主落的，这一轮没有别的话
+      await waitFor(() => hob.runtime.groups.summary(group.id).busy.length === 0);
+      // 综合里：话题卡是群主落的，开完话题说了一句
       expect(hob.runtime.store.groupItems(group.id).find((item) => item.kind === "topic")).toMatchObject({ speaker: "hob", topicId: topic.id });
-      expect(hob.runtime.store.groupItems(group.id).filter((item) => item.kind === "assistant")).toHaveLength(0);
+      expect(hob.runtime.store.groupItems(group.id).filter((item) => item.kind === "assistant")).toMatchObject([{ text: "已安排。" }]);
       expect(topic).toMatchObject({ name: "相册备份出错", createdBy: "hob", parentId: group.id });
 
       // 话题里只有助手写的交接说明和显式文件
@@ -383,7 +384,7 @@ describe("话题的接口", () => {
       hob.faux.setResponses([text("接着办")]);
       const result = await toolOf(hob, "open_topic", group.id).execute("c", { topic: topic.id, note: "继续处理打印机问题。" });
       expect(isError(result)).toBe(false);
-      expect(textOf(result)).toBe(`已转到话题「打印机连不上」（${topic.id}），接下来在话题里处理。`);
+      expect(textOf(result)).toBe(`已转到话题「打印机连不上」，接下来在话题里处理。\ntopic：${topic.id}`);
       expect(hob.runtime.store.group(topic.id)?.closedAt).toBeUndefined();
       expect(hob.runtime.store.groupItems(group.id).find((item) => item.kind === "note" && item.text.startsWith("转到了话题"))).toMatchObject({
         speaker: "hob",
@@ -620,7 +621,7 @@ describe("交接：来由只从 requestItem 取", () => {
       hob.runtime.groups.deliverEvent = async (_gid, _aid, text) => { delivered.push(text); };
       const result = await toolOf(hob, "open_topic", group.id).execute("c", { title: "回 PR", note: "先看标题" });
       const topic = hob.runtime.groups.topicsOf(group.id)[0]!;
-      expect(textOf(result)).toBe(`话题「回 PR」（${topic.id}）已创建，交接说明已转过去，接下来在话题里处理。`);
+      expect(textOf(result)).toBe(`话题「回 PR」已创建，交接说明已转过去，接下来在话题里处理。\ntopic：${topic.id}`);
       expect(delivered.at(-1)).toBe("这个话题是你从综合创建的，用户已经切到这里等你接着办，这件事还没开始做。上面是交接说明。\n\n先看标题");
 
       // 转到已有话题：事件第一句换成「上面是…」

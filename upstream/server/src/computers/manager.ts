@@ -3,18 +3,23 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
+import { homedir, hostname, userInfo } from "node:os";
 import { join, posix } from "node:path";
 import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
 import { t } from "../../../shared/i18n.ts";
-import { DESKTOP, HOB_SIDE, parseComputerPlace, SYSTEMS, type ComputerPairing, type ComputerPlace, type ComputerView, type HobAddress } from "../../../shared/computers.ts";
+import { CODING_AGENT_ACCESS, computerExpired, DESKTOP, HOB_SIDE, parseComputerPlace, slashPath, SYSTEMS, type CodingAgentAccess, type ComputerAgent, type ComputerPairing, type ComputerPlace, type ComputerView, type HobAddress } from "../../../shared/computers.ts";
+import { CODING_AGENTS, codingAgentSpec, detect as detectCodingAgents, install as installCodingAgent, type CodingAgentSpec } from "./coding-agents.ts";
 import type { Bus } from "../bus.ts";
 import type { DesktopToolSession } from "../desktop-tools.ts";
 import { assistantFilesDir } from "../config.ts";
 import { dataDoc } from "../db.ts";
 import { checkSensitivePath } from "../files.ts";
+import { sandboxFor } from "../sandbox/index.ts";
+import { isHostHome } from "../user-context.ts";
 import { trimAgentsFile } from "../workspace.ts";
 import { connectCommands } from "./commands.ts";
+import { openHere, type HereLink } from "./here.ts";
 import { ComputerHub, MAX_MESSAGE, type ComputerLink } from "./hub.ts";
 import type { SessionComputers } from "./session-tools.ts";
 
@@ -24,14 +29,19 @@ interface ComputerRecord {
   hostname: string;
   platform: ComputerView["platform"];
   shell?: "powershell";
+  /** 接入到期以后是空的 */
   tokenHash: string;
   createdAt: string;
   lastSeenAt?: string;
+  expiresAt?: string;
   home?: string;
   assistants?: string[];
+  /** 用户允许在这台电脑上使用的编程助手及其权限（有这一项就是打开了，默认没有） */
+  agents?: Record<string, CodingAgentAccess>;
 }
 
 const PAIRING_MINUTES = 10;
+const TEMPORARY_MS = 24 * 60 * 60_000;
 const MAX_COMPUTERS = 20;
 /** 不用容易看混的字：0 O 1 I L */
 const CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -43,20 +53,47 @@ const same = (a: string, b: string): boolean => { const [x, y] = [Buffer.from(a)
 /** 用不了这台电脑。message 写给模型看：原因，和接下来能怎么做。 */
 export class ComputerError extends Error {}
 
+const shortName = (hostname: string): string => hostname.replace(/\.(local|lan|home)$/, "");
+
 /** 主机名变成 id：小写字母、数字、连字符，不和已有的、不和 hob 重名 */
 export function computerId(hostname: string, taken: ReadonlySet<string>): string {
-  const base = hostname.toLowerCase().replace(/\.(local|lan|home)$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 27).replace(/-+$/, "");
+  const base = shortName(hostname.toLowerCase()).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 27).replace(/-+$/, "");
   const name = base.length >= 2 && base !== HOB_SIDE ? base : "computer";
   for (let n = 1; ; n++) { const id = n === 1 ? name : `${name}-${n}`; if (!taken.has(id) && id !== DESKTOP) return id; }
 }
 
+/** 现在开着哪几个编程助手，写给模型看 */
+export function codingAgentsOn(agents: ReadonlyArray<{ id: string; computer: Pick<ComputerView, "name">; agent: Pick<CodingAgentSpec, "name">; access?: CodingAgentAccess }>): string {
+  const on = agents.flatMap(({ id, computer, agent, access }) => access ? [`${id}（电脑「${computer.name}」上的 ${agent.name}，${CODING_AGENT_ACCESS[access]}）`] : []);
+  return on.length ? `现在开启的：${on.join("、")}。` : "现在一个都没有开启。";
+}
+
+/** 用户点名的编程助手还没有开启。start_job 收到它就请用户开启（setup-cards.ts 的 askCodingAgent） */
+export class CodingAgentOff extends Error {
+  constructor(readonly computer: ComputerView, readonly agent: CodingAgentSpec) {
+    super(`用户没有开启电脑「${computer.name}」上的 ${agent.name}，任务没有开始。`);
+  }
+}
+
+interface ComputersDoc {
+  computers: ComputerRecord[];
+  here?: { agents?: Record<string, CodingAgentAccess> };
+}
+
 export class ComputerManager {
   private records: ComputerRecord[];
+  private hereAgents: Record<string, CodingAgentAccess>;
   private readonly doc;
   /** card 是带着这个码的接入卡 */
-  private readonly pairings = new Map<string, { until: number; card?: string }>();
+  private readonly pairings = new Map<string, { until: number; card?: string; temporary?: boolean }>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
   readonly hub: ComputerHub;
+  /** 本机：Hob 自己运行的地方，直接装的是这台电脑，Docker 里的是那个容器。只有机器主人有，Windows 上还不支持 */
+  here: boolean;
+  private hereCurrent?: HereLink;
+  private hereOpening?: Promise<HereLink>;
+  private closed = false;
+  private expiring?: NodeJS.Timeout;
   /** 能用的电脑变了（接入、移除、改名、改了谁能用），开着的会话要换工具说明 */
   onToolsChanged?: () => void;
   /** 用了哪张接入卡上的码、哪台连上来了：对话里的卡跟着变（setup-cards.ts） */
@@ -66,8 +103,11 @@ export class ComputerManager {
   private readonly unread = new Set<string>();
 
   constructor(private readonly home: string, private readonly bus: Bus, private readonly nameOf: (assistantId: string) => string) {
+    this.here = process.platform !== "win32" && isHostHome(home) && sandboxFor(home).kind === "local";
     this.doc = dataDoc(home, "system/computers.json");
-    this.records = this.doc.read<{ computers: ComputerRecord[] }>({ computers: [] }).computers;
+    const stored = this.doc.read<ComputersDoc>({ computers: [] });
+    this.records = stored.computers ?? [];
+    this.hereAgents = stored.here?.agents ? { ...stored.here.agents } : {};
     this.hub = new ComputerHub((id, online) => {
       const record = this.records.find((item) => item.id === id);
       if (!record) return;
@@ -80,17 +120,138 @@ export class ComputerManager {
       if (online && (this.unread.delete(id) || moved)) this.onToolsChanged?.();
       if (online) this.onOnline?.(this.view(id)!);
     });
+    this.expire();
+  }
+
+  /** 到期的断开、令牌作废，再等下一台到期 */
+  private expire(): void {
+    clearTimeout(this.expiring);
+    const timed = this.records.filter((record) => record.expiresAt && record.tokenHash), due = timed.filter((record) => computerExpired(record));
+    for (const record of due) {
+      record.tokenHash = "";
+      this.hub.drop(record.id, "这台电脑的接入已到期");
+    }
+    if (due.length) this.save();
+    const next = Math.min(...timed.filter((record) => !due.includes(record)).map((record) => Date.parse(record.expiresAt!)));
+    if (Number.isFinite(next)) this.expiring = setTimeout(() => this.expire(), next - Date.now()).unref();
   }
 
   private save(): void {
-    this.doc.write({ computers: this.records });
+    this.doc.write({
+      computers: this.records,
+      ...(Object.keys(this.hereAgents).length ? { here: { agents: this.hereAgents } } : {}),
+    });
     this.bus.emit({ type: "computers" });
   }
 
   list(): ComputerView[] {
-    return this.records.map(({ tokenHash: _, ...record }) => {
+    return this.records.map(({ tokenHash: _, agents: _agents, ...record }) => {
       const info = this.hub.link(record.id)?.info;
       return { ...record, online: !!info, ...(info ? { user: info.user, version: info.version, ...(info.folders ? { folders: info.folders } : {}) } : {}) };
+    });
+  }
+
+  /** 本机；不进 list() 和 usable() */
+  hereView(): ComputerView | undefined {
+    if (!this.here) return undefined;
+    const host = hostname();
+    let user: string | undefined;
+    try { user = userInfo().username; } catch { user = process.env.USER; }
+    return {
+      id: HOB_SIDE,
+      name: t("本机"),
+      hostname: shortName(host) || host,
+      platform: process.platform === "darwin" ? "darwin" : "linux",
+      ...(user ? { user } : {}),
+      home: slashPath(homedir()),
+      online: true,
+      createdAt: "",
+    };
+  }
+
+  /** 第一次用时打开本机连接，之后一直用同一条；失败了下次重新开 */
+  async openHere(): Promise<HereLink> {
+    if (this.closed) throw new ComputerError("Hob 正在关闭。");
+    if (this.hereCurrent && !this.hereCurrent.closed) return this.hereCurrent;
+    if (!this.hereOpening) {
+      const opening = openHere({ home: this.home }).then((link) => {
+        if (this.closed) { link.close(); throw new ComputerError("Hob 正在关闭。"); }
+        this.hereCurrent = link;
+        return link;
+      }).finally(() => {
+        if (this.hereOpening === opening) this.hereOpening = undefined;
+      });
+      this.hereOpening = opening;
+    }
+    const link = await this.hereOpening;
+    if (link.closed) {
+      if (this.hereCurrent === link) this.hereCurrent = undefined;
+      return this.openHere();
+    }
+    return link;
+  }
+
+  /** 拿到一条连接：hob 用这台机器自己的，别的电脑走 use()（没传 assistantId 时直接取在线连接）。 */
+  async linkFor(id: string, assistantId: string, log?: boolean): Promise<ComputerLink>;
+  async linkFor(id: string): Promise<ComputerLink | undefined>;
+  async linkFor(id: string, assistantId?: string, log = false): Promise<ComputerLink | undefined> {
+    if (id === HOB_SIDE) {
+      if (!this.here) throw new ComputerError("本机上的编程助手当前不可用。");
+      return this.openHere();
+    }
+    return assistantId ? this.use(assistantId, id, log) : this.hub.link(id);
+  }
+
+  private agentsOf(id: string): Record<string, CodingAgentAccess> | undefined {
+    if (id === HOB_SIDE) return this.here ? this.hereAgents : undefined;
+    return this.records.find((item) => item.id === id)?.agents;
+  }
+
+  /** 这台电脑上允许使用的编程助手及权限 */
+  allowedAgents(id: string): Record<string, CodingAgentAccess> {
+    const agents = this.agentsOf(id);
+    return agents ? { ...agents } : {};
+  }
+
+  /** 这台电脑上指定编程助手的权限；未开启返回 undefined */
+  agentAccess(id: string, agentId: string): CodingAgentAccess | undefined {
+    return this.agentsOf(id)?.[agentId];
+  }
+
+  /** 这个助手能用的电脑上，任务可以交给哪些编程助手。没开启的（没有 access）、电脑离线的也列出来：点名了要能说清为什么用不了 */
+  codingAgents(...assistantIds: string[]): { id: string; computer: ComputerView; agent: CodingAgentSpec; access?: CodingAgentAccess }[] {
+    const here = this.hereView();
+    const targets = [
+      ...(here ? [here] : []),
+      ...this.list().filter(({ platform, assistants }) => platform !== "win32" && (!assistants || assistantIds.some((id) => assistants.includes(id)))),
+    ];
+    return targets.flatMap((computer) => {
+      const allowed = this.allowedAgents(computer.id);
+      return CODING_AGENTS.map((agent) => ({ id: `${agent.id}@${computer.id}`, computer, agent, ...(allowed[agent.id] ? { access: allowed[agent.id] } : {}) }));
+    });
+  }
+
+  /** 查询这台电脑上安装了哪些编程助手；只在设置窗口打开、或者用户点名的还没开启时按需调用 */
+  async detectAgents(id: string, detector = detectCodingAgents): Promise<ComputerAgent[] | undefined> {
+    const isHere = id === HOB_SIDE;
+    const record = isHere ? undefined : this.records.find((item) => item.id === id);
+    if (isHere ? !this.here : !record) return undefined;
+    if (record?.platform === "win32") return [];
+    const existed = isHere && Boolean(this.hereCurrent && !this.hereCurrent.closed);
+    const link = await this.linkFor(id);
+    if (!link) throw new Error(t("电脑当前离线，无法查看编程助手。"));
+    if (existed && "refreshEnv" in link) await (link as HereLink).refreshEnv();
+    const found = await detector(link);
+    const agents = this.allowedAgents(id);
+    return found.map((item) => {
+      const access = !item.problem ? agents[item.id] : undefined;
+      return {
+        id: item.id,
+        name: item.name,
+        ...(item.version ? { version: item.version } : {}),
+        ...(item.problem ? { problem: item.problem } : {}),
+        ...(access ? { access } : {}),
+      };
     });
   }
 
@@ -105,7 +266,7 @@ export class ComputerManager {
 
   startPairing(
     address: string,
-    { now = Date.now(), minutes = PAIRING_MINUTES, card, addresses }: { now?: number; minutes?: number; card?: string; addresses?: HobAddress[] } = {},
+    { now = Date.now(), minutes = PAIRING_MINUTES, card, addresses, temporary }: { now?: number; minutes?: number; card?: string; addresses?: HobAddress[]; /** 只接入 24 小时 */ temporary?: boolean } = {},
   ): ComputerPairing {
     if (this.records.length >= MAX_COMPUTERS) throw new Error(t("最多接入 {max} 台电脑，请先移除不再使用的电脑。", { max: MAX_COMPUTERS }));
     for (const [key, { until }] of this.pairings) if (until <= now) this.pairings.delete(key);
@@ -113,7 +274,7 @@ export class ComputerManager {
     if (card) this.cancelPairing(card);
     const code = Array.from(randomBytes(8), (byte) => CODE_CHARS[byte % CODE_CHARS.length]).join("").replace(/^(.{4})/, "$1-");
     const until = now + minutes * 60_000;
-    this.pairings.set(hash(code), { until, ...(card ? { card } : {}) });
+    this.pairings.set(hash(code), { until, ...(card ? { card } : {}), ...(temporary ? { temporary } : {}) });
     return {
       code,
       expiresAt: new Date(until).toISOString(),
@@ -128,17 +289,25 @@ export class ComputerManager {
     for (const [key, pairing] of this.pairings) if (pairing.card === card) this.pairings.delete(key);
   }
 
-  /** 配对码只能用一次；不对或过期返回 undefined */
+  /**
+   * 配对码只能用一次；不对或过期返回 undefined。
+   * 24 小时的那种再接一次（主机名和系统都一样），还是原来那条：名称、允许的助手、绑定的目录都留着。
+   */
   pair(input: { code?: unknown; hostname?: unknown; platform?: unknown }, now = Date.now()): { id: string; token: string } | undefined {
     const key = hash(String(input.code ?? "").trim().toUpperCase());
     const pairing = this.pairings.get(key);
     if (!pairing || pairing.until <= now || typeof input.platform !== "string" || !Object.hasOwn(SYSTEMS, input.platform)) return undefined;
     this.pairings.delete(key);
     const hostname = String(input.hostname ?? "").replace(/[\p{C}]/gu, "").trim().slice(0, 100) || "computer";
-    const id = computerId(hostname, new Set(this.records.map((record) => record.id)));
+    const known = this.records.find((record) => record.expiresAt && record.platform === input.platform && shortName(record.hostname) === shortName(hostname));
+    const id = known?.id ?? computerId(hostname, new Set(this.records.map((record) => record.id)));
     const token = `hobc_${id}_${randomBytes(32).toString("base64url")}`;
-    this.records.push({ id, name: hostname.replace(/\.(local|lan|home)$/, ""), hostname, platform: input.platform as ComputerRecord["platform"], tokenHash: hash(token), createdAt: new Date(now).toISOString() });
+    const record = known ?? { id, name: shortName(hostname), hostname, platform: input.platform as ComputerRecord["platform"], tokenHash: "", createdAt: "" };
+    if (!known) this.records.push(record);
+    delete record.expiresAt;
+    Object.assign(record, { tokenHash: hash(token), createdAt: new Date(now).toISOString(), ...(pairing.temporary ? { expiresAt: new Date(now + TEMPORARY_MS).toISOString() } : {}) });
     this.save();
+    this.expire();
     this.onToolsChanged?.();
     if (pairing.card) this.onPaired?.(pairing.card, this.view(id)!);
     return { id, token };
@@ -147,19 +316,78 @@ export class ComputerManager {
   update(id: string, patch: { name?: unknown; assistants?: unknown }): ComputerView | undefined {
     const record = this.records.find((item) => item.id === id);
     if (!record) return undefined;
-    if (patch.name !== undefined) {
-      const name = typeof patch.name === "string" ? patch.name.trim() : "";
-      if (!name || name.length > 40) throw new Error(t("名称须为 1–40 字。"));
-      record.name = name;
-    }
-    if (patch.assistants === null) delete record.assistants;
-    else if (patch.assistants !== undefined) {
-      if (!Array.isArray(patch.assistants) || !patch.assistants.every((item) => typeof item === "string")) throw new Error(t("请选择允许使用的助手。"));
-      record.assistants = [...new Set(patch.assistants as string[])];
-    }
+    const validated = this.validatePatch(patch);
+    if (validated.name !== undefined) record.name = validated.name;
+    if (validated.assistants === null) delete record.assistants;
+    else if (validated.assistants !== undefined) record.assistants = validated.assistants;
     this.save();
     this.onToolsChanged?.();
     return this.view(id);
+  }
+
+  /** 设置页保存：新开启的编程助手先在电脑上安装连接组件，失败则不开启并返回原因。 */
+  async patch(
+    id: string,
+    patch: { name?: unknown; assistants?: unknown; agents?: unknown },
+    installer = installCodingAgent,
+  ): Promise<ComputerView | undefined> {
+    const isHere = id === HOB_SIDE;
+    const record = isHere ? undefined : this.records.find((item) => item.id === id);
+    if (isHere ? !this.here : !record) return undefined;
+    const validated = isHere ? {} : this.validatePatch(patch);
+    let nextAgents: Record<string, CodingAgentAccess> | undefined;
+    if (patch.agents !== undefined) {
+      if (!patch.agents || typeof patch.agents !== "object" || Array.isArray(patch.agents)) {
+        throw new Error(t("编程助手设置无效。"));
+      }
+      const parsed: Record<string, CodingAgentAccess> = {};
+      for (const [agentId, value] of Object.entries(patch.agents as Record<string, unknown>)) {
+        if (!codingAgentSpec(agentId) || (value !== "full" && value !== "ask")) {
+          throw new Error(t("编程助手设置无效。"));
+        }
+        parsed[agentId] = value;
+      }
+      nextAgents = parsed;
+      const prev = this.allowedAgents(id);
+      const added = Object.keys(nextAgents).filter((agentId) => !(agentId in prev));
+      if (added.length) {
+        if (record?.platform === "win32") throw new Error(t("暂不支持在 Windows 电脑上使用编程助手。"));
+        const link = await this.linkFor(id);
+        if (!link) throw new Error(t("电脑当前离线，无法开启编程助手。"));
+        for (const agentId of added) {
+          await installer(link, agentId);
+        }
+      }
+    }
+    if (record) {
+      if (validated.name !== undefined) record.name = validated.name;
+      if (validated.assistants === null) delete record.assistants;
+      else if (validated.assistants !== undefined) record.assistants = validated.assistants;
+      if (nextAgents !== undefined) {
+        if (Object.keys(nextAgents).length) record.agents = nextAgents;
+        else delete record.agents;
+      }
+    } else if (nextAgents !== undefined) {
+      this.hereAgents = nextAgents;
+    }
+    this.save();
+    this.onToolsChanged?.();
+    return isHere ? this.hereView() : this.view(id);
+  }
+
+  private validatePatch(patch: { name?: unknown; assistants?: unknown }): { name?: string; assistants?: string[] | null } {
+    const out: { name?: string; assistants?: string[] | null } = {};
+    if (patch.name !== undefined) {
+      const name = typeof patch.name === "string" ? patch.name.trim() : "";
+      if (!name || name.length > 40) throw new Error(t("名称须为 1–40 字。"));
+      out.name = name;
+    }
+    if (patch.assistants === null) out.assistants = null;
+    else if (patch.assistants !== undefined) {
+      if (!Array.isArray(patch.assistants) || !patch.assistants.every((item) => typeof item === "string")) throw new Error(t("请选择允许使用的助手。"));
+      out.assistants = [...new Set(patch.assistants as string[])];
+    }
+    return out;
   }
 
   remove(id: string): boolean {
@@ -177,7 +405,7 @@ export class ComputerManager {
     socket.on("error", () => undefined);
     const token = /^Bearer (.+)$/i.exec(req.headers.authorization ?? "")?.[1]?.trim() ?? "";
     const record = this.records.find((item) => item.id === TOKEN.exec(token)?.[1]);
-    if (!record || !same(record.tokenHash, hash(token))) {
+    if (!record || computerExpired(record) || !same(record.tokenHash, hash(token))) {
       socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
@@ -187,6 +415,11 @@ export class ComputerManager {
   }
 
   close(): void {
+    this.closed = true;
+    clearTimeout(this.expiring);
+    this.hereCurrent?.close();
+    this.hereCurrent = undefined;
+    this.hereOpening = undefined;
     this.hub.close();
     this.wss.close();
   }
@@ -202,6 +435,7 @@ export class ComputerManager {
       const others = usable.length ? `你能用的电脑：${usable.map((item) => item.id).join("、")}。` : "用户现在没有给你用的电脑，可以在「设置 → 电脑」里接入。";
       throw new ComputerError(record ? `用户没有允许你使用电脑 ${id}。${others}` : `没有接入叫 ${id} 的电脑。${others}`);
     }
+    if (computerExpired(record)) throw new ComputerError(`电脑 ${id} 只接入了 24 小时，已经到期，没有执行。要继续用，请用户重新接入：主助手可以用 connect_computer 发接入卡，用户也可以到「设置 → 电脑」里操作；接好以后还是 ${id}，设置和绑定的目录都在。不要换到别的地方执行同一件事，除非用户同意。`);
     const link = this.hub.link(id, log ? this.nameOf(assistantId) : undefined);
     if (!link) throw new ComputerError(`电脑 ${id} 现在离线${record.lastSeenAt ? `（最后在线 ${record.lastSeenAt}）` : ""}，没有执行。它可能关机、睡眠或断网了，需要用户让它恢复连接；不要换到别的地方执行同一件事，除非用户同意。`);
     return link;

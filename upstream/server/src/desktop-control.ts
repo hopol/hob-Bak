@@ -156,7 +156,18 @@ export function createDesktopUpgrade(runtime: HobRuntime, options?: { handshakeT
     const target = new URL(`/vnc/${screen}`, connection.url);
     target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
     if (preview) target.searchParams.set("preview", "1");
-    const upstream = new WebSocket(target, { headers: { Authorization: `Bearer ${connection.token}` }, perMessageDeflate: false });
+    const headers = { Authorization: `Bearer ${connection.token}` };
+    const upstream = new WebSocket(target, { headers, perMessageDeflate: false });
+    // 预览连接改成在看、接管：画面接着用这一条，另向云桌面挂一条不带 preview 的，只为让它算作观看者
+    let viewer: WebSocket | undefined;
+    const setWatching = (on: boolean) => {
+      if (!preview || on === Boolean(viewer)) return;
+      if (!on) { viewer?.close(); viewer = undefined; return; }
+      const url = new URL(target);
+      url.searchParams.delete("preview");
+      viewer = new WebSocket(url, { headers, perMessageDeflate: false });
+      viewer.on("error", (error) => console.error("云桌面观看状态上报失败：", error.message));
+    };
     let settled = false;
     let upgraded = false;
     const failed = () => {
@@ -190,7 +201,12 @@ export function createDesktopUpgrade(runtime: HobRuntime, options?: { handshakeT
         upstream.on("message", (data, binary) => relay(upstream, ws, data, binary));
         ws.on("message", (data, binary) => {
           try {
-            if (!binary) throw new Error("RFB 需要二进制数据");
+            if (!binary) {
+              const text = String(data);
+              if (text !== "watch" && text !== "preview") throw new Error("RFB 需要二进制数据");
+              setWatching(text === "watch");
+              return;
+            }
             for (const message of filter.push(Buffer.from(data as Buffer))) if (upstream.readyState === WebSocket.OPEN) upstream.send(message);
           } catch (error) { console.error("云桌面协议错误：", error instanceof Error ? error.message : String(error)); ws.close(1002, "RFB 协议错误"); }
         });
@@ -206,7 +222,7 @@ export function createDesktopUpgrade(runtime: HobRuntime, options?: { handshakeT
           ws.ping();
         }, heartbeatMs);
         recheck.unref();
-        ws.on("close", () => { clearInterval(recheck); runtime.desktopControl.disconnected(client, screen); upstream.close(); });
+        ws.on("close", () => { clearInterval(recheck); setWatching(false); runtime.desktopControl.disconnected(client, screen); upstream.close(); });
         upstream.on("close", () => ws.close());
       });
     });

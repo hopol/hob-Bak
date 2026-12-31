@@ -110,7 +110,7 @@ describe("hobAddresses 与接入电脑地址选择", () => {
   it("没有任何可用地址时给出明确报错", () => {
     const hob = setup({ host: "127.0.0.1" });
     expect(() => pickHobAddress(hob.runtime, "http://hob.example.com")).toThrow(
-      "当前打开 Hob 的地址不能用于接入电脑，请改用 https 地址或 IP 地址打开 Hob 后重试。",
+      "当前打开 Hob 的地址不能在其他设备上使用，请改用 https 地址或 IP 地址打开 Hob 后重试。",
     );
   });
 

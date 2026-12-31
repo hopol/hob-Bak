@@ -171,19 +171,16 @@ it("插件的卡只看不操作、内容会变：换成新画的图", async () =
   expect(fake.sent().map(({ method, args }) => [method, args.message_id, args.media.type])).toEqual([["editMessageMedia", 9, "photo"], ["editMessageMedia", 9, "photo"], ["editMessageMedia", 9, "document"]]);
 });
 
-it("卡片：按钮带编号回来，漏填弹提示，原消息换成结果；提示过了时限就发一条", async () => {
+it("卡片：按钮带编号回来，原消息换成结果；提示过了时限就发一条", async () => {
   await setup();
   hob.faux.setResponses([text('<card title="订座"><input name="who" label="名字" required /><button submit variant="danger">就订这个</button></card>'), text("订好了")]);
   fake.say("帮我订座");
   await until(() => fake.sent().length);
   expect(fake.sent()[0]!.args.reply_markup.inline_keyboard.flat()).toMatchObject([{ text: expect.stringContaining("名字") }, { text: "就订这个", style: "danger" }]);
   const answers = () => fake.calls.filter((call) => call.method === "answerCallbackQuery").map((call) => call.args.text);
-  fake.press("就订这个");
-  await until(() => answers().length);
-  expect(answers()[0]).toContain("名字");
   fake.press("✎ 名字");
   await until(() => fake.sent().length === 2);
-  expect(answers()).toHaveLength(2); // 每次都应一声，按钮才不会一直转
+  expect(answers()).toHaveLength(1); // 每次都应一声，按钮才不会一直转
   fake.say("小满");
   // 答完了，问的那句底下不再留着「取消」
   await until(() => fake.sent().filter((call) => call.method === "editMessageText").length === 2);

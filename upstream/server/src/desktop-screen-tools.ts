@@ -12,6 +12,7 @@ import type {
   Place,
 } from "../../shared/types.ts";
 import {
+  type DesktopProxyCredentials,
   formatDesktopProxyEndpoint,
   formatDesktopProxySummary,
   hasForbiddenProxyCredentialKey,
@@ -112,7 +113,7 @@ export const START_JOB_DESKTOP_SCHEMA = Type.Optional(Type.Object({
     description: "仅 mode=\"ephemeral\" 有效：引用「设置 → 云桌面」中已配置的命名出口代理预设 ID；配置代理时自动启用独立登录，不可与 proxy 同时传入。",
   })),
   proxy: Type.Optional(Type.String({
-    description: "仅 mode=\"ephemeral\" 有效：无认证的出口代理地址（http://、https://、socks5://、socks5h://）；严禁传用户名或密码（带认证代理请用 proxy_preset）；配置代理时自动启用独立登录。",
+    description: "仅 mode=\"ephemeral\" 有效：无认证的出口代理地址（http://、https://、socks5://、socks5h://），不带用户名和密码；要认证的代理用 proxy_preset；配置代理时自动启用独立登录。",
   })),
   proxy_source: Type.Optional(Type.Union([Type.Literal("default"), Type.Literal("direct")], {
     description: "create 时可选：不传代理参数时默认跟随「设置 → 云桌面」的默认出口；填 direct 明确直连。配置 proxy 或 proxy_preset 时来源固定为本屏代理。",
@@ -757,7 +758,10 @@ export const ROUTER_DESKTOP_SCREEN_PARAMS = Type.Object({
     description: "create/update 时可选：引用「设置 → 云桌面」中已配置的命名出口代理预设 ID（仅独立登录屏可用）；update 传 null 可清除代理改回直连。不可与 proxy 同时传入。",
   })),
   proxy: Type.Optional(Type.Union([Type.String(), Type.Null()], {
-    description: "create/update 时可选：无认证出口代理地址（http://、https://、socks5://、socks5h://，仅独立登录屏可用）；严禁在参数中传用户名或密码（带认证代理请用 proxy_preset）；update 传 null 可清除代理改回直连。",
+    description: "create/update 时可选：出口代理地址（http://、https://、socks5://、socks5h://，仅独立登录屏可用），不带用户名和密码；update 传 null 可清除代理改回直连。",
+  })),
+  proxy_secret: Type.Optional(Type.String({
+    description: "proxy 要账号密码时填，长期屏可用：密码库里那一条的名字。你自己生成的先用 save_secret 存，用户手里的先用 use_secret（account: true）取，再填同一个名字，Hob 取出来只用在这块屏幕上。",
   })),
   proxy_source: Type.Optional(Type.Union([Type.Literal("default"), Type.Literal("direct")], {
     description: "create/update 时可选：不传代理参数时跟随默认出口；填 direct 明确直连；list 返回 default、screen 或 direct 三种来源。",
@@ -803,7 +807,7 @@ const WORKER_DESKTOP_SCREEN_PARAMS = Type.Object({
     description: "create 时可选：引用「设置 → 云桌面」中已配置的命名出口代理预设 ID；配置代理时自动启用独立登录，不可与 proxy 同时传入。",
   })),
   proxy: Type.Optional(Type.String({
-    description: "create 时可选：无认证出口代理地址（http://、https://、socks5://、socks5h://）；严禁在参数中传用户名或密码（带认证代理请用 proxy_preset）；配置代理时自动启用独立登录。",
+    description: "create 时可选：无认证出口代理地址（http://、https://、socks5://、socks5h://），不带用户名和密码；要认证的代理用 proxy_preset；配置代理时自动启用独立登录。",
   })),
   proxy_source: Type.Optional(Type.Union([Type.Literal("default"), Type.Literal("direct")], {
     description: "create 时可选：不传代理参数时跟随默认出口；填 direct 明确直连；配置 proxy 或 proxy_preset 时使用本屏代理。",
@@ -895,6 +899,15 @@ function parseCreateEnvOptions(input: Record<string, unknown>): {
   };
 }
 
+/** proxy_secret：代理的账号密码由 Hob 从密码库取，存在这块屏幕上，助手看不到 */
+async function proxyLogin(runtime: HobRuntime, assistantId: string, place: Place | undefined, input: Record<string, unknown>, proxy: DesktopScreenProxyInfo | undefined): Promise<{ proxy?: DesktopScreenProxyInfo; proxyCredentials?: DesktopProxyCredentials }> {
+  if (!filled(input.proxy_secret)) return {};
+  if (!proxy) throw new Error("proxy_secret 要和 proxy 一起填：proxy 写代理的地址，proxy_secret 写密码库里那一条的名字。");
+  const name = String(input.proxy_secret).trim(), proxyCredentials = await runtime.secretUse.take(assistantId, place, name);
+  if (!proxyCredentials.username) throw new Error(`「${name}」里只有密码，没有用户名。你自己存的，用 save_secret 加上 account 再存一次；用户填的，用 use_secret 加上 account: true 和 fresh: true 请他重新填。`);
+  return { proxy: { ...proxy, hasAuth: true }, proxyCredentials };
+}
+
 /**
  * 助手（Router）使用的云桌面屏幕管理工具（单聊、话题、群聊共用）。
  * - 支持 list / create(ephemeral|named) / use / close；
@@ -913,7 +926,7 @@ export function buildRouterDesktopScreenTool(
   return {
     name: "desktop_screen",
     label: "云桌面屏幕",
-    description: "管理当前助手的云桌面屏幕：list 列出屏幕与当前绑定；create 新建临时屏或长期屏（支持可选 proxy_preset/无认证 proxy、timezone、lang；配置代理自动启用独立登录，登录隔离创建后不可改）；use 切换当前会话屏幕（支持 \"primary\" 切回主屏，不删除数据）；update 修改长期屏的名称、用途、代理、时区或语言（须空闲无占用，临时屏与主屏不可修改）；promote 将本助手名下正在使用的临时屏原地转为长期屏（保留浏览器登录态、标签页与文件，解除自动销毁，需填 screen_id 与 name，可选 purpose）；close 关闭本会话临时屏，或对长期屏发出用户确认卡后再删除（主屏不可删）。",
+    description: "管理当前助手的云桌面屏幕：list 列出屏幕与当前绑定；create 新建临时屏或长期屏（支持可选 proxy_preset、proxy（长期屏可加 proxy_secret）、timezone、lang；配置代理自动启用独立登录，登录隔离创建后不可改）；use 切换当前会话屏幕（支持 \"primary\" 切回主屏，不删除数据）；update 修改长期屏的名称、用途、代理、时区或语言（须空闲无占用，临时屏与主屏不可修改）；promote 将本助手名下正在使用的临时屏原地转为长期屏（保留浏览器登录态、标签页与文件，解除自动销毁，需填 screen_id 与 name，可选 purpose）；close 关闭本会话临时屏，或对长期屏发出用户确认卡后再删除（主屏不可删）。",
     parameters: ROUTER_DESKTOP_SCREEN_PARAMS,
     execute: async (_id: string, params: any, signal?: AbortSignal) => {
       if (!isDesktopEnabled(runtime)) return fail("云桌面没有开启。");
@@ -956,6 +969,8 @@ export function buildRouterDesktopScreenTool(
             }
             const envParsed = parseCreateEnvOptions(input);
             if ("error" in envParsed) return fail(envParsed.error);
+            if (filled(input.proxy_secret) && kind !== "named") return fail("proxy_secret 只有长期屏（kind=\"named\"）能用；临时屏要账号密码的代理用 proxy_preset。");
+            const login = await proxyLogin(runtime, assistantId, place, input, envParsed.proxy);
 
             const shouldSwitch = input.switch !== false;
             const liveDesktop = currentDesktop();
@@ -968,6 +983,7 @@ export function buildRouterDesktopScreenTool(
               ...(envParsed.proxySource !== undefined ? { proxySource: envParsed.proxySource } : {}),
               ...(envParsed.proxyPresetId !== undefined ? { proxyPresetId: envParsed.proxyPresetId } : {}),
               ...(envParsed.proxy !== undefined ? { proxy: envParsed.proxy } : {}),
+              ...login,
               ...(envParsed.timezone !== undefined ? { timezone: envParsed.timezone } : {}),
               ...(envParsed.lang !== undefined ? { lang: envParsed.lang } : {}),
               ...(kind === "ephemeral"
@@ -1061,6 +1077,7 @@ export function buildRouterDesktopScreenTool(
                 patch.proxy = parseDesktopProxyUrl(input.proxy, { allowCredentials: false }).info;
               }
             }
+            Object.assign(patch, await proxyLogin(runtime, assistantId, place, input, patch.proxy ?? undefined));
             if (input.timezone !== undefined) {
               hasAny = true;
               if (input.timezone === null || input.timezone === "") {

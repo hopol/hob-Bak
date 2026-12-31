@@ -1,16 +1,18 @@
 // 左栏：搜索和回首页 + 置顶助手和群 + 首页各组（待确认 / 进行中 / 对话 / 最近任务 / 定时任务）。
 // 收藏、知识库、插件、设置在竖栏底部「我」的菜单里；左栏只放对话列表。
 // 置顶跟着整栏一起滚；置顶头像可以按住拖着换位置。
-import { memo, useMemo } from "react";
+import { asksUser } from "../../../shared/activity-text.ts";
+import { Fragment, memo, useMemo } from "react";
 import { createPortal } from "react-dom";
 import type { Me } from "../../../shared/accounts.ts";
 import { t } from "../../../shared/i18n.ts";
 import { hasAccount } from "../account.ts";
-import { conversations, pinList } from "../home.ts";
+import { conversations, gridPins } from "../home.ts";
+import { RailApps, pinnedApps } from "./AppPins.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { useRows } from "../motion.ts";
 import { goHome, openFeed, openKnowledge, openApps, openPlugins, openSettings, openSettingsSection, openStars, setNotice, shallow, signOut, toggleSideCollapsed, useAppSelect, type State } from "../store.ts";
-import { useHostedNews } from "../hosted.tsx";
+import { hostedPages, useHostedNews } from "../hosted.tsx";
 import { cmdkShortcut, triggerCommandPalette } from "./CommandPalette.tsx";
 import { HomeSections, pinLayout, Pin } from "./HomeSections.tsx";
 import { GroupPin } from "./Groups.tsx";
@@ -32,19 +34,21 @@ const pickSidebar = (s: State) => ({
 const pickRail = (s: State) => ({
   me: s.me,
   page: s.page,
+  section: s.section,
   feedUnreadCount: s.feedUnreadCount,
   feed: s.feed,
   approvals: s.approvals,
   update: s.update,
   pluginUpdates: s.pluginUpdates,
   appUpdates: s.appUpdates,
+  apps: s.apps,
   desktop: s.desktop,
 });
 
 export const Sidebar = memo(function Sidebar() {
   const s = useAppSelect(pickSidebar, shallow);
   const pins = useMemo(
-    () => pinList(conversations(s.assistants, s.groups, s.approvals, s.assistantTopics, s.delegations), ""),
+    () => gridPins(conversations(s.assistants, s.groups, s.approvals, s.assistantTopics, s.delegations)),
     [s.assistants, s.groups, s.approvals, s.assistantTopics, s.delegations],
   );
   const drag = usePinDrag(pins, false);
@@ -128,9 +132,11 @@ export const Rail = memo(function Rail({ fixed }: { fixed?: boolean }) {
   const fresh = s.feedUnreadCount ?? s.feed.filter((post) => post.unread).length;
   // 首页那格和手机标签栏一样，写等你处理的件数（审批、回答、登录）
   const waiting = useMemo(
-    () => Object.values(s.approvals ?? {}).filter((a) => a.status === "pending" && a.source !== "job").length,
+    () => Object.values(s.approvals ?? {}).filter((a) => a.status === "pending" && asksUser(a)).length,
     [s.approvals],
   );
+  // 竖栏上另有一格的页面开着时，选中的是那一格，不是头像
+  const ownPage = s.page === "settings" ? hostedPages.find((page) => page.rail && page.id === s.section && page.shown(s.me)) : undefined;
   const desktopUpdate = s.desktop?.needsUpdate === true;
   const updateVersion = availableVersion(s.update);
   const pluginUpdateCount = (s.pluginUpdates ?? []).length;
@@ -160,13 +166,15 @@ export const Rail = memo(function Rail({ fixed }: { fixed?: boolean }) {
   return (
     <nav className={`rail${fixed ? " fixed" : ""}`} aria-label={t("导航")}>
       {item("side-home", home, "home", t("首页"), () => goHome(), waiting ? { count: waiting, needs: true } : undefined)}
-      {item("side-feed", s.page === "feed", "spark", t("动态"), openFeed, fresh ? { count: fresh } : undefined)}
-      {item("rail-apps", s.page === "apps", "apps", t("应用"), openApps, appUpdateCount ? "dot" : undefined, appUpdateLabel)}
+      {item("side-feed", s.page === "feed", "spark", t("发现"), openFeed, fresh ? { count: fresh } : undefined)}
+      {/* 应用页里左边就是列表，不再展开 */}
+      <RailApps pins={s.page === "apps" ? [] : pinnedApps(s.apps)} onAll={openApps}>{item("rail-apps", s.page === "apps", "apps", t("应用"), openApps, appUpdateCount ? "dot" : undefined, appUpdateLabel)}</RailApps>
       {item("rail-stars", s.page === "stars", "star", t("收藏"), openStars)}
       {item("rail-knowledge", s.page === "knowledge", "archive", t("知识库"), openKnowledge)}
       {item("rail-plugins", s.page === "plugins", "plugin", t("插件"), () => openPlugins(), pluginUpdateCount ? "dot" : undefined, pluginUpdateLabel)}
       <span className="sp" />
-      {s.me && hasAccount(s.me) ? <AccountButton me={s.me} on={s.page === "settings"} news={settingsUpdateLabel} />
+      {hostedPages.map(({ id, icon, rail, shown }) => (rail && shown(s.me) ? <Fragment key={id}>{item(`rail-${id}`, ownPage?.id === id, icon, rail(), () => openSettingsSection(id))}</Fragment> : null))}
+      {s.me && hasAccount(s.me) ? <AccountButton me={s.me} on={s.page === "settings" && !ownPage} news={settingsUpdateLabel} />
         : item("rail-settings", s.page === "settings", "gear", t("设置"), openSettings, settingsUpdateLabel ? "dot" : undefined, settingsUpdateLabel)}
     </nav>
   );

@@ -6,11 +6,13 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getMimeType } from "hono/utils/mime";
 import {
   assistantColorOf,
   avatarSeriesDirName,
   characterForFace,
   getAvatarSeries,
+  renderAvatar,
   type AvatarSeries,
   type GeneratedAvatarCharacter,
   type ImageAvatarCharacter,
@@ -380,6 +382,20 @@ export class AvatarGenManager {
     const source = getAvatarSeries(sourceId);
     const character = characterForFace(source, faceId);
     return character ? this.characterReferenceFile(source, character.id) : undefined;
+  }
+
+  /** 一个头像照现在这套系列画出来，做成 data 地址：给应用的页面用，它不一定带着登录来取图。 */
+  avatarData(sprite: string): string {
+    const series = getAvatarSeries(this.runtime.settings.settings.general.avatarSeries);
+    const art = renderAvatar({ series, sprite });
+    if (art.kind === "image") {
+      const file = this.characterImageFile(series, art.src, basename(art.src, extname(art.src)));
+      return file ? `data:${getMimeType(file) ?? "image/webp"};base64,${readFileSync(file).toString("base64")}` : "";
+    }
+    const svg = art.kind === "pixel"
+      ? `<svg xmlns="http://www.w3.org/2000/svg" width="${art.size}" height="${art.size}" viewBox="${art.offset[0]} ${art.offset[1]} ${art.size} ${art.size}" shape-rendering="crispEdges">${art.rows.flatMap((row, y) => [...row].map((ch, x) => (art.pal[ch] ? `<path fill="${art.pal[ch]}" d="M${x} ${y}h1v1h-1z"/>` : ""))).join("")}</svg>`
+      : `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 ${art.viewBoxSize} ${art.viewBoxSize}">${[...art.bodyParts, ...art.eyeParts].map((part) => `<path d="${part.d}" fill="${part.fill}" stroke="${part.stroke}" stroke-width="${part.strokeWidth ?? 0}" stroke-linecap="${part.strokeLinecap ?? "butt"}" stroke-linejoin="${part.strokeLinejoin ?? "miter"}"/>`).join("")}</svg>`;
+    return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
   }
 
   /** 一个图片系列角色的图在本机的位置：插件装的在插件目录，生成出来的在 avatars/<系列 id>/，自带的在前端静态目录。 */

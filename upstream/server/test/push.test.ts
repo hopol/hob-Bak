@@ -158,7 +158,7 @@ describe("推送存储", () => {
     try {
       hob.runtime.push.subscribe(subscription("a"), "iPhone");
       await hob.runtime.push.test();
-      expect(fake.sent[0]?.subject).toBe("https://github.com/FFatTiger/hob");
+      expect(fake.sent[0]?.subject).toBe("https://github.com/hob-bot/hob-bot");
 
       const current = hob.runtime.settings.get();
       hob.runtime.settings.patch(current.revision, { push: { email: "me@example.com" } });
@@ -212,6 +212,7 @@ describe("推送触发规则", () => {
       fake.sent.pop();
 
       // 页面在前台：一个可见客户端就够了
+      hob.runtime.push.attachClient("c1");
       hob.runtime.push.setVisibility("c1", true);
       pushApproval(deps, approvalOf("hob", "换个标题"));
       await flush();
@@ -246,6 +247,7 @@ describe("推送触发规则", () => {
     try {
       hob.runtime.push.subscribe(subscription("a"), "iPhone");
       // 人在前台，但停在首页：推送先排队，等一会儿再看
+      hob.runtime.push.attachClient("c1");
       hob.runtime.push.setVisibility("c1", true, null);
       const deps = {
         push: hob.runtime.push,
@@ -314,6 +316,11 @@ describe("推送触发规则", () => {
       expect(hob.runtime.push.hasVisible()).toBe(true);
       detachSecond();
       expect(hob.runtime.push.hasVisible()).toBe(false);
+
+      // 「看着」的上报比断开晚到：没有连接的不算，不然以后的推送全被拦下
+      hob.runtime.push.setVisibility("c1", true, "assistant:hob");
+      expect(hob.runtime.push.hasVisible("assistant:hob")).toBe(false);
+      expect(hob.runtime.push.hasAnyVisible()).toBe(false);
     } finally {
       hob.close();
     }
@@ -427,6 +434,7 @@ describe("推送接口", () => {
           body: JSON.stringify(body),
         });
       expect((await post({ visible: true })).status).toBe(400);
+      hob.runtime.push.attachClient("old");
       expect((await post({ clientId: "old", visible: true })).status).toBe(200);
       const result = await hob.runtime.push.send({ title: "Hob", body: "x", url: "/" }, "group:g1");
       expect(result).toMatchObject({ sent: 0, skipped: "visible" });
@@ -529,6 +537,7 @@ describe("PushService 单独用", () => {
       const clock = fakeClock();
       const service = new PushService({ home, email: () => "", sender: fake.sender, defer: clock.defer });
       service.subscribe(subscription("a"), "iPhone");
+      service.attachClient("c1");
       service.setVisibility("c1", true, "group:g2");
 
       let unread = 1;
@@ -553,6 +562,12 @@ describe("PushService 单独用", () => {
       await clock.advance();
       expect(fake.sent).toHaveLength(1);
 
+      // 看了一眼就走开、还没处理 -> 离开后补推
+      service.setVisibility("c1", true, null);
+      await clock.advance();
+      expect(fake.sent).toHaveLength(2);
+      fake.sent.pop();
+
       // 没有客户端开着 Hob：不看 stillNeeded，马上推
       service.setVisibility("c1", false);
       expect(await service.send(payload, "group:g1", { stillNeeded: () => false })).toMatchObject({ sent: 1 });
@@ -569,6 +584,7 @@ describe("PushService 单独用", () => {
       const clock = fakeClock();
       const service = new PushService({ home, email: () => "", sender: fake.sender, defer: clock.defer });
       service.subscribe(subscription("a"), "iPhone");
+      service.attachClient("c1");
       service.setVisibility("c1", true, null);
       for (const body of ["一", "二", "三"]) {
         expect(await service.send({ title: "Hob", body, url: "/?a=hob" }, "assistant:hob")).toMatchObject({ skipped: "deferred" });
@@ -661,6 +677,38 @@ describe("传输层与瞬断重试", () => {
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("网络断开几分钟：一直补发到恢复；期间看过了，或同一个对话有了更新的一条，旧的就不补", async () => {
+    const home = mkdtempSync(join(tmpdir(), "hob-push-outage-"));
+    try {
+      let down = true;
+      const tried: string[] = [];
+      const got: string[] = [];
+      const sender: PushSender = async (_target, payload) => {
+        const { body } = JSON.parse(payload) as { body: string };
+        tried.push(body);
+        if (down) throw new TypeError("fetch failed");
+        got.push(body);
+      };
+      const service = new PushService({ home, email: () => "", sender, retryDelaysMs: Array(1000).fill(2) });
+      service.subscribe(subscription("a"), "iPhone");
+      let read = false;
+      const push = (body: string, target: string) => service.send({ title: "Hob", body, url: "/" }, target, { stillNeeded: () => !(read && target === "assistant:read") });
+      const times = (body: string) => tried.filter((item) => item === body).length;
+      const old = push("旧的", "assistant:hob");
+      const seen = push("看过的", "assistant:read");
+      await vi.waitFor(() => expect(Math.min(times("旧的"), times("看过的"))).toBeGreaterThan(4));
+      read = true;
+      const next = push("新的", "assistant:hob");
+      expect([(await old).sent, (await seen).sent]).toEqual([0, 0]);
+      await vi.waitFor(() => expect(times("新的")).toBeGreaterThan(4));
+      down = false;
+      expect((await next).sent).toBe(1);
+      expect(got).toEqual(["新的"]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 

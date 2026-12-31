@@ -137,7 +137,7 @@ export interface EvIn {
 }
 
 export type ProcRow = (
-  | { type: "tool"; id: string; offsetMs: number; durMs?: number; running: boolean; step: JobStep; label: StepLabel }
+  | { type: "tool"; id: string; offsetMs: number; durMs?: number; running: boolean; step: JobStep; label: StepLabel; /** 动手之前模型想了多久，已经写在前面的思考那一行 */ leadMs: number }
   | { type: "think"; id: string; offsetMs: number; durMs?: number; running: boolean; text: string; label: StepLabel }
   | { type: "say"; id: string; offsetMs: number; durMs?: number; running: false; text: string; label: StepLabel }
   | { type: "event"; id: string; offsetMs: number; durMs?: undefined; running: false; text: string; label: string }
@@ -147,7 +147,8 @@ export type ProcRow = (
 export type LabeledRow = Exclude<ProcRow, { type: "event" }>;
 
 /**
- * 把 transcript 排成过程列表的行：工具一行；思考单独一行（用时取到下一行开始为止）；
+ * 把 transcript 排成过程列表的行：思考一行、工具一行，先想完再动手，各记各的用时；
+ * 想了一阵但没有给出思考文字的，也补一行思考，时间不藏进工具里；
  * 助手说的话一行；补充要求和 Hob 的提醒是居中的事件行。空的思考不出行。
  * live 为真（还在跑）时，末尾没有下文的思考标为正在进行。
  */
@@ -155,12 +156,17 @@ export function procRows(steps: JobStep[] | undefined, startedAt: string, live: 
   const base = Date.parse(startedAt);
   const offset = (at: string) => Math.max(0, Date.parse(at) - base) || 0;
   const rows: ProcRow[] = [];
+  // 一次回复里的几步记的是同一个开始时间。head：这次回复的第一行；model：模型写完它用的时间，工具在这之后才动手
+  let reply: { at: string; model: number; head?: ProcRow } = { at: "", model: 0 };
   for (const step of steps ?? []) {
     const offsetMs = offset(step.at);
+    if (reply.at !== step.at) reply = { at: step.at, model: 0 };
     if (step.kind === "thinking") {
       const text = step.text?.trim();
       if (!text) continue;
-      rows.push({ type: "think", id: step.id, offsetMs, running: false, text, label: stepLabel(step) });
+      const row: ProcRow = { type: "think", id: step.id, offsetMs, running: false, text, label: stepLabel(step) };
+      rows.push(row);
+      reply.head ??= row;
       continue;
     }
     if (step.kind === "text") {
@@ -172,16 +178,20 @@ export function procRows(steps: JobStep[] | undefined, startedAt: string, live: 
         const text = typeof minutes === "number" ? t("已运行 {minutes} 分钟，超过预计的 {expect} 分钟，已提醒任务整理结果", { minutes, expect: String(step.args?.expect ?? "") }) : (step.text ?? "");
         rows.push({ type: "event", id: step.id, offsetMs, running: false, text, label: "" });
       } else {
-        rows.push({ type: "say", id: step.id, offsetMs, durMs: step.modelMs, running: false, text: step.text ?? "", label: stepLabel(step) });
+        const row: ProcRow = { type: "say", id: step.id, offsetMs, durMs: step.modelMs, running: false, text: step.text ?? "", label: stepLabel(step) };
+        rows.push(row);
+        reply.head ??= row;
       }
       continue;
     }
-    // 一步的用时 = 模型想这一步的时间 + 执行时间：工具本身常常只跑几毫秒，时间多花在模型想上
-    // 还在跑的按开始时间实时算（开始时间就是模型开始想它的时候），不用记下来的半截
-    const durMs = step.running || (step.modelMs === undefined && step.durationMs === undefined) ? undefined : (step.modelMs ?? 0) + (step.durationMs ?? 0);
-    rows.push({ type: "tool", id: step.id, offsetMs, durMs, running: Boolean(step.running), step, label: stepLabel(step) });
+    if (step.modelMs !== undefined) {
+      reply.model = step.modelMs;
+      if (reply.head) reply.head.durMs = step.modelMs;
+      else if (step.modelMs >= 1000) rows.push({ type: "think", id: `${step.id}-think`, offsetMs, durMs: step.modelMs, running: false, text: "", label: stepLabel({ id: step.id, kind: "thinking", at: step.at }) });
+    }
+    rows.push({ type: "tool", id: step.id, offsetMs: offsetMs + reply.model, durMs: step.running ? undefined : step.durationMs, running: Boolean(step.running), step, label: stepLabel(step), leadMs: step.modelMs ?? 0 });
   }
-  // 思考的时间已经算在紧接着的那一步里，不单独标；末尾没有下文的那段在跑时标正在进行，实时计时
+  // 末尾没有下文的那段思考在跑时标正在进行，实时计时
   const last = rows.at(-1);
   if (live && last) last.live = true;
   if (live && last?.type === "think") last.running = true;
@@ -207,13 +217,13 @@ export function barsOf(rows: ProcRow[], elapsedMs: number, live = rows.some((row
   let lastToolEnd = 0;
   for (const row of rows) {
     if (row.type === "tool") {
-      const rawMs = rowMs(row, elapsedMs) ?? 0;
-      // step.at 是模型开始想这一步的时刻；如果记录的时刻稍晚，沿用上一步结束处的时长，避免柱子往回缩。
+      const rawMs = (rowMs(row, elapsedMs) ?? 0) + row.leadMs;
+      // 一根柱子连同动手之前想的时间；如果记录的时刻稍晚，沿用上一步结束处的时长，避免柱子往回缩。
       const ms = row.running ? Math.max(rawMs, elapsedMs - lastToolEnd) : rawMs;
       const label = row.label.obj ? `${row.label.verb} ${row.label.obj}` : row.label.verb;
       const split = stepSplit(row.step);
       out.push({ key: `bar-${barIndex++}`, id: row.id, kind: row.label.kind, ms, running: row.running, bad: Boolean(row.step.isError), label: split ? `${label}\n${split}` : label });
-      lastToolEnd = Math.max(lastToolEnd, row.offsetMs + (row.durMs ?? ms));
+      lastToolEnd = Math.max(lastToolEnd, row.running ? row.offsetMs - row.leadMs + ms : row.offsetMs + (row.durMs ?? 0));
     }
     else if (row.type === "event") out.push({ id: row.id, ev: true });
   }

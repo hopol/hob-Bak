@@ -8,7 +8,6 @@ interface Probe {
   columns: () => { main: string[]; side: string[] };
   askIds: () => string[];
   approvalStatus: (id: string) => string | undefined;
-  suggestions: () => string[];
   draft: () => string;
   target: () => string;
   sentTo: (assistantId: string, text: string) => boolean;
@@ -36,7 +35,6 @@ const probe: Probe = {
   columns: () => ({ main: modules("main"), side: modules("side") }),
   askIds: () => [...document.querySelectorAll(".hs-opts")].map((row) => row.getAttribute("data-approval") ?? ""),
   approvalStatus: (id) => getState().approvals[id]?.status,
-  suggestions: () => [...document.querySelectorAll(".sg-text")].map(text),
   draft: () => (document.querySelector(".home-ask textarea") as HTMLTextAreaElement | null)?.value ?? "",
   target: () => text(document.querySelector(".home-who .select-value")),
   sentTo: (assistantId, body) => users().some((item) => item.id === assistantId && item.text === body)

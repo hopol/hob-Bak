@@ -6,9 +6,8 @@ import { closeDb } from "./db.ts";
 import { detachRemote } from "./db-remote.ts";
 import { stopBrowserUiMonitors } from "./desktop-browser-ui.ts";
 import { hasActiveDesktopSessions } from "./desktop-tools.ts";
-import { seedBuiltinVault, seedDefaultPlugins } from "./dev-team.ts";
+import { leaveOneVault, seedBuiltinVault, seedDefaultPlugins } from "./dev-team.ts";
 import { installLiveActivity } from "./live-activity.ts";
-import { stopLoginCaptures } from "./login-capture.ts";
 import { stopPasskeySessions } from "./passkey.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { stopSandbox } from "./sandbox/index.ts";
@@ -19,6 +18,7 @@ import { releaseIdleTodosAtStartup } from "./todos.ts";
 export async function startRuntime(runtime: HobRuntime): Promise<void> {
   seedBuiltinVault(runtime.plugins.store, id => retirePluginCards(runtime, id));
   seedDefaultPlugins(runtime.plugins.store);
+  await leaveOneVault(runtime.plugins);
   runtime.delegations.recovering = true;
   await runtime.desktop.start();
   // 通用技能目录里可能放着从别处来的技能：启动时给没登记的补上索引，之后改、删、回退都按索引走
@@ -39,7 +39,7 @@ export async function startRuntime(runtime: HobRuntime): Promise<void> {
     .then(() => runtime.channels.start()).catch(error => console.error("渠道启动失败：", error));
   runtime.routines.start();
   runtime.proactive.start();
-  runtime.homeSuggestions.start();
+  runtime.ideas.start();
   runtime.feed.start();
   runtime.jobs.startWatchdog();
   runtime.desktopEvents.restart();
@@ -67,10 +67,11 @@ export async function stopRuntime(runtime: HobRuntime, options: { recordInterrup
     runtime.desktopControl.dispose();
     stopPasskeySessions(runtime);
     stopBrowserUiMonitors(runtime);
-    stopLoginCaptures(runtime);
+    runtime.loginSaves.stop();
+    runtime.secretUse.stop();
     runtime.routines.stop();
     runtime.proactive.stop();
-    runtime.homeSuggestions.stop();
+    runtime.ideas.stop();
     runtime.feed.stop();
     runtime.scriptTools.close();
     await runtime.apps.close();
@@ -107,7 +108,7 @@ export function isIdle(runtime: HobRuntime): boolean {
     || runtime.channels.working()
     || runtime.routines.ticking
     || runtime.feed.running
-    || runtime.homeSuggestions.running
+    || runtime.ideas.running
     || runtime.backup.running
     || runtime.cleanup.isCleaning()
     || runtime.store.pendingApprovals().length
@@ -125,6 +126,7 @@ export function nextWake(runtime: HobRuntime): Date | undefined {
     ...runtime.proactive.state().deferred.map((entry) => entry.dueAt),
     runtime.proactive.nextLookAt(),
     runtime.feed.nextRunAt(),
+    runtime.ideas.nextRunAt(),
     runtime.backup.nextRunAt(),
   ].flatMap((at) => (at ? [new Date(at).getTime()] : [])).filter(Number.isFinite);
   return times.length ? new Date(Math.min(...times)) : undefined;

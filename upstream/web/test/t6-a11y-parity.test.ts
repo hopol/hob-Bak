@@ -274,6 +274,7 @@ describe("505 T6 让读屏结果与画面一致 (C18–C23)", () => {
     {
       const { context, page } = await openPage(`${base}/?mock=1&scene=readme-apps&lang=zh-CN#/apps/ledger`, { viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
       try {
+        await page.locator(".app-open-detail").click();
         const rg = page.locator(".app-seg");
         await rg.waitFor();
         expect(await rg.getAttribute("role")).toBe("radiogroup");
@@ -439,6 +440,7 @@ describe("505 T6 让读屏结果与画面一致 (C18–C23)", () => {
     {
       const { context, page } = await openPage(`${base}/?mock=1&scene=readme-apps&lang=zh-CN#/apps/ledger`, { viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
       try {
+        await page.locator(".app-open-detail").click();
         const chart = page.locator(".app-stats-chart");
         await chart.waitFor();
         expect(await chart.getAttribute("aria-label")).toBe("最近 14 天访问统计");
@@ -456,6 +458,7 @@ describe("505 T6 让读屏结果与画面一致 (C18–C23)", () => {
     {
       const { context, page } = await openPage(`${base}/?mock=1&scene=readme-apps&lang=en#/apps/ledger`, { viewport: { width: 1440, height: 900 }, locale: "en" });
       try {
+        await page.locator(".app-open-detail").click();
         const chart = page.locator(".app-stats-chart");
         await chart.waitFor();
         expect(await chart.getAttribute("aria-label")).toBe("Last 14 days visit stats");

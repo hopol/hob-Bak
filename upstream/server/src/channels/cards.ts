@@ -2,6 +2,7 @@
 // 找到它、存用户填的、交上去，都在这里换成同一套（CardPort），按下以后走的是和网页一样的路。
 import { describeCardActions, type Card } from "simple-intelligent-ui";
 import { answerApproval, answerCard, createFromDraft, dismissDraft, saveCardValues } from "../actions.ts";
+import { answeredByAssistant, optionalFields } from "../../../shared/cards.ts";
 import { t } from "../../../shared/i18n.ts";
 import type { CardRecord, Draft } from "../../../shared/types.ts";
 import { parseNodeKey } from "../ownership.ts";
@@ -16,7 +17,7 @@ export const isMenu = (cardId: string): boolean => cardId.startsWith("/");
 
 export const recordCard = (record: CardRecord, draft?: Record<string, unknown>): ChatCard => ({
   id: record.id,
-  card: record.card,
+  card: answeredByAssistant(record) ? optionalFields(record.card) : record.card,
   record: draft && record.status === "open" ? { ...record, values: { ...record.values, ...draft } } : record,
   login: Boolean(record.secret || record.appInstall || record.appEnv || record.setup),
 });

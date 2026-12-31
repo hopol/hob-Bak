@@ -329,7 +329,8 @@ async function connect(args: string[], { out, err, store = new Store(), signal }
   out(`${ended.why}\n`);
   store.log("连接", target, ended.why);
   // 令牌已经作废：配对信息和开机启动项都没用了，留着每次开机还会再试
-  if (ended.removed) { store.remove(target); await background.erase(); }
+  // 令牌不一样就是刚重新配对过，新的不能删
+  if (ended.removed && store.all().find((item) => item.url === target)?.token === token) { store.remove(target); await background.erase(); }
   // 已移除、被顶掉也按正常结束算，不然开机启动那边会反复重来
   return 0;
 }

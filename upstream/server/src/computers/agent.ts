@@ -70,7 +70,7 @@ function mergeEnv(first: NodeJS.ProcessEnv, last: NodeJS.ProcessEnv): NodeJS.Pro
 }
 
 /** 一条和 Hob 的连接上，这台电脑能做的事。embedded 是在云桌面里：标准输出就是那条连接 */
-function serveComputer({ folders, env, engineDir, dataDir, version, program, onHob, log }: ConnectOptions, embedded = false) {
+export function serveComputer({ folders, env, engineDir, dataDir, version, program, onHob, log }: ConnectOptions, embedded = false) {
   const shell = windows ? windowsShell() : undefined;
   shell?.catch(() => {});
   const allowed = async (said: unknown): Promise<string> => {
@@ -274,7 +274,7 @@ export async function keepConnected(options: ConnectOptions, signal: AbortSignal
     while (!signal.aborted) {
       const { met, code, why, status } = await once();
       if (signal.aborted) break;
-      if (status === 401) return { why: "这台电脑已在 Hob 中移除。需要继续使用时，请在 Hob 的「设置 → 电脑」中重新生成配对命令。", removed: true };
+      if (status === 401) return { why: "这台电脑的接入已到期，或者已在 Hob 中移除。需要继续使用时，请在 Hob 的「设置 → 电脑」中重新生成配对命令。", removed: true };
       if (code === REPLACED) return { why: "这台电脑上的另一个连接程序已连接到 Hob，本程序退出。" };
       if (met) wait = 1000;
       say(`${met ? "连接已断开" : "无法连接 Hob"}${status ? `（HTTP ${status}）` : why ? `（${why}）` : ""}，将自动重试`);
@@ -293,9 +293,17 @@ const own = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({
   ...Object.fromEntries(Object.entries(env).filter(([name]) => !/^(HOB_|npm_)|^(_|SHLVL|PWD|OLDPWD|INIT_CWD|SSH_CLIENT|SSH_CONNECTION|SSH_TTY)$/.test(name))),
 });
 
+/** boot 把 pi 指向 Hob 自己的引擎。启动登录 shell 前还原，让用户的 shell 配置仍能覆盖它。 */
+export function loginEnvBase(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const current = own(env);
+  const piDir = env.HOB_LOCAL_PI_DIR?.trim();
+  if (piDir) current.PI_CODING_AGENT_DIR = piDir;
+  return current;
+}
+
 /** 照用户平时打开终端那样取一次环境变量，nvm、Homebrew 装的命令才找得到；10 秒取不到就用当前的 */
 export async function loginEnv(timeoutMs = 10_000): Promise<NodeJS.ProcessEnv> {
-  const current = own(process.env), mark = randomUUID();
+  const current = loginEnvBase(process.env), mark = randomUUID();
   // Windows 的环境变量存在注册表里，和打开终端时拿到的一样
   if (windows) return current;
   const shell = userInfo().shell || process.env.SHELL || "/bin/sh";

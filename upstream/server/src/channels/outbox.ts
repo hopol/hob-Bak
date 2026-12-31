@@ -18,6 +18,7 @@ import { userError } from "../user-facing.ts";
 import { blocksText, countBlocks, line as textLine, splitBlocks } from "./blocks.ts";
 import { approvalCard, short, type CardFocus } from "./card-chat.ts";
 import { draftCard, findCard, isDraft, isMenu, recordCard } from "./cards.ts";
+import { commandText } from "./commands.ts";
 import { cardDrafts, readyLength, replyDrafts, type ChannelDraft, type ContentContext } from "./content.ts";
 import type { ChannelLive, ChannelManager } from "./manager.ts";
 import { PlatformError } from "./net.ts";
@@ -134,6 +135,8 @@ export class ChannelOutbox {
   private readonly drawn = new WeakMap<ChannelPost, Drawn>();
   /** 平台现在不收的线路，和它说的原因：等用户开口 */
   readonly closed = new Map<string, string>();
+  /** 等待某批发送有结果的回调（send_to_channel 用） */
+  private readonly waiters = new Set<() => void>();
   /** 草稿的编号：重启以后也不和以前的重复 */
   private draftId = Date.now();
 
@@ -144,6 +147,50 @@ export class ChannelOutbox {
     for (const map of [this.writing, this.working, this.ticks, this.notes, this.doing]) map.clear();
     this.timers.clear();
     this.typing.clear();
+    this.wakeWaiters();
+  }
+
+  private wakeWaiters(): void {
+    for (const wake of [...this.waiters]) wake();
+  }
+
+  /** 等这几条发出（或失败、离线），最多等 timeoutMs。 */
+  async waitPosts(lineId: string, postIds: readonly string[], timeoutMs = 15_000): Promise<{ state: "sent" } | { state: "offline" } | { state: "failed"; reason: string } | { state: "pending" }> {
+    const inspect = (): { state: "sent" } | { state: "offline" } | { state: "failed"; reason: string } | undefined => {
+      const { store } = this.channels;
+      let allDone = true;
+      for (const id of postIds) {
+        const post = store.post(id);
+        if (!post) return { state: "failed", reason: "这条内容没有能发到聊天软件的部分" };
+        const why = post.failed ?? post.todo?.error;
+        if (why) return { state: "failed", reason: why };
+        if (post.todo) allDone = false;
+      }
+      if (allDone) return { state: "sent" };
+      const live = this.channels.live(lineId);
+      if (!live || live.status.state !== "online") return { state: "offline" };
+      return undefined;
+    };
+    const now = inspect();
+    if (now) return now;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result: { state: "sent" } | { state: "offline" } | { state: "failed"; reason: string } | { state: "pending" }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        resolve(result);
+      };
+      const check = () => {
+        const next = inspect();
+        if (next) done(next);
+      };
+      const timer = setTimeout(() => done(inspect() ?? { state: "pending" }), timeoutMs);
+      timer.unref();
+      this.waiters.add(check);
+      check();
+    });
   }
 
   pin(node: OwnerNode, itemId: string, destination: Destination): void {
@@ -153,11 +200,31 @@ export class ChannelOutbox {
   /** 对话里新出现、或又更新了一次的一条。 */
   item(node: OwnerNode, item: Item, speaker?: string): void {
     const { store } = this.channels, key = `${nodeKey(node)}/${item.id}`;
-    const pinned = this.pinned.get(key), to = pinned ?? this.channels.replyTo(node, speaker);
-    if (item.kind === "note") return this.note(node, item, to);
+    const directLine = item.viaLine;
+    const directDest: Destination | undefined = directLine
+      ? { to: directLine, ...(this.channels.lineOf(node)?.id !== directLine ? { borrowed: true as const } : {}) }
+      : undefined;
+    const pinned = this.pinned.get(key), to = directDest ?? pinned ?? this.channels.replyTo(node, speaker);
+    if (item.kind === "note") {
+      if (directDest) {
+        const line = this.channels.outboundLine(node, directDest);
+        if (!line || store.post(`${line.id}/${key}`)) return;
+        this.add({
+          id: `${line.id}/${key}`, line: line.id, node: nodeKey(node), at: item.at,
+          ...(directDest.borrowed ? { borrowed: true as const } : {}),
+          ...spokenBy(speaker),
+          itemId: item.id,
+          said: short(item.text, 200),
+          parts: [],
+          todo: { blocks: [textLine(item.text, "note")], ...spokenBy(speaker), tries: 0 },
+        });
+        return;
+      }
+      return this.note(node, item, to);
+    }
     if (item.kind === "user") return this.fromUser(node, item, to);
     // 定时任务自己跑起来的，不每次报一声：结果由助手说，在跑的 /tasks 看得到
-    if (item.kind === "job" && !to && this.channels.runtime.store.job(item.jobId)?.routineId) return;
+    if (item.kind === "job" && (!to || to.auto) && this.channels.runtime.store.job(item.jobId)?.routineId) return;
     const rewriting = item.kind === "assistant" && Boolean(item.holdCards?.length);
     this.finishing(node, item.id, rewriting || (item.kind === "image" && item.status === "pending"), speaker);
     if (item.kind === "assistant" && item.streaming) this.begin(node, key, item, to, speaker);
@@ -174,19 +241,19 @@ export class ChannelOutbox {
       this.add(writing.post);
       return;
     }
-    const line = this.channels.outboundLine(node, to?.to);
-    if (!line || item.via || store.post(`${line.id}/${key}`)) return;
+    const line = this.channels.outboundLine(node, to);
+    if (!line || (item.via && !directLine) || store.post(`${line.id}/${key}`)) return;
     // 改成发到这里之前就有的不补发：网页上那一轮的回复，后来卡片状态变了又会推一次
     const since = store.destination(node)?.since;
-    if (!pinned && since && item.at < since) return;
+    if (!pinned && !directLine && !to?.auto && since && item.at < since) return;
     // 同一个任务接着做：前一轮那条停在它结束时的样子
     if (item.kind === "job" && item.round) for (const post of store.postsWithCard(progressId(item)!)) this.freeze(post, progressId(item)!);
-    this.repeat(line, node, item, speaker, to?.chat);
+    this.repeat(line, node, item, speaker, to?.chat, to?.borrowed);
   }
 
   /** 发对话里的一条，不看它是什么时候的（新建的话题串里先放一条以前的回复）。 */
-  repeat(line: ChannelLine, node: OwnerNode, item: Item, speaker?: string, chat?: ChatRef): void {
-    const post = this.post(line, node, item, chat);
+  repeat(line: ChannelLine, node: OwnerNode, item: Item, speaker?: string, chat?: ChatRef, borrowed?: true): void {
+    const post = this.post(line, node, item, chat, borrowed, speaker);
     if (!this.channels.store.post(post.id)) this.add({ ...post, ...(item.kind === "assistant" ? this.before(node, speaker) : {}), said: this.said(item), todo: { item, ...spokenBy(speaker), tries: 0 } });
   }
 
@@ -202,14 +269,23 @@ export class ChannelOutbox {
   // ---------- 灰色提示、表情 ----------
 
   private note(node: OwnerNode, item: Extract<Item, { kind: "note" }>, to?: Destination): void {
-    if (!noteShown(item) || !this.channels.outboundLine(node, to?.to)) return;
+    if (!noteShown(item)) return;
+    // 定时任务指定了聊天线路：到点开始运行这行灰字不往对话原来的线路漏，也不在 NO_REPLY 时单发
+    if (item.icon === "routine" && item.routineId) {
+      const routine = this.channels.runtime.store.routine(item.routineId);
+      if (routine?.channel && this.channels.usableLine(routine.channel)) return;
+    }
+    if (!this.channels.outboundLine(node, to)) return;
     const key = nodeKey(node), held = this.notes.get(key);
     clearTimeout(held?.timer);
     const flush = () => {
       // 这一轮还没完：等回复一起
       if (this.busyNode(key)) { const next = this.notes.get(key); if (next) { next.timer = setTimeout(flush, NOTE_MS); next.timer.unref(); } return; }
-      const line = this.channels.outboundLine(node, to?.to), texts = this.takeNotes(node), at = this.channels.nowIso();
-      if (line && texts.length) this.add({ id: `${line.id}/${key}/note-${at}`, line: line.id, node: key, at, ...(to?.chat ? { chat: to.chat } : {}), said: short(texts.join(" "), 200), parts: [], todo: { blocks: [textLine(texts.join("\n"), "note")], tries: 0 } });
+      const line = this.channels.outboundLine(node, to), texts = this.takeNotes(node), at = this.channels.nowIso();
+      if (line && texts.length) {
+        const borrowed = to?.borrowed || this.channels.lineOf(node)?.id !== line.id;
+        this.add({ id: `${line.id}/${key}/note-${at}`, line: line.id, node: key, at, ...(to?.chat ? { chat: to.chat } : {}), ...(borrowed ? { borrowed: true as const } : {}), said: short(texts.join(" "), 200), parts: [], todo: { blocks: [textLine(texts.join("\n"), "note")], tries: 0 } });
+      }
     };
     const timer = setTimeout(flush, NOTE_MS);
     timer.unref();
@@ -264,9 +340,12 @@ export class ChannelOutbox {
       return;
     }
     if (!working) {
-      const line = this.channels.outboundLine(node, this.channels.replyTo(node, speaker)?.to), live = line && this.channels.live(line.id);
+      const to = this.channels.replyTo(node, speaker);
+      if (to?.auto) return;
+      const line = this.channels.outboundLine(node, to), live = line && this.channels.live(line.id);
       if (!line || !live) return;
-      working = { node, line: line.id, post: { id: "", line: line.id, node: nodeKey(node), at: this.channels.nowIso(), parts: [] }, at: Date.now(), due: Date.now() + (this.channels.options.longWaitMs ?? LONG_MS), ...(live.conn.draft ? {} : { off: true as const }), ...spokenBy(speaker) };
+      const borrowed = to?.borrowed || this.channels.lineOf(node)?.id !== line.id;
+      working = { node, line: line.id, post: { id: "", line: line.id, node: nodeKey(node), at: this.channels.nowIso(), ...(borrowed ? { borrowed: true as const } : {}), ...spokenBy(speaker), parts: [] }, at: Date.now(), due: Date.now() + (this.channels.options.longWaitMs ?? LONG_MS), ...(live.conn.draft ? {} : { off: true as const }), ...spokenBy(speaker) };
       this.working.set(key, working);
     }
     this.wake(key, working, Math.max(0, (working.off ? working.due : working.at + WORK_MS) - Date.now()));
@@ -293,11 +372,11 @@ export class ChannelOutbox {
     }
     // 在回用户的话才显示：助手自己开口的那一轮，最后可能决定不说
     const to = this.channels.replyTo(node, speaker);
-    if (to && live?.status.state === "online" && !this.closed.has(working.line)) {
+    if (to && !to.auto && live?.status.state === "online" && !this.closed.has(working.line)) {
       if (to.chat) post.chat = to.chat;
       const rows = workingLines(this.channels.runtime.home, activity, nodeTodos(this.channels.runtime, node), Date.now());
       const render = async (lines: readonly string[]) => (await this.messages(live, post, { blocks: [textLine(lines.join("\n"))], ...(speaker ? { speaker } : {}) }, true))[0]?.message;
-      if (working.off) await this.still(working, live, activity, () => render([t("仍在处理，发送 /status 可查看进度，发送 /stop 可停止。"), ...rows]));
+      if (working.off) await this.still(working, live, activity, () => render([commandText(t("仍在处理，发送 /status 可查看进度，发送 /stop 可停止。"), live.caps), ...rows]));
       else {
         const message = await render([...(this.notes.get(nodeKey(node))?.list ?? []).map(({ text }) => text), ...rows]);
         if (!message || !here()) return;
@@ -396,16 +475,28 @@ export class ChannelOutbox {
     this.channels.store.savePost(post);
   }
 
-  private post(line: ChannelLine, node: OwnerNode, item: Item, chat?: ChatRef): ChannelPost {
-    return { id: `${line.id}/${nodeKey(node)}/${item.id}`, line: line.id, node: nodeKey(node), at: item.at, ...(chat ? { chat } : {}), itemId: item.id, parts: [] };
+  private post(line: ChannelLine, node: OwnerNode, item: Item, chat?: ChatRef, borrowed?: true, speaker?: string): ChannelPost {
+    const isBorrowed = borrowed || this.channels.lineOf(node)?.id !== line.id;
+    return {
+      id: `${line.id}/${nodeKey(node)}/${item.id}`,
+      line: line.id,
+      node: nodeKey(node),
+      at: item.at,
+      ...(chat ? { chat } : {}),
+      ...(isBorrowed ? { borrowed: true as const } : {}),
+      ...spokenBy(speaker),
+      itemId: item.id,
+      parts: [],
+    };
   }
 
   // ---------- 边写边显示 ----------
 
   /** 在回用户的话才边写边显示：助手自己开口的那一轮，写到最后可能决定不说了。 */
   private begin(node: OwnerNode, key: string, item: Reply, to: Destination | undefined, speaker?: string): void {
-    const line = to && this.channels.outboundLine(node, to.to);
-    if (line) this.writing.set(key, { line: line.id, post: { ...this.post(line, node, item, to.chat), ...this.before(node, speaker) }, item, ...spokenBy(speaker), text: "", early: 0 });
+    if (!to || to.auto) return;
+    const line = this.channels.outboundLine(node, to);
+    if (line) this.writing.set(key, { line: line.id, post: { ...this.post(line, node, item, to.chat, to.borrowed, speaker), ...this.before(node, speaker) }, item, ...spokenBy(speaker), text: "", early: 0 });
   }
 
   /** 又写了几个字。 */
@@ -491,16 +582,33 @@ export class ChannelOutbox {
 
   /** Hob 要说的一句话（这一轮没回出来的原因），和回复发去同一个地方。 */
   text(node: OwnerNode, reason: string, to?: Destination): void {
-    const text = userError(reason), line = this.channels.outboundLine(node, to?.to), at = this.channels.nowIso(), held = this.notes.get(nodeKey(node));
+    const text = userError(reason), line = this.channels.outboundLine(node, to), at = this.channels.nowIso(), held = this.notes.get(nodeKey(node));
     // 同一件事在网页上刚写了一行灰字，不说两遍
     if (held) held.list = held.list.filter((note) => note.icon !== "info" || note.at < Date.now() - NOTE_MS);
-    if (line) this.add({ id: `${line.id}/${nodeKey(node)}/say-${at}`, line: line.id, node: nodeKey(node), at, ...(to?.chat ? { chat: to.chat } : {}), said: short(text, 200), parts: [], todo: { text, tries: 0 } });
+    if (line) {
+      const borrowed = to?.borrowed || this.channels.lineOf(node)?.id !== line.id;
+      this.add({ id: `${line.id}/${nodeKey(node)}/say-${at}`, line: line.id, node: nodeKey(node), at, ...(to?.chat ? { chat: to.chat } : {}), ...(borrowed ? { borrowed: true as const } : {}), said: short(text, 200), parts: [], todo: { text, tries: 0 } });
+    }
+  }
+
+  private fallbackPush(post: ChannelPost): void {
+    if (!post.itemId) return;
+    const node = parseNodeKey(post.node)!;
+    const payload = { title: nodeState(this.channels.runtime, node)?.name ?? "Hob", body: post.said || t("有新消息"), url: nodePath(node) };
+    void (post.borrowed
+      ? this.channels.runtime.push.send(payload, targetOf(node), { bypassChannel: true })
+      : this.channels.runtime.push.send(payload, targetOf(node))
+    ).catch(() => undefined);
   }
 
   private add(post: ChannelPost): void {
     const closed = this.closed.get(post.line);
     if (closed) post.todo!.error = closed;
     this.channels.store.savePost(post);
+    if (closed) {
+      this.fallbackPush(post);
+      this.wakeWaiters();
+    }
     this.channels.queue(post.line, () => this.deliver(post.line));
   }
 
@@ -520,7 +628,10 @@ export class ChannelOutbox {
 
   /** 这条线路上有助手正在回话 */
   private busy(lineId: string): boolean {
-    return [...this.typing.keys()].some((key) => this.channels.lineOf(parseNodeKey(key)!)?.id === lineId);
+    return [...this.typing.keys()].some((key) => {
+      const node = parseNodeKey(key);
+      return Boolean(node && (this.channels.outboundLine(node) ?? this.channels.lineOf(node))?.id === lineId);
+    });
   }
 
   /**
@@ -545,7 +656,7 @@ export class ChannelOutbox {
     for (const post of [...waiting.filter(({ todo }) => !todo!.error), ...waiting.filter(({ todo }) => todo!.error)]) {
       const live = ready();
       // 没连上，或者平台现在不收：先存着
-      if (!live) return;
+      if (!live) { this.wakeWaiters(); return; }
       const { error: old, nextAt, held } = post.todo!;
       if (old && (this.busy(lineId) || (nextAt ? !back && nextAt > this.channels.nowIso() : held))) continue;
       try {
@@ -558,7 +669,7 @@ export class ChannelOutbox {
           continue;
         }
         await flush();
-        if (!ready()) return;
+        if (!ready()) { this.wakeWaiters(); return; }
         for (const { message, card, hash } of messages) {
           await this.send(live, post, message, { hash, ...(card ? { card } : {}) });
           store.savePost(post);
@@ -572,19 +683,25 @@ export class ChannelOutbox {
     }
     await flush();
     this.schedule(lineId);
+    this.wakeWaiters();
   }
 
   /** 这一份还要发的几条。线路换了绑定、换了主人，或者对话已经不在了：没有，不发了。 */
   private async messages(live: ChannelLive, post: ChannelPost, content: ChannelContent & { error?: string } = post.todo!, writing = false): Promise<{ message: ChannelMessage; hash: string; card?: string }[]> {
     const { runtime } = this.channels, { line, caps } = live, node = parseNodeKey(post.node)!;
-    const chat = this.channels.outboundLine(node, line.id) && nodeState(runtime, node) ? post.chat ?? await this.channels.chatOf(line, node) : undefined;
+    const target: Destination = { to: line.id, ...(post.borrowed ? { borrowed: true as const } : {}) };
+    const chat = this.channels.outboundLine(node, target) && nodeState(runtime, node) ? post.chat ?? await this.channels.chatOf(line, node) : undefined;
     if (!chat) return [];
-    const speaker = "speaker" in content && content.speaker ? runtime.store.assistant(content.speaker)?.name ?? content.speaker : undefined;
+    const speakerId = "speaker" in content && content.speaker ? content.speaker : post.speaker;
+    const speaker = speakerId ? runtime.store.assistant(speakerId)?.name ?? speakerId : undefined;
+    const borrowedName = post.borrowed ? this.channels.borrowedSenderName(node, speakerId) : undefined;
+    const identityName = borrowedName ?? speaker;
     if (!post.parts.length) {
-      const label = this.channels.sourceLabel(line, node);
+      const label = post.borrowed ? undefined : this.channels.sourceLabel(line, node);
       // 隔了一阵才补上的写明原来是什么时候的，早上的提醒晚上才到，别看着像刚说的
       const late = content.error && this.channels.now() - Date.parse(post.at) > LATE_MS && `${new Intl.DateTimeFormat("zh-CN", { timeZone: runtime.settings.settings.general.timezone, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(post.at))} `;
-      post.prefix = [...(post.notes ?? []), [late, label && `「${label}」`, speaker && !caps.identity && `${speaker}：`].filter(Boolean).join("")].filter(Boolean).join("\n");
+      const whoPrefix = borrowedName ? (!caps.identity ? `「${borrowedName}」：` : "") : (speaker && !caps.identity ? `${speaker}：` : "");
+      post.prefix = [...(post.notes ?? []), [late, label && `「${label}」`, whoPrefix].filter(Boolean).join("")].filter(Boolean).join("\n");
       post.chat = chat;
     }
     if (!this.drawn.has(post)) this.drawn.set(post, new Map());
@@ -599,7 +716,7 @@ export class ChannelOutbox {
     // 图片带不了说明的平台：什么时候的、谁说的先说一句
     if (post.prefix && drafts[0]?.file && !caps.caption) drafts.unshift({ text: "", blocks: [] });
     return drafts.slice(post.parts.length - (post.begun?.parts ?? 0)).map((draft, index) => ({
-      message: { ...this.message(live, post, draft, !post.parts.length && !index), ...(speaker && caps.identity ? { speaker: { name: speaker } } : {}), ...(silent ? { silent } : {}) },
+      message: { ...this.message(live, post, draft, !post.parts.length && !index), ...(identityName && caps.identity ? { speaker: { name: identityName } } : {}), ...(silent ? { silent } : {}) },
       hash: fingerprint(draft), ...(draft.card ? { card: draft.card } : {}),
     }));
   }
@@ -613,6 +730,7 @@ export class ChannelOutbox {
     if (post.parts.length && post.itemId) markVia(runtime, parseNodeKey(post.node)!, post.itemId, live.platform.id);
     const id = post.parts.find(({ card }) => card && isProgress(card))?.card;
     if (id) this.progress(id);
+    this.wakeWaiters();
   }
 
   private plain(post: ChannelPost, content: ChannelContent, { caps, hobUrl }: ContentContext): ChannelDraft[] {
@@ -726,13 +844,11 @@ export class ChannelOutbox {
       }
       store.savePost(post);
       // 本来说好发到聊天软件、网页推送已经让路了：没发出去就补上推送，不让用户干等
-      if (first && post.itemId) {
-        const node = parseNodeKey(post.node)!;
-        void this.channels.runtime.push.send({ title: nodeState(this.channels.runtime, node)?.name ?? "Hob", body: post.said || t("有新消息"), url: nodePath(node) }, targetOf(node)).catch(() => undefined);
-      }
+      if (first) this.fallbackPush(post);
     }
     console.error(`渠道 ${lineId} 发送失败：${why}`);
     this.channels.changed();
+    this.wakeWaiters();
   }
 
   /** 有等着重试的就定个闹钟。 */
@@ -778,7 +894,7 @@ export class ChannelOutbox {
     const parts = post.parts.filter((part) => part.card === cardId && !part.old);
     const drafts = card ? await cardDrafts(card, this.context(live, post, parseNodeKey(post.node)!)) : this.progressDrafts(live, post, cardId);
     // 线路改接了别的对话：这件事的进展不再往那边发
-    if (progress && !(parts.length && drafts.length && this.channels.outboundLine(parseNodeKey(post.node)!, lineId))) return;
+    if (progress && !(parts.length && drafts.length && this.channels.outboundLine(parseNodeKey(post.node)!, { to: lineId, ...(post.borrowed ? { borrowed: true as const } : {}) }))) return;
     const show = async (canEdit: boolean) => {
       if (!canEdit) for (const part of parts) part.old = true;
       for (const [index, draft] of drafts.entries()) {
@@ -833,7 +949,7 @@ export class ChannelOutbox {
       if (this.unfinished.has(key)) return;
       clearInterval(this.typing.get(key));
       if (!this.typing.delete(key)) return;
-      const line = this.channels.lineOf(node);
+      const line = this.channels.outboundLine(node, this.channels.replyTo(node, speaker)) ?? this.channels.lineOf(node);
       if (line) this.schedule(line.id);
       return;
     }
@@ -842,7 +958,9 @@ export class ChannelOutbox {
       // 正在写的已经显示着了
       if ([...this.writing.values()].some(({ post, ended, whole }) => post.node === key && post.draft && !ended && !whole)) return;
       if ([...this.working.values()].some(({ post }) => post.node === key && post.draft)) return;
-      const to = this.channels.replyTo(node, speaker), line = this.channels.outboundLine(node, to?.to), live = line && this.channels.live(line.id);
+      const to = this.channels.replyTo(node, speaker);
+      if (to?.auto) return;
+      const line = this.channels.outboundLine(node, to), live = line && this.channels.live(line.id);
       if (!live?.conn.typing || live.status.state !== "online") return;
       const chat = to?.chat ?? await this.channels.chatOf(live.line, node);
       if (chat) await live.conn.typing(chat);

@@ -275,7 +275,7 @@ describe("425 卡片作答完整性 · 服务端", () => {
     }
   });
 
-  it("第 5 条：问题卡按 submit 语义校验必填、范围和日期，非 submit 按钮允许留空；快捷提问核对选项集", async () => {
+  it("第 5 条：问题卡校验范围和日期，必填的留空也收、如实告诉助手；快捷提问核对选项集", async () => {
     const hob = makeHob({}, { memory: "off" });
     try {
       const formReply = [
@@ -292,23 +292,26 @@ describe("425 卡片作答完整性 · 服务端", () => {
       await hob.runtime.router.waitIdle("hob");
       await waitFor(() => hob.runtime.store.cards().length === 1);
       const record = hob.runtime.store.cards()[0]!;
-      const [submitBtn, cancelBtn] = record.actions!;
+      const [submitBtn] = record.actions!;
 
       // 未知 action_id / 未知按钮 / 未知字段都被拒
       expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: "act-nope" })).status).toBe(400);
       expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, button_text: "不存在的按钮" })).status).toBe(400);
       expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: submitBtn!.id, form_value: { ghost: "x", people: 2, date: "2026-06-15", meal: "标准" } })).status).toBe(400);
 
-      // submit 按钮：必填留空、范围不对、日期无效、自定义未填内容都拒绝
-      expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: submitBtn!.id, form_value: { people: "", date: "", meal: "" } })).status).toBe(400);
+      // 填了的要合规：范围不对、日期无效都拒绝
       expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: submitBtn!.id, form_value: { people: 9, date: "2026-06-15", meal: "标准" } })).status).toBe(400);
       expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: submitBtn!.id, form_value: { people: 2, date: "2026-02-30", meal: "标准" } })).status).toBe(400);
-      expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: submitBtn!.id, form_value: { people: 2, date: "2026-06-15", meal: "__custom__", meal__custom: "   " } })).status).toBe(400);
       expect(hob.runtime.store.card(record.id)?.status).toBe("open");
 
-      // 非 submit 按钮允许必填留空
-      expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: cancelBtn!.id, form_value: { people: "", date: "", meal: "" } })).status).toBe(200);
+      // 没填的不拦：选了「自己写」却没写也一样
+      expect((await answerCard(hob.runtime, record.id, { action: { tag: "button" }, action_id: submitBtn!.id, form_value: { people: 2, date: "", meal: "__custom__", meal__custom: "   " } })).status).toBe(200);
       expect(hob.runtime.store.card(record.id)?.status).toBe("done");
+      await hob.runtime.router.waitIdle("hob");
+      const told = readFileSync(fileOf(hob.runtime.store.routerLog("hob")), "utf8");
+      expect(told).toContain("人数：2");
+      expect(told).toContain("日期：（没填）");
+      expect(told).toContain("餐食：（没填）");
 
       // 快捷提问拒绝不在选项里的选项值和非 allow_custom 的 __custom__
       const quickReply = '<card title="选颜色"><choice name="color" label="颜色" options="红|蓝" /></card>';

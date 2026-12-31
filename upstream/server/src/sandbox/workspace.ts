@@ -164,18 +164,33 @@ export function readChecked(real: string): Buffer {
 /** 读一个文件：解开链接、判断范围、打开、核对一次做完。 */
 export const readInside = (home: string, path: string): Buffer => readChecked(realInside(home, path));
 
-/** 边读边发，不进内存，多大都行；limit 是最多发多少。开始发才真的打开，没人收（HEAD 请求）就不会留下没关的文件。 */
-export function streamChecked(real: string, limit = Infinity): { size: number; body: ReadableStream<Uint8Array> } {
+/**
+ * 边读边发，不进内存，多大都行；limit 是最多发多少。开始发才真的打开，没人收（HEAD 请求）就不会留下没关的文件。
+ * range 是请求带的 Range 头：只给要的那一段。Safari 播视频靠它，拿不到 206 就不播。只认单独一段，别的写法给整份。
+ */
+export function streamChecked(real: string, range?: string | null, limit = Infinity): { status: 200 | 206 | 416; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null } {
   const fd = openChecked(real);
   let size: number;
   try { size = Math.min(fstatSync(fd).size, limit); } finally { closeSync(fd); }
+  let start = 0, end = size - 1;
+  const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(range?.trim() ?? "") ?? [];
+  const part = Boolean(from || to);
+  if (part) {
+    start = from ? Number(from) : Math.max(0, size - Number(to));
+    if (from && to) end = Math.min(end, Number(to));
+    if (start > end) return { status: 416, headers: { "content-range": `bytes */${size}` }, body: null };
+  }
   async function* pieces() {
-    let left = size;
-    if (left) for await (const chunk of createReadStream(real, { fd: openChecked(real), start: 0, end: size - 1 }) as AsyncIterable<Buffer>) { left -= chunk.length; yield new Uint8Array(chunk); }
+    let left = end - start + 1;
+    if (left) for await (const chunk of createReadStream(real, { fd: openChecked(real), start, end }) as AsyncIterable<Buffer>) { left -= chunk.length; yield new Uint8Array(chunk); }
     // 长度已经告诉对方了，少了就断开，不能让他以为收完了
     if (left) throw new Error("文件在发送途中变短了");
   }
-  return { size, body: WebStream.from(pieces()) as unknown as ReadableStream<Uint8Array> };
+  return {
+    status: part ? 206 : 200,
+    headers: { "content-length": String(end - start + 1), "accept-ranges": "bytes", ...(part ? { "content-range": `bytes ${start}-${end}/${size}` } : {}) },
+    body: WebStream.from(pieces()) as unknown as ReadableStream<Uint8Array>,
+  };
 }
 
 /** 列一层目录，核对的办法和文件一样。 */

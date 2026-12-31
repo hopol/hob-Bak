@@ -1,5 +1,6 @@
 // 设置整页：桌面左侧分栏导航 + 右侧内容，手机先列表再进入。
 import { Select } from "./Select.tsx";
+import { Desktop } from "./Desktop.tsx";
 import { DesktopEnvSettings } from "./DesktopEnvSettings.tsx";
 import { DialogShell } from "./DialogShell.tsx";
 import { Empty } from "./Empty.tsx";
@@ -7,7 +8,7 @@ import { EmptyState } from "./EmptyState.tsx";
 import { ErrorState } from "./ErrorState.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
 import { SaveMessage, useSaveMessage } from "./SaveMessage.tsx";
-import { Fragment, Suspense, lazy, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useMenu } from "./use-menu.ts";
 import { appUrl } from "../base-url.ts";
@@ -59,7 +60,7 @@ import { proactiveSettings } from "../../../shared/proactive.ts";
 import { FEED_SEARCH_BUDGETS, feedSettings } from "../../../shared/feed.ts";
 import {
   BACKGROUND_MODEL_CATEGORIES,
-  BACKGROUND_MODEL_FALLBACK,
+  COMPACTION_THINKING,
   backgroundSettings,
   compactionModeOf,
   configuredBackgroundModels,
@@ -72,9 +73,8 @@ import { Markdown } from "./Markdown.tsx";
 import { Disclosure } from "./Disclosure.tsx";
 import { MultiUserSection } from "./MultiUserSettings.tsx";
 import { ModelParamsEditor, ThinkingLevels } from "./ModelParams.tsx";
-const DesktopScreen = lazy(() => import("./DesktopView.tsx").then((module) => ({ default: module.DesktopView })) );
 import { SCORE_STAGES, contextText, guessModelScores, scoreLabel, scoresOf, scoreSummary } from "../../../shared/model-note.ts";
-import { t } from "../../../shared/i18n.ts";
+import { currentLocale, t } from "../../../shared/i18n.ts";
 import { provided, staff } from "../../../shared/service.ts";
 import { REQUIRED_DESKTOP_VERSION } from "../../../shared/desktop-version.ts";
 
@@ -141,6 +141,8 @@ import {
   setLocale,
   setLayout,
   setPalette,
+  setStartTab,
+  startTab,
   setSection,
   openSub,
   openAvatarSeries,
@@ -153,10 +155,12 @@ import {
   type Theme,
   ensureFeedWatch,
 } from "../store.ts";
+import { isNarrow } from "../theme.ts";
 import { PageHead, Group, PalettePicker, SaveRow, Seg, LinkRow, SetNavHead, SubBack, UpdateDot, availableVersion } from "./SettingsParts.tsx";
 import { MEMORY_PROVIDER_PANELS, getMemoryProviderPanel } from "./memory/registry.ts";
 import { AccountSection } from "./AccountSettings.tsx";
-import { hostedPage, useHostedNews } from "../hosted.tsx";
+import { PhoneSignIn } from "./PhoneSignIn.tsx";
+import { hostedPages, useHostedPageNews } from "../hosted.tsx";
 import { AppsSettingsSection } from "./AppsSettings.tsx";
 import { ChannelsSection } from "./ChannelsSettings.tsx";
 import { ComputersSection } from "./ComputersSettings.tsx";
@@ -339,10 +343,11 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
   const visibleGroups = filterSettings(groups, navQuery);
   const current = s.section ?? (narrow ? null : "general");
   const updateVersion = canHost(s.me) ? availableVersion(s.update) : null;
-  const news = useHostedNews();
+  const pageNews = useHostedPageNews();
+  const hostedCurrent = hostedPages.find((page) => page.id === current);
   const desktopUpdate = s.desktop?.needsUpdate === true;
   const primary = (s.assistants ?? []).find((a) => a.primary);
-  const canAskPrimary = Boolean(primary && hasConfiguredChatModel(s.settings?.settings?.models));
+  const canAskPrimary = Boolean(primary && hasConfiguredChatModel(s.settings?.settings?.models, s.me));
   // 换分栏、进出子页都从顶上看起
   const main = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -461,7 +466,7 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
                     <span className="setitem-label">
                       {item.label}
                       {item.id === "desktop" && desktopUpdate ? <UpdateDot label={t("云桌面需要更新")} /> : null}
-                      {item.id === "support" && news ? <UpdateDot label={news} /> : null}
+                      {pageNews[item.id] ? <UpdateDot label={pageNews[item.id]} /> : null}
                       {item.id === "about" && (updateVersion || desktopUpdate) ? <UpdateDot label={desktopUpdate && !updateVersion ? t("云桌面需要更新") : undefined} version={updateVersion ?? undefined} /> : null}
                     </span>
                     <Icon name="chev" size={15} className="setitem-chev" />
@@ -505,7 +510,7 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
                       <span className="navrow-label">
                         {item.label}
                         {item.id === "desktop" && desktopUpdate ? <UpdateDot label={t("云桌面需要更新")} /> : null}
-                        {item.id === "support" && news ? <UpdateDot label={news} /> : null}
+                        {pageNews[item.id] ? <UpdateDot label={pageNews[item.id]} /> : null}
                         {item.id === "about" && (updateVersion || desktopUpdate) ? <UpdateDot label={desktopUpdate && !updateVersion ? t("云桌面需要更新") : undefined} version={updateVersion ?? undefined} /> : null}
                       </span>
                     </button>
@@ -517,7 +522,7 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
         </nav>
       )}
       <div className="setmain" ref={main}>
-        {!narrow && !s.sub && canAskPrimary && primary && current !== "account" && current !== "multi-user" && current !== "support" && (canUseOwnKeys(s.me) || !isOwnKeySection(current)) ? (
+        {!narrow && !s.sub && canAskPrimary && primary && current !== "account" && current !== "multi-user" && !hostedCurrent && (canUseOwnKeys(s.me) || !isOwnKeySection(current)) ? (
           <div className="setmain-ask">
             <Avatar assistantId={primary.id} sprite={primary.sprite} size={36} />
             <div className="setmain-ask-copy">
@@ -541,8 +546,8 @@ export function SettingsPage({ narrow, leaving }: { narrow: boolean; leaving: bo
           <AccountSection />
         ) : current === "multi-user" ? (
           <MultiUserSection />
-        ) : current === "support" && hostedPage ? (
-          <hostedPage.Section />
+        ) : hostedCurrent ? (
+          <hostedCurrent.Section />
         ) : current === "rules" ? (
           <RulesSection />
         ) : current === "passwords" ? (
@@ -662,6 +667,7 @@ function DesktopSection() {
         setView(v);
         setUrl(v.url);
         setEnabled(v.enabled);
+        setBrowserPath(v.local?.path ?? "");
         if (!v.enabled) {
           setTestCapabilities(undefined);
         }
@@ -671,6 +677,9 @@ function DesktopSection() {
 
   const deployed = view?.deployed ?? false;
   const managed = view?.managed;
+  /** 没有部署云桌面：用这台电脑上的浏览器 */
+  const local = view?.local;
+  const [browserPath, setBrowserPath] = useState("");
   /** 开关是本地草稿，点保存才生效；提醒一句，免得以为已经启用 */
   const enabledPending = view !== null && enabled !== view.enabled;
 
@@ -679,7 +688,7 @@ function DesktopSection() {
     setBusy(true);
     setMessage(null);
     try {
-      const v = await saveDesktop({ revision: view.revision, url, enabled: enabled || !!managed, ...(token ? { token } : {}) });
+      const v = await saveDesktop({ revision: view.revision, url, enabled: enabled || !!managed || !!local, ...(token ? { token } : {}) });
       const connChanged = v.enabled !== view.enabled || v.url !== view.url || Boolean(token);
       setView(v);
       setToken("");
@@ -729,15 +738,16 @@ function DesktopSection() {
   }
 
   /** 服务器给开的只有一个开关，点了就生效 */
-  async function toggleManaged() {
+  async function saveManaged(patch: { enabled?: boolean; browserPath?: string }) {
     if (!view) return;
     setBusy(true);
     setMessage(null);
     try {
-      await saveDesktop({ revision: view.revision, url: "", enabled: !view.enabled });
+      await saveDesktop({ revision: view.revision, url: "", enabled: view.enabled || !view.managed, ...patch });
       const next = await loadDesktop();
       setView(next);
       setEnabled(next.enabled);
+      setBrowserPath(next.local?.path ?? "");
     } catch (e) {
       setMessage({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -749,24 +759,42 @@ function DesktopSection() {
 
   return (
     <>
-      <PageHead title={t("云桌面")} desc={managed ? t("专属的云端电脑桌面。助手可在其中使用浏览器和软件，操作过程可随时查看，也可接管操作。") : t("云桌面需要单独部署。登录 Hob 的用户可以观看和接管桌面。")} />
-      {managed ? (
+      <PageHead title={t("云桌面")} desc={local ? t("使用运行 Hob 的电脑上的浏览器。助手可用它打开和操作网页，操作过程可随时查看，也可接管操作。") : managed ? t("专属的云端电脑桌面。助手可在其中使用浏览器和软件，操作过程可随时查看，也可接管操作。") : t("云桌面需要单独部署。登录 Hob 的用户可以观看和接管桌面。")} />
+      {local ? (
         <Group>
           <div className="lbl">{t("启用")}</div>
           <div className="ctl">
-            <button className={`tog${view.enabled ? "" : " off"}`} aria-label={t("启用云桌面")} aria-pressed={view.enabled} disabled={busy || !managed.allowed} onClick={() => void toggleManaged()} />
+            <button className={`tog${view.enabled ? "" : " off"}`} aria-label={t("启用云桌面")} aria-pressed={view.enabled} disabled={busy || !managed} onClick={() => void saveManaged({ enabled: !view.enabled })} />
+            <span className="note" role="status">{managed ? managedDesktopText(view) : local.path ? t("所填路径中没有找到浏览器。") : t("未在运行 Hob 的电脑上找到浏览器。请安装 Google Chrome、Microsoft Edge 或 Chromium。")}</span>
+            <span className="sp" />
+            <button className="hob-btn hob-btn-primary" disabled={busy || !view.enabled || !managed} onClick={() => setShowDesktop(true)}>{t("打开桌面")}</button>
+          </div>
+          <div className="lbl">{t("浏览器")}</div>
+          <div className="ctl">
+            <div className="field"><input aria-label={t("浏览器程序路径")} value={browserPath} disabled={busy} onChange={(e) => setBrowserPath(e.target.value)} placeholder={local.browser && !local.path ? t("自动选择：{browser}", { browser: local.browser }) : t("浏览器程序路径")} /></div>
+            <button className="hob-btn" disabled={busy || browserPath.trim() === (local.path ?? "")} onClick={() => void saveManaged({ browserPath: browserPath.trim() })}>{t("保存")}</button>
+          </div>
+          {message && !message.ok ? <div className="badline" role="alert">{message.text}</div> : null}
+          <div className="note">{t("使用独立的浏览器数据，与日常使用的浏览器互不影响，登录状态会保留。浏览器在后台运行，不弹出窗口，约 10 分钟没有使用后关闭。")}</div>
+          <div className="note">{t("需要在桌面中安装和使用其他软件时，可部署完整的云桌面。")} <button type="button" className="link" aria-expanded={connectOwn} onClick={() => setConnectOwn(!connectOwn)}>{t("使用自行部署的云桌面")}</button></div>
+        </Group>
+      ) : managed ? (
+        <Group>
+          <div className="lbl">{t("启用")}</div>
+          <div className="ctl">
+            <button className={`tog${view.enabled ? "" : " off"}`} aria-label={t("启用云桌面")} aria-pressed={view.enabled} disabled={busy || !managed.allowed} onClick={() => void saveManaged({ enabled: !view.enabled })} />
             <span className="note" role="status">{managedDesktopText(view)}</span>
             <span className="sp" />
             <button className="hob-btn hob-btn-primary" disabled={busy || !view.enabled} onClick={() => setShowDesktop(true)}>{t("打开桌面")}</button>
           </div>
           {managed.reason ? <div className="note">{t("上次停止原因：{reason}", { reason: managed.reason })}</div> : null}
           {message && !message.ok ? <div className="badline" role="alert">{message.text}</div> : null}
-          <div className="note">{t("约半小时没有使用后停止，文件和登录状态会保留，占用计入存储空间。已安装的软件在下次启动时自动恢复，软件较多时需要等待；这些软件仅限桌面内使用，助手执行命令的环境中不可用。")}</div>
+          <div className="note">{t("约 10 分钟没有使用后休眠，文件、标签页和登录状态会保留，占用计入存储空间。已安装的软件在下次启动时自动恢复，软件较多时需要等待；这些软件仅限桌面内使用，助手执行命令的环境中不可用。")}</div>
           {canHost(s.me) ? <div className="note"><button type="button" className="link" aria-expanded={connectOwn} onClick={() => setConnectOwn(!connectOwn)}>{t("使用自行部署的云桌面")}</button></div> : null}
           {connectOwn ? <div className="note">{t("仅对当前账号生效。填写地址和令牌并保存后，改用该云桌面；清空地址并保存可恢复默认。")}</div> : null}
         </Group>
       ) : null}
-      {managed && !connectOwn ? null : deployed ? (
+      {(managed || local) && !connectOwn ? null : deployed ? (
         <Group>
           <div className="note">{t("由部署配置（compose 的 desktop 服务）")}</div>
           <div className="formcard">
@@ -785,7 +813,7 @@ function DesktopSection() {
         </Group>
       ) : (
         <>
-          {managed ? null : <Group>
+          {managed || local ? null : <Group>
             <div className="lbl">{t("启用")}</div>
             <div className="ctl">
               <button className={`tog${enabled ? "" : " off"}`} aria-label={t("启用云桌面")} aria-pressed={enabled} disabled={!view} onClick={() => { setEnabled(!enabled); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} />
@@ -803,18 +831,18 @@ function DesktopSection() {
               </div>
               <div className="lbl">{t("令牌")}</div>
               <div className="field">
-                <input type="password" value={token} disabled={!view || busy} onChange={(e) => { setToken(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} placeholder={view?.tokenConfigured && !managed ? t("已保存，留空不变") : t("云桌面的访问令牌")} />
+                <input type="password" value={token} disabled={!view || busy} onChange={(e) => { setToken(e.target.value); setMessage((cur) => (cur && !cur.ok ? null : cur)); }} placeholder={view?.tokenConfigured && !managed && !local ? t("已保存，留空不变") : t("云桌面的访问令牌")} />
               </div>
               <div className="sfoot">
-                <button className="hob-btn" disabled={busy || !view || !!managed} onClick={() => void testConnection()}>{t("测试连接")}</button>
-                <button className="hob-btn" disabled={!view?.enabled || !!managed} onClick={() => setShowDesktop(true)}>{t("打开桌面")}</button>
+                <button className="hob-btn" disabled={busy || !view || !!managed || !!local} onClick={() => void testConnection()}>{t("测试连接")}</button>
+                <button className="hob-btn" disabled={!view?.enabled || !!managed || !!local} onClick={() => setShowDesktop(true)}>{t("打开桌面")}</button>
                 {statusLine}
                 {message ? <span className={message.ok ? "okline" : "badline"} role="status">{message.text}</span> : null}
                 <span className="sp" />
                 <button className="hob-btn hob-btn-primary" disabled={busy || !view} onClick={() => void save()}>{t("保存")}</button>
               </div>
             </div>
-            <div className="note">{t("部署说明见")} <a href="https://github.com/FFatTiger/hob#云桌面" target="_blank" rel="noreferrer">{t("云桌面文档")}</a>{t("。测试连接会检查地址、令牌和云桌面是否可用。")}</div>
+            <div className="note">{t("部署说明见")} <a href={currentLocale() === "en" ? "https://github.com/hob-bot/hob-bot/blob/main/docs/self-hosting.md#cloud-desktop" : "https://github.com/hob-bot/hob-bot/blob/main/docs/self-hosting.zh-CN.md#%E4%BA%91%E6%A1%8C%E9%9D%A2"} target="_blank" rel="noreferrer">{t("云桌面文档")}</a>{t("。测试连接会检查地址、令牌和云桌面是否可用。")}</div>
           </Group>
         </>
       )}
@@ -826,7 +854,7 @@ function DesktopSection() {
           setView((cur) => (cur ? { ...cur, revision: nextRevision, proxyPresets: nextPresets } : cur))
         }
       /> : null}
-      {showDesktop ? <Suspense fallback={null}><DesktopScreen initialScreen="hob" takeOver onClose={() => setShowDesktop(false)} /></Suspense> : null}
+      {showDesktop ? <Suspense fallback={null}><Desktop initialScreen="hob" takeOver onClose={() => setShowDesktop(false)} /></Suspense> : null}
     </>
   );
 }
@@ -853,7 +881,7 @@ export function DesktopVersionStatus({ view }: { view: DesktopView | null }) {
             <div className="badline">{t("当前版本 {current}，需要 {required}。", { current, required: REQUIRED_DESKTOP_VERSION })}</div>
             <div className="note">{t("Hob 不能替你更新，请在部署云桌面的那台机器上执行：")}</div>
             <code>docker compose pull desktop &amp;&amp; docker compose up -d desktop</code>
-            <div className="note">{t("如果使用单独 docker run 部署，请拉取 ghcr.io/ffattiger/hob-desktop:latest（或对应版本标签），按原来的参数重建容器；数据卷里的登录状态和文件不会丢。")}</div>
+            <div className="note">{t("如果使用单独 docker run 部署，请拉取 ghcr.io/hob-bot/hob-desktop:latest（或对应版本标签），按原来的参数重建容器；数据卷里的登录状态和文件不会丢。")}</div>
           </div>
         ) : (
           <div className="note">{t("云桌面镜像已是最新版本。")}</div>
@@ -872,6 +900,8 @@ function AppearanceSection() {
   const paletteLabelId = `${ids}-palette`;
   const layoutLabelId = `${ids}-layout`;
   const localeLabelId = `${ids}-locale`;
+  const startLabelId = `${ids}-start`;
+  const [start, setStart] = useState(startTab);
   if (s.sub?.kind === "avatarSeriesDesign") return <SeriesDesign id="new" />;
   if (s.sub?.kind === "avatarSeries") {
     // 自己设计的还在设计中：进去接着做；别的是详情页（不认识的 id 也走详情页，那里会说找不到）
@@ -910,6 +940,13 @@ function AppearanceSection() {
         <Seg items={layoutItems()} value={s.layout} ariaLabelledBy={layoutLabelId} onChange={setLayout} />
         <div className="note">{t("只影响电脑上的布局，手机不变；和配色一样只存在这台设备的浏览器里。")}</div>
       </Group>
+
+      {isNarrow() ? (
+        <Group>
+          <div className="lbl" id={startLabelId}>{t("打开时进入")}</div>
+          <Seg items={[{ key: "home", label: t("首页") }, { key: "chats", label: t("对话") }]} value={start} ariaLabelledBy={startLabelId} onChange={(tab) => { setStart(tab); setStartTab(tab); }} />
+        </Group>
+      ) : null}
 
       <Group>
         <div className="lbl" id={localeLabelId}>{t("界面语言")}</div>
@@ -1178,6 +1215,7 @@ function GeneralSection() {
           {notice ? <div className="note okline" role="status">{notice}</div> : null}
         </div>
       </Group>}
+      {hasAccount(s.me) ? null : <PhoneSignIn />}
     </>
   );
 }
@@ -1872,7 +1910,7 @@ function GivenProvider({ view }: { view: ProvidersView }) {
   return (
     <>
       <SubBack label={t("服务商")} />
-      <PageHead title={view.given?.name ?? t("共用模型")} desc={t("{given}并统一维护，无需填写 API Key。", { given: provided() })} />
+      <PageHead title={view.given?.name ?? t("内置模型")} desc={t("{given}并统一维护，无需填写 API Key。", { given: provided() })} />
       <Group>
         <div className="lbl">{t("模型")}</div>
         {models.length ? (
@@ -1885,7 +1923,7 @@ function GivenProvider({ view }: { view: ProvidersView }) {
               </div>
             ))}
           </div>
-        ) : <div className="group-card"><Empty>{t("模型服务暂不可用，请稍后再试。")}</Empty></div>}
+        ) : <div className="group-card"><Empty>{t("模型暂不可用，请稍后再试。")}</Empty></div>}
         {models.length ? <div className="ctl"><button className="hob-btn" onClick={() => setSection("models")}>{t("选择默认模型")}</button></div> : null}
       </Group>
     </>
@@ -2861,14 +2899,14 @@ function ProviderForm({
     if (draft.isNew) { patch({ models }); return; }
     const existing = view.providers.find((provider) => provider.id === draft.id);
     if (!existing || existing.kind !== "custom") return;
-    const hadModel = hasConfiguredChatModel(s.settings.settings.models);
+    const hadModel = hasConfiguredChatModel(s.settings.settings.models, s.me);
     setBusy(true);
     setError(null);
     const { id, keyConfigured, oauth: _oauth, ...body } = existing;
     const result = await saveProvider(id, { ...body, models });
     setBusy(false);
     if (!result.ok) { setError(result.error); return; }
-    if (!hadModel && hasConfiguredChatModel(result.view.settings.settings.models)) {
+    if (!hadModel && hasConfiguredChatModel(result.view.settings.settings.models, s.me)) {
       onSaved(result.view, t("已保存"), true);
       return;
     }
@@ -2946,7 +2984,7 @@ function ProviderForm({
 
   const commit = async () => {
     if (busy) return;
-    const hadModel = hasConfiguredChatModel(s.settings.settings.models);
+    const hadModel = hasConfiguredChatModel(s.settings.settings.models, s.me);
     setBusy(true);
     setError(null);
     setTestError(null);
@@ -2991,7 +3029,7 @@ function ProviderForm({
       return;
     }
     if (canTestBeforeSave) onConnection(id, "connected");
-    const becameReady = !hadModel && hasConfiguredChatModel(result.view.settings.settings.models);
+    const becameReady = !hadModel && hasConfiguredChatModel(result.view.settings.settings.models, s.me);
     onSaved(result.view, t("已保存"), becameReady);
   };
 
@@ -3411,7 +3449,7 @@ function ModelsSection() {
     void loadProviders().then((res) => {
       if (!res.ok) return;
       const pv = res.view;
-      const names: Record<string, string> = { [SHARED_PROVIDER]: pv.given?.name ?? t("共用模型") };
+      const names: Record<string, string> = { [SHARED_PROVIDER]: pv.given?.name ?? t("内置模型") };
       for (const b of pv.builtin) names[b.id] = b.name;
       for (const p of pv.providers) if (p.kind === "custom" && p.name) names[p.id] = p.name;
       for (const pp of pv.pluginProviders ?? []) names[pp.id] = pp.name;
@@ -3495,12 +3533,19 @@ function ModelUseEditor({ entry, info, update, collapsible = false }: { entry: R
   return collapsible ? <Disclosure className="model-use-disclosure" label={t("用途说明")} count={scoreSummary(initial.scores)} open onToggle={() => setExpanded(false)}>{content}</Disclosure> : content;
 }
 
+function retryWaitText(maxRetries: number, maxDelayMs: number): string {
+  let total = 0;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) total += Math.min(2_000 * 2 ** (attempt - 1), maxDelayMs);
+  if (total >= 60_000) return t("{n} 分钟", { n: Math.round(total / 60_000) });
+  return t("{n} 秒", { n: Math.round(total / 1_000) });
+}
+
 function backgroundCategoryLabel(category: BackgroundModelCategory): string {
   switch (category) {
     case "assist":
-      return t("辅助");
+      return t("轻量处理");
     case "feed":
-      return t("动态");
+      return t("内容生成");
     case "upkeep":
       return t("整理");
   }
@@ -3509,22 +3554,15 @@ function backgroundCategoryLabel(category: BackgroundModelCategory): string {
 function backgroundCategoryDesc(category: BackgroundModelCategory, compactionBasic = false): string {
   switch (category) {
     case "assist":
-      return t("推荐提问、首页推荐、话题自动起名、头像标志物、头像构思");
+      return t("推荐提问、话题自动起名、头像标志物。建议选择低成本、高速度的模型");
     case "feed":
-      return t("动态生成与挑选判断");
+      return t("动态、灵感、头像构思");
     case "upkeep":
       // 基础压缩的摘要由引擎用当前会话模型生成，整理模型只剩修复卡片一项用途
       return compactionBasic
         ? t("修复卡片；基础压缩的摘要跟随当前会话模型")
         : t("长对话压缩摘要、修复卡片");
   }
-}
-
-function backgroundCategoryFollowLabel(category: BackgroundModelCategory): string {
-  const role = BACKGROUND_MODEL_FALLBACK[category];
-  if (role === "work") return t("跟随任务执行模型");
-  if (role === "session") return t("跟随当前会话模型");
-  return t("跟随对话模型");
 }
 
 /** 模型设置的读写：名单（可用模型）、默认角色和后台功能分类模型。 */
@@ -3591,7 +3629,7 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
     if (category === "assist") return "off";
     const info = byRef.get(ref);
     const entry = models.roster.find((item) => item.ref === ref);
-    const preferred = category === "feed" ? (entry?.thinking ?? models.work.thinking) : "off";
+    const preferred = category === "feed" ? (entry?.thinking ?? models.work.thinking) : COMPACTION_THINKING;
     return fitThinking(info, preferred);
   };
   const backgroundRow = (category: BackgroundModelCategory, compactionBasic = false) => {
@@ -3599,7 +3637,7 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
     const currentRef = saved?.ref ?? "";
     const info = currentRef ? byRef.get(currentRef) : undefined;
     const label = backgroundCategoryLabel(category);
-    const options = [{ value: "", text: backgroundCategoryFollowLabel(category) }, ...pickOptions(currentRef)];
+    const options = [{ value: "", text: t("跟随任务执行模型") }, ...pickOptions(currentRef)];
     return (
       <div className="mline bg-model-row" key={category}>
         <span className="rmain">
@@ -3649,13 +3687,53 @@ function ModelsHome({ view, providerNames = {} }: { view: ModelsView; providerNa
       </Group>
 
       <Group>
+        <div className="lbl">{t("模型出错时")}</div>
+        <div className="group-card settings-card">
+          <div className="mline">
+            <span className="k">{t("重试次数")}</span>
+            <span className="vals">
+              <ValuePick
+                value={String(models.retry?.maxRetries ?? 5)}
+                label={t("重试次数")}
+                options={[0, 3, 5, 10, 20].map((value) => ({ value: String(value), text: value === 0 ? t("不重试") : t("{n} 次", { n: value }) }))}
+                onChange={(value) => save({ retry: { ...(models.retry ?? { maxRetries: 5, maxAgentDelayMs: 30_000 }), maxRetries: Number(value) as 0 | 3 | 5 | 10 | 20 } })}
+              />
+            </span>
+          </div>
+          <div className="mline">
+            <span className="k">{t("单次最长等待")}</span>
+            <span className="vals">
+              <ValuePick
+                value={String(models.retry?.maxAgentDelayMs ?? 30_000)}
+                label={t("单次最长等待")}
+                options={[{ value: "10000", text: t("10 秒") }, { value: "30000", text: t("30 秒") }, { value: "60000", text: t("1 分钟") }, { value: "300000", text: t("5 分钟") }]}
+                onChange={(value) => save({ retry: { ...(models.retry ?? { maxRetries: 5, maxAgentDelayMs: 30_000 }), maxAgentDelayMs: Number(value) as 10_000 | 30_000 | 60_000 | 300_000 } })}
+              />
+            </span>
+          </div>
+          <div className="mline retry-extra-row">
+            <span className="k">{t("额外重试的错误")}</span>
+            <AutoField
+              ariaLabel={t("额外重试的错误")}
+              value={(models.retry?.extraErrors ?? []).join(", ")}
+              placeholder={t("例如 529, 上游繁忙")}
+              onSave={(text) => feedback.save({ models: { retry: { ...(models.retry ?? { maxRetries: 5, maxAgentDelayMs: 30_000 }), extraErrors: text.split(/[,，]/).map((value) => value.trim()).filter(Boolean) } } })}
+            />
+          </div>
+        </div>
+        <div className="note">{(models.retry?.maxRetries ?? 5) === 0
+          ? t("按现在的设置，任何错误都不会自动重试。")
+          : t("按现在的设置，最多等待约 {wait}。限流、服务器错误、超时和网络中断会自动重试，额度用完、密钥失效等错误不会重试。中转服务的报错无法识别时，可在「额外重试的错误」中填写错误码或关键词，多条用逗号分隔。", { wait: retryWaitText(models.retry?.maxRetries ?? 5, models.retry?.maxAgentDelayMs ?? 30_000) })}</div>
+      </Group>
+
+      <Group>
         <div className="lbl">{t("后台功能")}</div>
         <div className="group-card settings-card">
           {BACKGROUND_MODEL_CATEGORIES.map((category) => backgroundRow(category, compactionBasic))}
         </div>
         <div className="note">{compactionBasic
-          ? t("未单独指定时，辅助跟随对话模型，动态跟随任务执行模型，整理跟随当前会话模型；压缩方式为基础压缩时，压缩摘要不单独使用整理模型。")
-          : t("未单独指定时，辅助跟随对话模型，动态跟随任务执行模型，整理跟随当前会话模型；所选模型不可用或整理模型窗口放不下时自动退回对应模型。")}</div>
+          ? t("未单独指定时，均跟随任务执行模型；所选模型不可用时自动退回任务执行模型。压缩方式为基础压缩时，压缩摘要使用当前会话模型。")
+          : t("未单独指定时，均跟随任务执行模型，压缩摘要默认使用中等思考强度；所选模型不可用时自动退回任务执行模型，整理模型窗口放不下时使用当前会话模型。")}</div>
         <div className="lbl">{t("压缩方式")}</div>
         <Seg
           items={[{ key: "smart", label: t("智能压缩") }, { key: "basic", label: t("基础压缩") }]}
@@ -3829,7 +3907,7 @@ function AddModels({ view, providerNames = {} }: { view: ModelsView; providerNam
       <SaveFeedback message={feedback.message} toast />
       {view.models.length === 0 ? (
         <Group>
-          <Empty>{canUseOwnKeys(getState().me) ? t("尚无可用模型。请先在「服务商」中配置服务商并填写 API Key。") : t("模型服务暂不可用，请稍后再试。")}</Empty>
+          <Empty>{canUseOwnKeys(getState().me) ? t("尚无可用模型。请先在「服务商」中配置服务商并填写 API Key。") : t("模型暂不可用，请稍后再试。")}</Empty>
           {canUseOwnKeys(getState().me) ? <div className="ctl">
             <button className="hob-btn" onClick={() => setSection("providers")}>
               {t("配置服务商")}
@@ -4033,7 +4111,7 @@ function BackgroundSection() {
           {featureRow(
             "feed",
             t("动态"),
-            t("助手整理一份关注清单，程序定时按清单查询，查到新内容时再由模型判断，结果显示在动态页。"),
+            t("助手整理一份关注清单，程序定时按清单查询，查到新内容时再由模型判断，结果显示在发现页。"),
             feed.enabled,
             () => saveFeed({ enabled: !feed.enabled }),
             "feed",
@@ -4084,7 +4162,7 @@ function BackgroundSection() {
             }
             return (
               <button type="button" className="hob-row" key="feed-watch" data-feed-watch="" onClick={openFeedWatch}>
-                <div className="rmain"><div className="rname">{t("正在关注 {n} 项，在动态页查看", { n: total })}</div></div>
+                <div className="rmain"><div className="rname">{t("正在关注 {n} 项，在发现页查看", { n: total })}</div></div>
                 <Icon name="chev" size={15} className="hob-row-chevron" />
               </button>
             );
@@ -4157,12 +4235,11 @@ function BackgroundSection() {
             "follow-up",
           )}
           {featureRow(
-            "home",
-            t("首页推荐"),
-            t("根据进行中的事项生成推荐提问，显示在首页输入框下方。仅在内容变化时调用模型。"),
-            background.homeSuggestions,
-            () => saveBackground({ homeSuggestions: !background.homeSuggestions }),
-            "home",
+            "ideas",
+            t("灵感"),
+            t("每天最多整理一次，提出几件可以一起做的事，显示在首页和发现页。"),
+            background.ideas,
+            () => saveBackground({ ideas: !background.ideas }),
           )}
           {featureRow(
             "sediment",
@@ -4334,7 +4411,7 @@ function PushSection() {
             {t("浏览器已拒绝通知权限：点击地址栏左侧的图标 → 通知 → 允许，然后刷新本页并重新开启。")}
           </div>
         ) : null}
-        <div className="note">{t("页面在前台时不推送，页面不在前台或锁屏时才推送。各助手还需在助手设置中开启「需要我回答或做完时通知我」。")}</div>
+        <div className="note">{t("正在查看的对话不推送，离开后仍未处理时再推送；网页一分钟无操作视为已离开。各助手还需在助手设置中开启「需要我回答或做完时通知我」。")}</div>
         <div className="note">{t("在 iPhone 上需先将 Hob 添加到主屏幕，再从主屏幕打开才能接收推送。")}</div>
         <div className="note">{t("动态、主动联系和其他后台功能已移到设置 → 后台功能。")}</div>
       </Group>
@@ -5436,7 +5513,7 @@ function SearchProviderDetail({ provider, configured, busy, save }: { provider: 
   );
 }
 
-const REPO_URL = "https://github.com/FFatTiger/hob";
+const REPO_URL = "https://github.com/hob-bot/hob-bot";
 
 /** 关于页：版本、更新状态、数据目录，以及仓库入口。 */
 export function AboutView({ about }: { about: AboutInfo | null }) {
@@ -5480,7 +5557,7 @@ export function AboutView({ about }: { about: AboutInfo | null }) {
           <span className="k">{t("数据目录")}</span>
           <span className="v">{about.home}</span>
         </div> : null}
-        <LinkRow icon="github" label="GitHub" value="FFatTiger/hob" href={REPO_URL} />
+        <LinkRow icon="github" label="GitHub" value="hob-bot/hob-bot" href={REPO_URL} />
       </div>
     </>
   );

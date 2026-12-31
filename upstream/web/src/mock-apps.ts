@@ -132,18 +132,18 @@ export function demoComputerApps(at: When, L: Say = (zh) => zh): AppSummary[] {
 /** 演示应用：带网页的（一个公开、一个凭访问密钥），和只在后台跑的（运行中、已停止、出错各一个）。
  * 多话题场景另加一个在话题里建的（票 333：右栏按会话分）；「照片去重」是偶尔用一次的，不随 Hob 启动。 */
 export function demoApps(at: When, ago: Ago, scene = "", L: Say = (zh) => zh): AppSummary[] {
-  const idleDay = scene === "home-idle-day";
+  const idleDay = scene === "home-idle-day" || scene.startsWith("readme-site-"); // 名字也要英文的场景
   const I = (zh: string, en: string) => (idleDay ? L(zh, en) : zh);
   return [
-    { id: "daka", name: L("每日打卡", "Daily check-in"), summary: L("三件每天做的事，点一下记今天，月底看格子。", "Three things a day: tap to mark today, see the month as a grid."), assistantId: "hob", status: "running", since: at(3, 21, 40), autostart: true, web: { access: "private" }, url: `${MOCK_APPS_BASE}/daka/`, visitsToday: 4, icon: { kind: "image", url: "mock/app-icons/daka.svg" } },
+    { id: "daka", name: L("每日打卡", "Daily check-in"), summary: L("三件每天做的事，点一下记今天，月底看格子。", "Three things a day: tap to mark today, see the month as a grid."), assistantId: "hob", status: "running", since: at(3, 21, 40), autostart: true, pinnedAt: at(3, 21, 41), web: { access: "private" }, url: `${MOCK_APPS_BASE}/daka/`, visitsToday: 4, icon: { kind: "image", url: "mock/app-icons/daka.svg" } },
     { id: "orders", name: I("小店订单", "Shop orders"), summary: "一直接着网店推来的订单，大单马上提醒你。", assistantId: "coin", status: "running", since: at(5, 10, 5), autostart: true, icon: { kind: "preset", name: "orders", color: "orange" } },
-    { id: "trip", name: I("海边三天", "Coastal trip"), summary: "这趟出门的安排，同行的人打开就能看。", assistantId: "travel", status: "running", since: at(1, 18, 12), autostart: true, web: { access: "public" }, url: `${MOCK_APPS_BASE}/trip/`, visitsToday: 2, icon: { kind: "preset", name: "map", color: "teal" } },
-    { id: "ledger", name: I("家庭账本", "Family ledger"), summary: "两个人一起记账，按类看这个月花了多少。", assistantId: "coin", status: "running", since: at(12, 9, 30), autostart: true, web: { access: "key" }, url: `${MOCK_APPS_BASE}/ledger/`, visitsToday: 1, icon: { kind: "image", url: "mock/app-icons/photo.png" } },
+    { id: "trip", name: I("海边三天", "Coastal trip"), summary: "这趟出门的安排，同行的人打开就能看。", assistantId: "travel", status: "running", since: at(1, 18, 12), autostart: true, pinnedAt: at(3, 21, 44), web: { access: "public" }, url: `${MOCK_APPS_BASE}/trip/`, visitsToday: 2, icon: { kind: "preset", name: "map", color: "teal" } },
+    { id: "ledger", name: I("家庭账本", "Family ledger"), summary: "两个人一起记账，按类看这个月花了多少。", assistantId: "coin", status: "running", since: at(12, 9, 30), autostart: true, pinnedAt: at(3, 21, 42), web: { access: "key" }, url: `${MOCK_APPS_BASE}/ledger/`, visitsToday: 1, icon: { kind: "image", url: "mock/app-icons/photo.png" } },
     // 地址打不开的例子：部署时应用端口没开放，列表和卡片上都不放一个点了打不开的链接
     { id: "stock", name: I("库存盘点", "Inventory check"), summary: "扫一件记一件，月底和货架对一遍。", assistantId: "hob", status: "running", since: at(6, 14, 30), autostart: true, web: { access: "private" }, unavailable: "应用端口 30149 没对外开放：compose 里只映射了 30148，外面连不上这个端口。" },
     // 群里建的：归那个群，右栏在群（和它的话题）里，每行带助手名
     { id: "nas-panel", name: I("状态板", "Status board"), summary: "存储、备份和下载任务一眼看完，有异常的标红。", assistantId: "house", status: "running", since: at(2, 9, 0), autostart: true, place: { groupId: "g-home" }, web: { access: "private" }, url: `${MOCK_APPS_BASE}/nas-panel/`, icon: { kind: "preset", name: "monitor", color: "slate" } },
-    { id: "reading-notes", name: L("读书笔记", "Reading notes"), summary: L("记下在读的书和摘录，每周整理成清单。", "Track books you are reading and weekly highlights."), assistantId: "page", status: "running", since: at(4, 20, 15), autostart: true, web: { access: "private" }, url: `${MOCK_APPS_BASE}/reading-notes/`, visitsToday: 3, icon: { kind: "preset", name: "reading", color: "blue" } },
+    { id: "reading-notes", name: L("读书笔记", "Reading notes"), summary: L("记下在读的书和摘录，每周整理成清单。", "Track books you are reading and weekly highlights."), assistantId: "page", status: "running", since: at(4, 20, 15), autostart: true, pinnedAt: at(3, 21, 43), web: { access: "private" }, url: `${MOCK_APPS_BASE}/reading-notes/`, visitsToday: 3, icon: { kind: "preset", name: "reading", color: "blue" } },
     { id: "news-digest", name: "订阅摘要", summary: "每小时把订阅的几个网站过一遍，挑出新文章。", assistantId: "bird", status: "failed", since: ago(40), autostart: true, icon: { kind: "preset", name: "reading", color: "purple" } },
     { id: "photo-dedupe", name: "照片去重", summary: "把相册里重复的照片挪进一个文件夹，等你过目再删。", assistantId: "house", status: "stopped", since: at(1, 2, 18), autostart: false },
     // 话题里建的：只在多话题场景里有，那边才有这个话题

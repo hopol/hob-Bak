@@ -116,6 +116,7 @@ function LinePage({ view, line }: { view: ChannelsView; line: ChannelLineView })
   const [confirm, setConfirm] = useState<"owner" | "delete" | null>(null);
   const platform = view.platforms.find((item) => item.id === line.platform), name = platformName(line.platform, view.platforms);
   const title = lineName(line, view.platforms), { state, detail, notes } = line.status, targets = channelTargets(line.id, view, s);
+  const routineCount = s.routines.filter((item) => item.channel === line.id).length;
 
   const act = async (run: () => Promise<unknown>) => {
     setBusy(true);
@@ -213,7 +214,7 @@ function LinePage({ view, line }: { view: ChannelsView; line: ChannelLineView })
             <button type="submit" className={`hob-btn ${confirm === "delete" ? "hob-btn-danger" : "hob-btn-primary"}`} disabled={busy}>{confirm === "owner" ? t("重新配对") : t("删除")}</button>
           </>}
         >
-          <div className="topic-mode-body">{confirm === "owner" ? t("当前账号将无法继续使用该线路，需要使用新的配对码重新配对。") : t("删除「{name}」？再次使用时需要重新填写凭据并配对。", { name: title })}</div>
+          <div className="topic-mode-body">{confirm === "owner" ? t("当前账号将无法继续使用该线路，需要使用新的配对码重新配对。") : routineCount ? t("删除「{name}」？有 {n} 个定时任务正在使用该线路，删除后将改回跟随对话发送。再次使用时需要重新填写凭据并配对。", { name: title, n: routineCount }) : t("删除「{name}」？再次使用时需要重新填写凭据并配对。", { name: title })}</div>
         </DialogShell>
       ) : null}
     </>

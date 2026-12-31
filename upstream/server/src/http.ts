@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sanitizeErrorSummary } from "./text.ts";
+import { anyLive } from "./live-activity.ts";
 import { userError } from "./user-facing.ts";
 import { t } from "../../shared/i18n.ts";
 import { normalizeRemoteAccessUrl } from "../../shared/remote-access.ts";
@@ -7,6 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, write
 import { basename, dirname, extname, join } from "node:path";
 import { findReleaseAsset, readWebVersion } from "./web-release.ts";
 import { Hono, type Context } from "hono";
+import { leanBootstrap, leanCatalogPlugin, leanJob } from "./lean.ts";
 import { runInUserContext } from "./user-context.ts";
 import { getMimeType } from "hono/utils/mime";
 import { streamSSE } from "hono/streaming";
@@ -19,7 +21,6 @@ import type {
   BackupSettings,
   ClaudeCodeSettings,
   Assistant,
-  HobEvent,
   ImageKeyView,
   AnswerApprovalBody,
   CardActionRequest,
@@ -38,7 +39,6 @@ import type {
 import { CARD_TICKET_PATH, openCardTicket, readCardPage } from "./card-page.ts";
 import { MAX_APP_CARD_ACTION_BODY_BYTES, MAX_CARD_ACTION_BODY_BYTES, MAX_CARD_VALUES_BODY_BYTES } from "./cards.ts";
 import { answerApproval, answerCard, archiveAssistant, retirePluginCards, createFromDraft, dismissDraft, enableAssistantTopics, saveCardValues, updateAssistant } from "./actions.ts";
-import { answerLoginCapture } from "./login-capture.ts";
 import { iconUploadExt } from "./app-icon.ts";
 import { AppMissingConfigError } from "./app-env.ts";
 import { AppSnapshotMismatchError, cachedAppSnapshotDigest, installMarketApp, rollbackMarketApp, updateMarketApp } from "./app-market.ts";
@@ -77,6 +77,7 @@ import {
   type DesktopFileUploadResult,
 } from "./desktop-files.ts";
 import { listJobFiles, lookupFile, MAX_TEXT_BYTES, saveUploadBuffer } from "./files.ts";
+import { parseClientContext } from "./now.ts";
 import { allowedWorkspaceDirs, CWD_IMMUTABLE, isWorkspaceCwdChanged, localCwd, PRIMARY_CWD_FORBIDDEN } from "./workspace.ts";
 import { pluginSeriesIds } from "./avatar-series-registry.ts";
 import type { DesignInput } from "./avatar-design.ts";
@@ -93,8 +94,8 @@ import {
 import { readZip } from "./zip.ts";
 import { avatarSeriesDirName, canGenerateAvatars, getAvatarSeries } from "../../shared/avatar-series.ts";
 import { thumbnail } from "./thumbs.ts";
-import { pluginToolName } from "./plugin-host.ts";
-import { completePluginOAuth, disconnectPluginOAuth, handBackPluginOAuth, pendingPluginOAuthId, startPluginOAuth } from "./plugin-oauth.ts";
+import { PluginHost, pluginToolName } from "./plugin-host.ts";
+import { completePluginOAuth, disconnectPluginOAuth, handBackPluginOAuth, pendingPluginOAuthId, pluginOAuthClient, startPluginOAuth } from "./plugin-oauth.ts";
 import type { PluginPatch } from "../../shared/types.ts";
 import { imageConfigured, imageKey } from "./image.ts";
 import { parseSprite } from "../../shared/sprites.ts";
@@ -114,7 +115,7 @@ import { sessionToken, validCookie } from "./auth/cookie.ts";
 import { isOpenSingleAuthPath, singleAuthRoutes } from "./auth/single.ts";
 import { assertCodeHere, forwardedPrefix, requestOrigin } from "./apps.ts";
 import { webhookError } from "./webhooks.ts";
-import { redactDeep, redactWebhookSecrets } from "../../shared/redact.ts";
+import { redactWebhookSecrets } from "../../shared/redact.ts";
 import { replyPlainText } from "simple-intelligent-ui";
 import type { WebhookInput, WebhookPatch } from "../../shared/webhooks.ts";
 import { WEBHOOK_MAX_BODY_BYTES, WEBHOOK_PATH_PREFIX } from "../../shared/webhooks.ts";
@@ -164,6 +165,7 @@ import {
   restorePassword,
   savePassword,
 } from "./passwords.ts";
+import { forgetSignIn } from "./sign-ins.ts";
 import { credentialUriText, normalizeCredentialUris } from "./uri-match.ts";
 import {
   formatConversationMarkdown,
@@ -411,15 +413,21 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     ) return next();
     if (c.req.path.startsWith(CARD_TICKET_PATH) || c.req.path.startsWith(CHANNEL_HOOK_PATH)) return next();
     if (c.req.method === "POST" && c.req.path === COMPUTER_PAIR_PATH) return next();
+    const origin = requestOrigin(c.req.raw)?.origin;
+    const client = pluginOAuthClient(c.req.raw, origin && origin + forwardedPrefix(c.req.header("x-forwarded-prefix")));
+    if (client) return client;
     if (!validCookie(runtime.config, sessionToken(c.req.header("cookie"), c.req.header("authorization")))) return handBackPluginOAuth(c.req.raw) ?? c.json({ error: "未登录" }, 401);
     return next();
   });
 
   singleAuthRoutes(app, runtime, options.home);
 
+  const lean = (c: Context) => c.req.query("lean") === "1";
   app.get("/api/bootstrap", (c) => {
     const version = options.webDir ? readWebVersion(options.webDir) : undefined;
-    return c.json({ ...router.bootstrap(), ...(version ? { webVersion: version } : {}) });
+    const cursor = runtime.events.cursor();
+    const boot = router.bootstrap();
+    return c.json({ ...(lean(c) ? leanBootstrap(boot, new Date(Date.now() - 24 * 3600_000).toISOString()) : boot), cursor, ...(version ? { webVersion: version } : {}) });
   });
 
   app.get("/api/history/search", async (c) => {
@@ -478,6 +486,14 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     if (ref.kind === "feed") bus.emit({ type: "feed" });
     return c.json({ ok: true });
   });
+
+  // 灵感：现在摆着的；点了就把那句话发进主对话；去掉
+  app.get("/api/ideas", (c) => c.json({ items: runtime.ideas.items() }));
+  app.post("/api/ideas/:id/start", async (c) => {
+    const started = await runtime.ideas.accept(c.req.param("id"));
+    return started ? c.json(started, 202) : c.json({ error: t("这条灵感已经不在了") }, 404);
+  });
+  app.post("/api/ideas/:id/dismiss", (c) => runtime.ideas.dismiss(c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: t("这条灵感已经不在了") }, 404));
 
   // 首页动态：新的在前；标「不感兴趣」或撤销；看过（点「聊聊」时带 chat: true）
   app.get("/api/feed", (c) => c.json({ posts: runtime.feed.posts() }));
@@ -546,14 +562,15 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
   });
   app.put("/api/desktop", async (c) => {
     if (runtime.desktop.deployed) return c.json({ error: "云桌面由部署配置，不能在此修改。" }, 403);
-    const body = await c.req.json().catch(() => ({})) as { revision?: unknown; url?: unknown; enabled?: unknown; token?: unknown; defaultProxyPresetId?: unknown };
-    if (typeof body.revision !== "number" || typeof body.url !== "string" || typeof body.enabled !== "boolean" || (body.token !== undefined && typeof body.token !== "string") || (body.defaultProxyPresetId !== undefined && body.defaultProxyPresetId !== null && typeof body.defaultProxyPresetId !== "string")) return c.json({ error: "云桌面配置无效。" }, 400);
+    const body = await c.req.json().catch(() => ({})) as { revision?: unknown; url?: unknown; enabled?: unknown; token?: unknown; browserPath?: unknown; defaultProxyPresetId?: unknown };
+    if (typeof body.revision !== "number" || (body.browserPath !== undefined && typeof body.browserPath !== "string") || typeof body.url !== "string" || typeof body.enabled !== "boolean" || (body.token !== undefined && typeof body.token !== "string") || (body.defaultProxyPresetId !== undefined && body.defaultProxyPresetId !== null && typeof body.defaultProxyPresetId !== "string")) return c.json({ error: "云桌面配置无效。" }, 400);
     try {
       const saved = updateDesktopSettings(settingsCtx, {
         revision: body.revision,
         url: body.url,
         enabled: body.enabled,
         ...(body.token !== undefined ? { token: body.token } : {}),
+        ...(body.browserPath !== undefined ? { browserPath: body.browserPath } : {}),
         ...(body.defaultProxyPresetId !== undefined ? { defaultProxyPresetId: body.defaultProxyPresetId } : {}),
       });
       return c.json({ ...saved, ...runtime.desktopScreens.desktopVersionState() });
@@ -1126,7 +1143,8 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       if (!parsed) return c.json({ error: "网址无效，只支持 http:// 或 https://。" }, 400);
       targetUrl = parsed;
     }
-    try { await openDesktopBrowserScreen(runtime, screenId, targetUrl); return c.json({ ok: true }); }
+    const reload = body.reload === true;
+    try { await openDesktopBrowserScreen(runtime, screenId, targetUrl, reload ? { cleanReload: true } : undefined); return c.json({ ok: true }); }
     catch (error) { return desktopErr(c, error, 502); }
   });
   app.post("/api/desktop/test", async (c) => c.json(await testDesktopConnection(settingsCtx)));
@@ -1313,6 +1331,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const hooks = runtime.plugins.hooks.view(id);
     return {
       ...view,
+      ...(runtime.plugins.isVault(id) ? { vault: true } : {}),
       credentialRoles,
       ...(supportsPasskeys ? { supportsPasskeys: true } : {}),
       ...(login ? { login } : {}),
@@ -1320,7 +1339,8 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       ...(hooks.length ? { hooks } : {}),
       skills: runtime.plugins.store.skills(id),
       autoLogins: readLoginAuto(options.home).filter((entry) => entry.provider === id),
-      services: services.map(({ login: _login, ...service }) => ({ ...service, tools: service.tools.filter(tool => !appOnly(tool) && !hookOnly.has(`${service.name}/${tool.name}`)).map(tool => ({ ...tool, toolName: pluginToolName(id, tool.name), enabled: view.plugin.tools[tool.name]?.enabled !== false })) })),
+      // 参数格式是给模型看的，界面不画，不带（留个空的，旧版 App 要有这一项才认）
+      services: services.map(({ login: _login, ...service }) => ({ ...service, tools: service.tools.filter(tool => !appOnly(tool) && !hookOnly.has(`${service.name}/${tool.name}`)).map(tool => ({ name: tool.name, title: tool.title, description: tool.description, annotations: tool.annotations, inputSchema: {}, toolName: pluginToolName(id, tool.name), enabled: view.plugin.tools[tool.name]?.enabled !== false })) })),
       ...(hasDeclaredProviders ? { providers, providerHost: runtime.providerPlugins.hostStatus() } : {}),
     };
   };
@@ -1497,6 +1517,10 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       return c.json({ error: pluginError(error) }, 400);
     }
   });
+  app.delete("/api/passwords/sign-ins/:id", (c) => {
+    forgetSignIn(options.home, c.req.param("id"));
+    return c.json({ ok: true });
+  });
   app.delete("/api/passwords/:id", async (c) => {
     try {
       const forever = c.req.query("forever") === "1" || c.req.query("forever") === "true";
@@ -1514,11 +1538,21 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       return c.json({ error: pluginError(error) }, 400);
     }
   });
+  const catalogPlugins = () => {
+    const store = runtime.plugins.store, installed = store.list();
+    return store.catalog().filter(p => p.error || offersPlugin(options.home, p.manifest)).map(({ path: _path, ...p }) => ({ ...p, ...(p.error ? { error: userError(p.error) } : {}), installed: installed.some(item => item.id === p.id && item.source === p.source), ...(PluginHost.offersVault(p.id, p.manifest) ? { vault: true as const } : {}) }));
+  };
+  app.get("/api/plugins/catalog/:id", async (c) => {
+    try {
+      await runtime.plugins.store.sources.open();
+      const source = c.req.query("source"), item = catalogPlugins().find((one) => one.id === c.req.param("id") && (!source || one.source === source));
+      return item ? c.json(item) : c.json({ error: "市场里没有这个插件" }, 404);
+    } catch (error) { return c.json({ error: pluginError(error) }, 500); }
+  });
   app.get("/api/plugins/catalog", async (c) => {
     try {
       const store = runtime.plugins.store;
       await store.sources.open();
-      const installed = store.list();
       const installedApps = runtime.apps.list();
       const sourceList = store.sources.list();
       const sourceById = new Map(sourceList.map((s) => [s.id, s]));
@@ -1552,7 +1586,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
           ...(source.error ? { error: userError(source.error) } : {}),
           refreshing: store.sources.isRefreshing(source.id),
         })),
-        plugins: store.catalog().filter(p => p.error || offersPlugin(options.home, p.manifest)).map(({ path: _path, ...p }) => ({ ...p, ...(p.error ? { error: userError(p.error) } : {}), installed: installed.some(item => item.id === p.id && item.source === p.source) })),
+        plugins: catalogPlugins().map((item) => lean(c) ? leanCatalogPlugin(item) : item),
         apps,
       });
     } catch (error) { return c.json({ error: pluginError(error) }, 500); }
@@ -1601,7 +1635,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     }
     const pluginId = pendingPluginOAuthId(state, options.home);
     try {
-      const result = await completePluginOAuth(state, code, options.home, c.req.query("iss"));
+      const result = await completePluginOAuth(state, code, options.home, (id, service) => runtime.plugins.oauthTarget(id, service), c.req.query("iss"));
       await runtime.plugins.reload(result.id);
       return c.html('<!doctype html><html><head><meta charset="utf-8"></head><body>授权完成，可以关闭此窗口。<script>window.close()</script></body></html>');
     } catch (error) {
@@ -1616,6 +1650,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       if (typeof body.id !== "string") throw new Error("缺少插件 id");
       runtime.plugins.store.addCustom(body.id, body.server);
       await runtime.plugins.reload(body.id);
+      await runtime.plugins.keepOneVault(body.id, true);
       return c.json(pluginView(body.id));
     } catch (error) { return c.json({ error: pluginError(error) }, 400); }
   });
@@ -1629,6 +1664,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       runtime.plugins.store.install(id, false, false, body.source, staged);
       refreshAvatarSeries();
       await runtime.plugins.reload(id);
+      await runtime.plugins.keepOneVault(id, true);
       await runtime.providerPlugins.onPluginStateChanged(id);
       return c.json(pluginView(id));
     } catch (error) { return c.json({ error: pluginError(error) }, 400); }
@@ -1654,6 +1690,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       const installed = installPluginZipEntries(runtime.plugins.store, entries);
       refreshAvatarSeries();
       await runtime.plugins.reload(installed.id);
+      await runtime.plugins.keepOneVault(installed.id, installed.enabled);
       await runtime.providerPlugins.onPluginStateChanged(installed.id);
       router.releaseSessions();
       return c.json(pluginView(installed.id));
@@ -1696,6 +1733,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       runtime.plugins.store.patch(id, body);
       if (runtime.plugins.store.get(id).enabled !== enabled) {
         await runtime.plugins.reload(id);
+        await runtime.plugins.keepOneVault(id, !enabled);
         await runtime.providerPlugins.onPluginStateChanged(id);
       } else if (runtime.plugins.store.runMode(id) !== runMode) {
         await runtime.plugins.syncRunMode(id);
@@ -1741,6 +1779,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       const id = c.req.param("id");
       // 它声明的头像系列名下生成的图（avatars/<插件 id>__<系列 id>/）跟插件一起删
       const seriesIds = pluginSeriesIds(options.home, id);
+      if (runtime.plugins.store.get(id).enabled) await runtime.plugins.keepOneVault(id, false);
       await runtime.plugins.stopPlugin(id);
       await runtime.providerPlugins.onPluginRemoved(id);
       runtime.plugins.store.remove(id);
@@ -1950,7 +1989,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     }
   });
   app.delete("/api/plugins/:id/services/:service/oauth", async c => {
-    try { const id = c.req.param("id"); disconnectPluginOAuth(runtime.plugins.oauthTarget(id, c.req.param("service"))); await runtime.plugins.reload(id); return c.json(pluginView(id)); }
+    try { const id = c.req.param("id"); await disconnectPluginOAuth(runtime.plugins.oauthTarget(id, c.req.param("service"))); await runtime.plugins.reload(id); return c.json(pluginView(id)); }
     catch (error) { return c.json({ error: pluginError(error) }, 400); }
   });
   app.get("/api/plugins/:id/login/status", async c => {
@@ -2279,6 +2318,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const ext = extname(file).toLowerCase();
     return c.body(readFileSync(path), 200, { "content-type": ext === ".webp" ? "image/webp" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : "image/png", "cache-control": "private, max-age=86400" });
   };
+  app.get("/api/avatars", (c) => c.json(runtime.avatarGen.view()));
   app.get("/api/avatars/:seriesId/runs/:file", (c) => {
     const seriesId = c.req.param("seriesId");
     if (!AVATAR_SERIES_ID.test(seriesId)) return c.json({ error: "文件不存在" }, 404);
@@ -2425,7 +2465,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
-    return c.json({ ok: true });
+    return c.json({ ok: true, running: anyLive(runtime) });
   });
 
   app.post("/api/push/test", async (c) => {
@@ -2468,8 +2508,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     }
     const limit = Number(c.req.query("limit") ?? 30);
     const exact = c.req.query("exact") === "1" || c.req.query("exact") === "true";
-    return c.json(
-      jobs.page({
+    const page = jobs.page({
         ...(assistantId ? { assistantId } : {}),
         ...(c.req.query("groupId") ? { groupId: c.req.query("groupId")! } : {}),
         ...(c.req.query("topicId") ? { topicId: c.req.query("topicId")! } : {}),
@@ -2477,8 +2516,8 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
         ...(status ? { status: status as JobStatus } : {}),
         ...(c.req.query("before") ? { before: c.req.query("before")! } : {}),
         ...(Number.isFinite(limit) ? { limit } : {}),
-      }),
-    );
+      });
+    return c.json(lean(c) ? { ...page, jobs: page.jobs.map(leanJob) } : page);
   });
 
   // 任务详情：从任务会话推导完整过程；在跑时带上任务会话的上下文比例和压缩态
@@ -2626,15 +2665,18 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       text?: string;
       quote?: { itemId: string; text: string };
       files?: string[];
+      client?: unknown;
     };
     const text = (body.text ?? "").trim();
     // 和 Telegram 一样，只发图片 / 文件不写字也行
     if (!text && !body.files?.length) return c.json({ error: "消息内容为空" }, 400);
+    const client = parseClientContext(body.client);
     runtime.channels.onWeb({ kind: "assistant", assistantId: id });
     const item = await router.send(id, {
       text,
       ...(body.quote ? { quote: body.quote } : {}),
       ...(body.files?.length ? { files: body.files } : {}),
+      ...(client ? { client, via: "acp" } : {}),
     });
     return c.json({ item }, 202);
   });
@@ -2711,12 +2753,14 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       text?: unknown;
       quote?: unknown;
       files?: unknown;
+      client?: unknown;
     };
     try {
       const aid = c.req.param("id");
+      const client = parseClientContext(body.client);
       const result = await runtime.assistantTopics.create(aid, {
         ...body,
-        via: undefined,
+        ...(client ? { client, via: "acp" } : { via: undefined }),
         beforeSend: (topicId) => runtime.channels.onWeb({ kind: "assistantTopic", assistantId: aid, topicId }),
       });
       return c.json(result, 201);
@@ -2790,7 +2834,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const tid = c.req.param("tid");
     try {
       runtime.assistantTopics.requireTopic(id, tid);
-      const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; quote?: unknown; files?: unknown };
+      const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; quote?: unknown; files?: unknown; client?: unknown };
       const text = typeof body.text === "string" ? body.text.trim() : "";
       const files = Array.isArray(body.files) ? body.files.filter((path): path is string => typeof path === "string" && !!path) : [];
       if (!text && !files.length) return c.json({ error: "消息内容为空" }, 400);
@@ -2798,6 +2842,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       if (quote !== undefined && (typeof quote?.itemId !== "string" || typeof quote?.text !== "string")) {
         return c.json({ error: "引用的消息无效：要 itemId 和 text" }, 400);
       }
+      const client = parseClientContext(body.client);
       runtime.channels.onWeb({ kind: "assistantTopic", assistantId: id, topicId: tid });
       const item = await router.send(
         id,
@@ -2805,6 +2850,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
           text,
           ...(quote ? { quote: { itemId: quote.itemId as string, text: quote.text as string } } : {}),
           ...(files.length ? { files } : {}),
+          ...(client ? { client, via: "acp" } : {}),
         },
         { topicId: tid },
       );
@@ -3268,7 +3314,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
 
   app.post("/api/approvals/:id", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as AnswerApprovalBody;
-    // 多问题卡只带 answers（没写补充说明）也算答了；登录卡的「我自己登录」单独一个标记
+    // 多问题卡只带 answers（没写补充说明）也算答了；登录卡的「去网页上登录」单独一个标记
     if (body.key === undefined && body.text === undefined && body.candidateId === undefined && body.folder === undefined && !body.self && !body.answers?.length) return c.json({ error: "缺答案：key、text、answers 至少给一个" }, 400);
     const approval = runtime.store.approval(c.req.param("id"));
     if (approval) runtime.channels.onWeb(nodeOf(approval.assistantId, approval, runtime.store));
@@ -3283,18 +3329,6 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       ...(typeof body.password === "string" ? { password: body.password } : {}),
       ...(typeof body.provider === "string" ? { provider: body.provider } : {}),
       ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
-    });
-    return c.json(result.body as Record<string, unknown>, result.status as 200);
-  });
-
-  app.post("/api/approvals/:id/capture", async (c) => {
-    const body = await c.req.json().catch(() => ({})) as { action?: unknown; username?: unknown; notes?: unknown; provider?: unknown };
-    if (body.action !== "save" && body.action !== "dismiss") return c.json({ error: "缺操作：save 或 dismiss" }, 400);
-    const result = await answerLoginCapture(runtime, c.req.param("id"), {
-      action: body.action,
-      ...(typeof body.username === "string" ? { username: body.username } : {}),
-      ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
-      ...(typeof body.provider === "string" ? { provider: body.provider } : {}),
     });
     return c.json(result.body as Record<string, unknown>, result.status as 200);
   });
@@ -3355,6 +3389,11 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     return postCard(c, c.req.param("id"));
   });
   app.patch("/api/cards/:id/values", (c) => patchCard(c, c.req.param("id")));
+  app.post("/api/cards/:id/password", async (c) => {
+    const id = c.req.param("id"), password = runtime.loginSaves.password(id) ?? await runtime.secretUse.made(id);
+    c.header("cache-control", "no-store");
+    return password === undefined ? c.json({ error: t("卡片不存在") }, 404) : c.json({ password });
+  });
 
   // 单张卡的网页（/card.html）：登录了按 id 或消息位置取；聊天软件里的链接带票，票只管那一张
   app.get("/api/cards", (c) => {
@@ -3397,6 +3436,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       name?: string;
       instruction?: string;
       schedules?: string[];
+      channel?: string;
       check?: RoutineCheck;
       once?: boolean;
     };
@@ -3413,6 +3453,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
         // 界面上建的：「要做的事」是用户自己写的，也没有助手转述时那一轮的原话
         instructionBy: "user",
         schedules: body.schedules,
+        ...(body.channel !== undefined ? { channel: body.channel } : {}),
         ...(body.active !== undefined ? { active: body.active } : {}),
         ...(body.check ? { check: body.check } : {}),
         ...(body.once ? { once: true } : {}),
@@ -3423,6 +3464,11 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     }
   });
 
+  app.get("/api/routines/:id", (c) => {
+    const routine = store.routine(c.req.param("id"));
+    return routine ? c.json({ routine }) : c.json({ error: `定时任务不存在：${c.req.param("id")}` }, 404);
+  });
+
   app.patch("/api/routines/:id", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
       assistantId?: string;
@@ -3430,6 +3476,7 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       name?: string;
       instruction?: string;
       schedules?: string[];
+      channel?: string | null;
       active?: boolean;
       check?: RoutineCheck | null;
       once?: boolean;
@@ -3813,9 +3860,10 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       const thumb = await thumbnail(options.home, info);
       if (thumb) return c.body(new Uint8Array(thumb.data), 200, { ...nosniff, "content-type": thumb.mime, "cache-control": "private, max-age=604800" });
     }
-    // 文本只拉 1 MB：预览面板对超大文件只显示前 1 MB，剩下的走下载
-    const { size, body } = streamChecked(info.path, info.text && c.req.query("truncate") === "1" ? MAX_TEXT_BYTES : undefined);
-    return c.body(body, 200, { ...headers, "content-length": String(size) });
+    // 文本只拉开头：truncate=1 是预览面板要的前 1 MB，其余数字是字节数（对话里的预览小窗只要几 KB）
+    const cut = Math.floor(Number(c.req.query("truncate")));
+    const { status, headers: about, body } = streamChecked(info.path, c.req.header("range"), info.text && cut > 0 ? (cut === 1 ? MAX_TEXT_BYTES : Math.min(cut, MAX_TEXT_BYTES)) : undefined);
+    return new Response(body, { status, headers: { ...headers, ...about } });
   });
 
   // 预览面板要的元数据：大小、修改时间、类型、是不是文本
@@ -3936,6 +3984,14 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     const body = (await c.req.json().catch(() => ({}))) as { autostart?: unknown };
     if (typeof body.autostart !== "boolean") return c.json({ error: "autostart 要填 true 或 false" }, 400);
     runtime.apps.setAutostart(rec, body.autostart);
+    return c.json({ app: runtime.apps.summary(rec) });
+  });
+  app.put("/api/apps/:id/pin", async (c) => {
+    const rec = appOrNotFound(c);
+    if (!rec) return c.json({ error: "应用不存在" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { pinned?: unknown };
+    if (typeof body.pinned !== "boolean") return c.json({ error: "pinned 要填 true 或 false" }, 400);
+    runtime.apps.setPinned(rec, body.pinned);
     return c.json({ app: runtime.apps.summary(rec) });
   });
   // 图标的图片由 Hob 自己发（设过的优先，其次是应用自带的）：地址里带版本，文件变了地址跟着变，可以长缓存
@@ -4127,8 +4183,8 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
       if (shutdownSignal?.aborted) return;
       await stream.write(": ok\n\n");
       const detach = runtime.push.attachClient(clientId);
-      const unsubscribe = bus.subscribe((event: HobEvent) => {
-        void stream.writeSSE({ data: JSON.stringify(redactDeep(event)) }).catch(() => undefined);
+      const unsubscribe = runtime.events.attach(null, (data) => {
+        void stream.writeSSE({ data }).catch(() => undefined);
       });
       const heartbeat = setInterval(() => {
         // 改过密码以后，别的设备已经连着的也要断开

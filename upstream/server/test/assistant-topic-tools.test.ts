@@ -158,13 +158,13 @@ describe("open_topic：创建话题、转到已有话题与参数校验", () => 
       off();
 
       expect(res.isError).not.toBe(true);
-      expect(res.terminate).toBe(true);
+      expect(res.terminate).not.toBe(true);
       const created = hob.runtime.assistantTopics.list("multi")[0]!;
       expect(created.name).toBe("下月搬家");
       expect(created.nameAuto).toBeUndefined();
       expect(created.createdBy).toBe("assistant");
       expect(created.cwd).toBe(topicCwd);
-      expect(textOf(res)).toBe(`话题「下月搬家」（${created.id}）已创建，交接说明已转过去，接下来在话题里处理。`);
+      expect(textOf(res)).toBe(`话题「下月搬家」已创建，交接说明已转过去，接下来在话题里处理。\ntopic：${created.id}`);
       const publishedTopic = events.find((ev) => ev.type === "assistant_topic" && ev.topic.id === created.id);
       expect(publishedTopic && publishedTopic.type === "assistant_topic" ? publishedTopic.topic.last?.text : undefined).toContain(
         "整理下个月搬家的步骤和箱子数量。",
@@ -221,8 +221,8 @@ describe("open_topic：创建话题、转到已有话题与参数校验", () => 
       })) as { terminate?: boolean; content: { type: string; text: string }[]; isError?: boolean };
 
       expect(res.isError).not.toBe(true);
-      expect(res.terminate).toBe(true);
-      expect(textOf(res)).toBe(`已转到话题「装修预算」（${existing.id}），接下来在话题里处理。`);
+      expect(res.terminate).not.toBe(true);
+      expect(textOf(res)).toBe(`已转到话题「装修预算」，接下来在话题里处理。\ntopic：${existing.id}`);
 
       const reopened = hob.runtime.store.assistantTopic("multi", existing.id)!;
       expect(reopened.closedAt).toBeUndefined();
@@ -611,7 +611,7 @@ describe("转交挪进话题完整状态机", () => {
 
       openTopicToolResult = toolEndEvents[0] ?? "";
       expect(openTopicToolResult).toBe(
-        `话题「年度总结」（${movedTopic.id}）已创建，交接说明已转过去，接下来在话题里处理。这件转交的事接下来在话题里处理，结果从话题回给「Hob」。`,
+        `话题「年度总结」已创建，交接说明已转过去，接下来在话题里处理。这件转交的事接下来在话题里处理，结果从话题回给「Hob」。\ntopic：${movedTopic.id}`,
       );
 
       expect(movedTopic.name).toBe("年度总结");
@@ -920,7 +920,7 @@ describe("转交挪进话题完整状态机", () => {
         expect.objectContaining({ workDone: true }),
         { topicId: topic.id },
       );
-      expect(toolEndEvents[0]).toBe(`话题「窗口期话题」（${topic.id}）已创建，交接说明已转过去，接下来在话题里处理。`);
+      expect(toolEndEvents[0]).toBe(`话题「窗口期话题」已创建，交接说明已转过去，接下来在话题里处理。\ntopic：${topic.id}`);
     } finally {
       hob.close();
     }

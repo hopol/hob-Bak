@@ -4,7 +4,7 @@ import { startRuntime } from "../src/lifecycle.ts";
 import { makeHob } from "./helpers.ts";
 import { fileOf, writeFileSync } from "./stored-files.ts";
 
-// 搬过来的老用户，一段对话上百 MB。加载、首页推荐、主动看一眼、动态都只看近况，不能把整段读出来：一读就占住主线程，别人全卡着。
+// 搬过来的老用户，一段对话上百 MB。加载、主动看一眼、动态都只看近况，不能把整段读出来：一读就占住主线程，别人全卡着。
 it("加载和看近况时不把整段对话读出来", async () => {
   const hob = makeHob({ port: 31504 }, { followUpSuggestions: true });
   try {
@@ -49,7 +49,7 @@ it("加载和看近况时不把整段对话读出来", async () => {
     await hob.runtime.router.warmRecent(since);
     reading = false;
     expect(most).toBeLessThan(10);
-    expect(hob.runtime.proactive.collectFacts(new Date(now), { includeAssistantSteps: true })).toEqual([]);
+    expect(hob.runtime.proactive.collectFacts(new Date(now))).toEqual([]);
     expect(hob.runtime.proactive.isBusy(new Date(now))).toBe(false);
     const recent = hob.runtime.router.recentItems("hob", undefined, since);
     // 序号照整段数的来，和打开对话看到的是同一条

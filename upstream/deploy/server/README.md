@@ -24,7 +24,7 @@
 
 ```sh
 mkdir hob && cd hob
-docker run --rm ghcr.io/ffattiger/hob:latest tar -C /app/deploy/server -c . | tar -x
+docker run --rm ghcr.io/hob-bot/hob:latest tar -C /app/deploy/server -c . | tar -x
 ./hob.sh up      # 生成 .env，提示你填三项
 nano .env        # 填 HOB_PUBLIC_URL、HOB_APPS_URL、HOB_OWNER_EMAIL
 ./hob.sh up
@@ -105,7 +105,7 @@ Hob 自己不能手动建账号。要由你来加人、停人，接一个支持 
 
 ## 云桌面
 
-每个人可以有一台自己的 Linux 桌面：助手在里面开浏览器、用图形软件，本人随时能看，也能接过来自己操作。不用另外装，在「设置 → 云桌面」点「打开桌面」就有。整台服务器第一次用时要先下载镜像（约 600 MB），等几分钟；以后每次几秒就开。约半小时没有使用后停止，文件和登录都留着，占用算进这个人的存储空间；用 `apt` 装过的软件，再打开时自动装回来。
+每个人可以有一台自己的 Linux 桌面：助手在里面开浏览器、用图形软件，本人随时能看，也能接过来自己操作。不用另外装，在「设置 → 云桌面」点「打开桌面」就有。整台服务器第一次用时要先下载镜像（约 600 MB），等几分钟；以后每次几秒就开。约 10 分钟没有使用后休眠，文件、标签页和登录都留着，占用算进这个人的存储空间；用 `apt` 装过的软件，再打开时自动装回来。
 
 | `.env` 里的设置 | 默认 | |
 |---|---|---|
@@ -202,7 +202,7 @@ cp -p backups/<备份>/deploy/{.env,.env.example,*} .
 
    ```sh
    docker run --rm -u 0 -v /path/to/.hob:/from:ro -v hob-server_data:/data \
-     ghcr.io/ffattiger/hob:latest rsync -a --chown=1000:1000 --exclude=/cache /from/ /data/
+     ghcr.io/hob-bot/hob:latest rsync -a --chown=1000:1000 --exclude=/cache /from/ /data/
    ```
 4. `./hob.sh up`，用 `.env` 里填的邮箱和原来的密码登录。
 

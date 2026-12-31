@@ -6,13 +6,14 @@ import { createProvider, isContextOverflow, isRetryableAssistantError, lazyStrea
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { t } from "../../../shared/i18n.ts";
 import { BACKGROUND_MODEL_CATEGORIES } from "../../../shared/background.ts";
+import { guessModelScores } from "../../../shared/model-note.ts";
 import type { SharedDefaults, SharedModel } from "../../../shared/accounts.ts";
 import type { BackgroundModelSettings, ModelPick } from "../../../shared/types.ts";
 import { CONTEXT_OVERFLOW_ERROR } from "../context-overflow.ts";
-import { isShared, noModelNote, SHARED_PROVIDER } from "../models.ts";
-import { admin, ownKeysOf } from "../quota.ts";
+import { isShared, noModelNote, offerModels, SHARED_PROVIDER } from "../models.ts";
+import { ownKeysOf } from "../quota.ts";
 import type { HobRuntime } from "../runtime.ts";
-import { isPlainError, plainError } from "../text.ts";
+import { isPlainError, modelUnavailable, plainError } from "../text.ts";
 import { runInUserContext } from "../user-context.ts";
 import { logUpstream, type Sharing } from "./sharing.ts";
 
@@ -57,11 +58,12 @@ export class SharedModels {
    * 他选着的都撤掉了，也换成现在这些，不然派任务时没有可挑的；撤掉的那几个留在名单里标着不可用，放回来时接着能用。
    */
   async attach(userId: string, runtime: HobRuntime): Promise<void> {
+    offerModels(runtime.home, () => this.options.sharing.models(runtime.home).length > 0);
     const engine = await runtime.pi.runtime();
     const offers = await this.offers(runtime.home);
     if (offers.size) engine.registerNativeProvider(this.provider(userId, runtime.home, offers));
     else if (engine.getRegisteredNativeProvider(SHARED_PROVIDER)) engine.unregisterProvider(SHARED_PROVIDER);
-    runtime.models.sharedUses = Object.fromEntries([...offers].map(([id, { shared: { note, scores } }]) => [`${SHARED_PROVIDER}/${id}`, { ...(note ? { note } : {}), ...(scores ? { scores } : {}) }]));
+    runtime.models.sharedUses = Object.fromEntries([...offers].map(([id, { model, shared: { name, note, scores = name ? guessModelScores(model) : undefined } }]) => [`${SHARED_PROVIDER}/${id}`, { ...(name ? { name } : {}), ...(note ? { note } : {}), ...(scores ? { scores } : {}) }]));
     runtime.models.reset();
     // 开着的会话里写着能派哪些模型，和换自己的服务商一样重新打开
     runtime.router.releaseSessions();
@@ -79,7 +81,7 @@ export class SharedModels {
     }
     const wanted = this.options.sharing.defaults(), given = (use: keyof SharedDefaults) => { const id = wanted[use]; return id && offers.has(id) ? `${SHARED_PROVIDER}/${id}` : undefined; };
     const follow = (pick: ModelPick, use: "conversation" | "work"): ModelPick => (!pick.ref || isShared(pick.ref) ? { ...pick, ref: given(use) ?? refs[0]! } : pick);
-    // 辅助、动态、整理没单独选过的，指定了就用指定的，没定就跟着对话或任务走
+    // 后台功能那三类没单独选过的，指定了就用指定的，没定就跟着任务走
     const quiet = Object.fromEntries(BACKGROUND_MODEL_CATEGORIES.flatMap((use) => { const ref = given(use), now = background?.[use]; return ref && (!now?.ref || isShared(now.ref)) ? [[use, { ...now, ref }]] : []; })) as BackgroundModelSettings;
     runtime.settings.patch(revision, { models: { ...more, conversation: follow(conversation, "conversation"), work: follow(work, "work"), background: quiet } });
   }
@@ -88,9 +90,9 @@ export class SharedModels {
     const send = (kind: "stream" | "streamSimple") => (model: Model<Api>, context: Context, options?: object) => this.send(kind, userId, home, model, context, options);
     return createProvider({
       id: SHARED_PROVIDER,
-      name: t("共用模型"),
+      name: t("内置模型"),
       auth: { apiKey: { name: "Hob", resolve: async () => ({ auth: { apiKey: PLACEHOLDER_KEY }, source: "Hob" }) } },
-      models: [...offers].map(([id, { model }]) => ({ ...model, id, provider: SHARED_PROVIDER, baseUrl: "", headers: undefined })),
+      models: [...offers].map(([id, { model, shared }]) => ({ ...model, id, name: shared.name ? t(shared.name) : model.name, provider: SHARED_PROVIDER, baseUrl: "", headers: undefined })),
       api: { stream: send("stream"), streamSimple: send("streamSimple") } as Parameters<typeof createProvider>[0]["api"],
     });
   }
@@ -135,8 +137,8 @@ export class SharedModels {
 /** 上游的原话里有服务商、地址、组织这些，不给用的人。给用的人的是写好的一句，不带模型名和状态码；引擎还认得出该不该重试、要不要压缩。 */
 function outwardError(message: AssistantMessage, contextWindow: number): string {
   if (isContextOverflow(message, contextWindow)) return CONTEXT_OVERFLOW_ERROR;
-  if (isRetryableAssistantError(message)) return plainError(t("模型服务暂时没有响应，请稍后重试。"), "503").message;
-  return plainError(t("共用模型出错，请更换其他模型后重试。如仍无法使用，请联系{admin}。", { admin: admin() })).message;
+  if (isRetryableAssistantError(message)) return plainError(modelUnavailable(), "503").message;
+  return plainError(modelUnavailable()).message;
 }
 
 /** 以前用共用模型回的那些话，换回当时真正的服务商和模型：对不上的话，思考内容和缓存都接不上；中间换过上游的，引擎也才知道那段思考内容不能带过去。 */

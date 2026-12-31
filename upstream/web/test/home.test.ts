@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Approval, AssistantSummary, AssistantTopicSummary, Delegation, GroupSummary, Job, Routine } from "../../shared/types.ts";
-import { assistantEndedMark, byEnded, byStarted, conversations, homeGroups, pinList, RECENT } from "../src/home.ts";
+import { assistantEndedMark, byEnded, byStarted, conversations, gridPins, homeGroups, pinList, RECENT } from "../src/home.ts";
 
 const NOW = Date.UTC(2026, 10, 2, 12, 0, 0);
 /** n 分钟前（ISO，和接口给的一致用 Z）。 */
@@ -179,9 +179,9 @@ describe("首页分组", () => {
   });
   it("筛选只保留对应的首页分节", () => {
     const base = {
-      assistants: [asst("a")], jobs: index([job("live", "running", { startedAt: minsAgo(2) })]), approvals: {}, routines: [routine("r", true)], query: "",
+      assistants: ["a", "b", "c"].map((id) => asst(id)), jobs: index([job("live", "running", { startedAt: minsAgo(2) })]), approvals: {}, routines: [routine("r", true)], query: "",
     };
-    expect(homeGroups({ ...base, homeFilter: "assistants" }, NOW).rows.map((row) => row.id)).toEqual(["a"]);
+    expect(homeGroups({ ...base, homeFilter: "assistants" }, NOW).rows.map((row) => row.id)).toEqual(["a", "b", "c"]);
     expect(homeGroups({ ...base, homeFilter: "assistants" }, NOW).tasks).toEqual([]);
     expect(homeGroups({ ...base, homeFilter: "jobs" }, NOW).rows).toEqual([]);
     expect(homeGroups({ ...base, homeFilter: "jobs" }, NOW).tasks.map((item) => item.id)).toEqual(["live"]);
@@ -249,7 +249,7 @@ describe("首页分组", () => {
   });
 
   it("什么都没有时用虚线占位（只有置顶不算内容）", () => {
-    const bare = { assistants: [asst("hob", { pinned: true })], jobs: {}, approvals: {}, routines: [], query: "" };
+    const bare = { assistants: ["hob", "a", "b"].map((id) => asst(id, { pinned: true })), jobs: {}, approvals: {}, routines: [], query: "" };
     expect(homeGroups(bare, NOW).empty).toBe(true);
 
     const withJob = { ...bare, jobs: index([job("t-1", "done", { endedAt: minsAgo(20) })]) };
@@ -303,13 +303,14 @@ describe("置顶先后", () => {
       assistants: [
         asst("a", { pinned: true, pinOrder: 1, createdAt: minsAgo(600) }),
         asst("b", { pinned: true, pinOrder: 0, createdAt: minsAgo(30) }),
+        asst("c", { pinned: true, pinOrder: 2 }),
       ],
       jobs: {},
       approvals: {},
       routines: [],
       query: "",
     });
-    expect(groups.pins.map((row) => row.id)).toEqual(["b", "a"]);
+    expect(groups.pins.map((row) => row.id)).toEqual(["b", "a", "c"]);
   });
 });
 
@@ -693,5 +694,19 @@ describe("同一时间开始、结束的任务", () => {
     const later = job("t-c", "done", { endedAt: minsAgo(1) });
     expect([doneB, doneA, later].sort(byEnded).map((item) => item.id)).toEqual(["t-c", "t-a", "t-b"]);
     expect([later, doneA, doneB].sort(byEnded).map((item) => item.id)).toEqual(["t-c", "t-a", "t-b"]);
+  });
+});
+
+describe("只有一两个对话", () => {
+  const source = (assistants: AssistantSummary[]) => ({ assistants, groups: [], jobs: {}, approvals: {}, routines: [], query: "", homeFilter: "jobs" as const });
+  it("置顶的照普通行列出来，筛选不生效；到三个就回到大头像", () => {
+    const hob = asst("hob", { primary: true, pinned: true }), two = [hob, asst("b")];
+    expect(homeGroups(source([hob]), NOW)).toMatchObject({ few: true, empty: false, pins: [], rows: [{ id: "hob" }] });
+    expect(homeGroups(source(two), NOW).rows.map((row) => row.id).sort()).toEqual(["b", "hob"]);
+    expect(gridPins(conversations(two, []))).toEqual([]);
+    expect(homeGroups(source([...two, asst("old", { hidden: true })]), NOW).few).toBe(true);
+    const three = [...two, asst("c")];
+    expect(homeGroups(source(three), NOW)).toMatchObject({ few: false, pins: [{ id: "hob" }], rows: [] });
+    expect(gridPins(conversations(three, [])).map((row) => row.id)).toEqual(["hob"]);
   });
 });

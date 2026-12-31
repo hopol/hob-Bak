@@ -332,6 +332,19 @@ describe("shared plugin connections", () => {
     expect(instance.states("sample")[0]?.status).toBe("connected");
   });
 
+  it("finishes stopping a plugin while an extra connection for a concurrent call is still starting", async () => {
+    const instance = host();
+    const fixture = fileURLToPath(new URL("./fixtures/mcp-fixture.mjs", import.meta.url));
+    instance.store.addCustom("sample", { command: process.execPath, args: [fixture], env: { HOB_MCP_SLOW: "yes", HOB_MCP_INIT_DELAY_MS: "200" } });
+    await instance.start();
+    const calls = Promise.allSettled([instance.call("sample", "sample", "slow", {}), instance.call("sample", "sample", "slow", {})]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    instance.store.patch("sample", { enabled: false });
+    await instance.reload("sample");
+    expect(instance.states("sample")).toEqual([]);
+    expect((await calls).map(item => item.status)).toEqual(["fulfilled", "rejected"]);
+  });
+
   it("wakes idle plugin immediately when switched back to resident and restarts exited resident process", async () => {
     const home = mkdtempSync(join(tmpdir(), "hob-plugin-host-"));
     homes.push(home);

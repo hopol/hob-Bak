@@ -23,7 +23,7 @@ import type { AssistantSummary, AvatarGenAttempt, AvatarGenCheck, AvatarGenRun, 
 import { Icon } from "../icons.tsx";
 import { Avatar } from "../sprites.tsx";
 import { canUseOwnKeys } from "../account.ts";
-import { closeSub, designAvatarSeries, patchAssistant, exportAvatarSeries, retryAvatarGen, saveSettings, setSection, useApp } from "../store.ts";
+import { closeSub, designAvatarSeries, loadAvatarRuns, patchAssistant, exportAvatarSeries, retryAvatarGen, saveSettings, setSection, useApp } from "../store.ts";
 import { PageHead, SubBack } from "./SettingsParts.tsx";
 import { useMenu } from "./use-menu.ts";
 import { useModal } from "./use-modal.ts";
@@ -289,7 +289,7 @@ export function SeriesDetail({ id }: { id: string }) {
   /** 正在给哪些头像选角（还没开始出图） */
   const [casting, setCasting] = useState<Record<string, boolean>>({});
   const menu = useMenu();
-  useEffect(() => { setOpen(null); setError(null); setCasting({}); }, [id]);
+  useEffect(() => { setOpen(null); setError(null); setCasting({}); void loadAvatarRuns(); }, [id]);
   // 新流程：这个头像的 run 出来了就不再算「正在选角」
   useEffect(() => {
     setCasting((current) => {

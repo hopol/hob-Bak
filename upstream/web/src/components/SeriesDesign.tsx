@@ -13,7 +13,7 @@ import { Icon } from "../icons.tsx";
 import { appUrl } from "../base-url.ts";
 import { Avatar } from "../sprites.tsx";
 import { canUseOwnKeys } from "../account.ts";
-import { closeSub, designAvatarSeries, fileUrl, getState, openAvatarSeries, saveSettings, setSection, useApp } from "../store.ts";
+import { closeSub, designAvatarSeries, loadAvatarRuns, fileUrl, getState, openAvatarSeries, saveSettings, setSection, useApp } from "../store.ts";
 import { GenCard, latestRun, PendingAvatar } from "./SeriesDetail.tsx";
 import { Group, PageHead, Seg, SubBack } from "./SettingsParts.tsx";
 
@@ -239,6 +239,7 @@ export function SeriesDesign({ id }: { id: string }) {
     setEditing(null);
     setSubjects({});
     setActions({});
+    void loadAvatarRuns();
   }, [id]);
   useEffect(() => {
     setRows(roles);

@@ -136,7 +136,7 @@ describe("Router 技能工具", () => {
       const reply = vi.spyOn(hob.runtime.jobs, "reply").mockResolvedValue([{ name: "report-guide", title: "报告整理", version: 2, updated: true }]);
       const tool = buildRouterTools(hob.runtime, "hob").find((item) => item.name === "reply_job")!;
       const result = await tool.execute("id", { jobId: "t-1", text: "接着检查" });
-      expect(result.content[0].text).toBe("已交给任务「检查」（t-1），它会接着做，结果会回到这里。它的回顾停了，已存的技能：「报告整理」（report-guide，第 2 版）。");
+      expect(result.content[0].text).toBe("已交给任务「检查」，它会接着做，结果会回到这里。它的回顾停了，已存的技能：「报告整理」（report-guide，第 2 版）。");
       reply.mockResolvedValue([]);
       expect((await tool.execute("id", { jobId: "t-1", text: "继续" })).content[0].text).toContain("它的回顾停了，还没存技能。");
     } finally { hob.close(); }
@@ -174,14 +174,14 @@ describe("Router 技能工具", () => {
       const stop = vi.spyOn(hob.runtime.jobs, "stop").mockResolvedValue();
       const run = async (gid: string, name: string) => (await buildRouterTools(hob.runtime, "hob", { groupId: gid }).find((tool) => tool.name === name)!.execute("id", { jobId: "t-1", text: "再查一次" }, undefined, undefined, {} as never)).content[0].text as string;
       // 在综合里：任务在话题「相册」
-      expect(await run(group.id, "reply_job")).toBe("已交给任务「检查」（t-1），它会接着做。这个任务是话题「相册」创建的，结果回到那边。");
+      expect(await run(group.id, "reply_job")).toBe("已交给任务「检查」，它会接着做。这个任务是话题「相册」创建的，结果回到那边。");
       expect(await run(group.id, "stop_job")).toBe("已停止。这个任务是话题「相册」创建的。");
       expect(stop).toHaveBeenLastCalledWith("t-1", `${hob.runtime.store.assistant("hob")!.name}在综合停止了`);
       // 在话题 B 里停话题 A 的任务：原因写话题「B」
       expect(await run(topicB.id, "stop_job")).toBe("已停止。这个任务是话题「相册」创建的。");
       expect(stop).toHaveBeenLastCalledWith("t-1", `${hob.runtime.store.assistant("hob")!.name}在话题「打印机」停止了`);
       // 这个会话自己开的：和以前一样
-      expect(await run(topicA.id, "reply_job")).toBe("已交给任务「检查」（t-1），它会接着做，结果会回到这里。");
+      expect(await run(topicA.id, "reply_job")).toBe("已交给任务「检查」，它会接着做，结果会回到这里。");
       expect(await run(topicA.id, "stop_job")).toBe("已停止。");
       expect(stop).toHaveBeenLastCalledWith("t-1", `${hob.runtime.store.assistant("hob")!.name}停止了`);
       expect(reply).toHaveBeenCalled();

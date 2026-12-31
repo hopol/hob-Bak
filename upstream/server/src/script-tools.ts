@@ -12,8 +12,18 @@ import { sandboxFor } from "./sandbox/index.ts";
 export type ScriptTool = ToolDefinition<any, any> & { hidden?: boolean };
 
 /** A single allowlist keeps conversation-only tools out; plugin host can append its tools here. */
-export function scriptToolList(tools: ScriptTool[], knowledgeEnabled: boolean, pluginTools: ScriptTool[] = [], commandTools: ScriptTool[] = []): ScriptTool[] {
-  const names = new Set(["web_search", "web_fetch", "find_knowledge", "generate_image", "browser", ...(knowledgeEnabled ? ["search_knowledge"] : [])]);
+export function scriptToolList(
+  tools: ScriptTool[],
+  knowledgeEnabled: boolean,
+  pluginTools: ScriptTool[] = [],
+  commandTools: ScriptTool[] = [],
+  options?: { allowChannel?: boolean },
+): ScriptTool[] {
+  const names = new Set([
+    "web_search", "web_fetch", "find_knowledge", "generate_image", "browser",
+    ...(knowledgeEnabled ? ["search_knowledge"] : []),
+    ...(options?.allowChannel === false ? [] : ["send_to_channel"]),
+  ]);
   return [...strictTools(tools.filter((tool) => names.has(tool.name))), ...pluginTools, ...commandTools];
 }
 

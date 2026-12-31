@@ -8,11 +8,11 @@ const state = vi.hoisted(() => ({
   groups: [] as GroupSummary[],
   apps: [] as AppSummary[],
   appsError: null as string | null,
-  appsFilter: null as string | null,
   openAppId: null as string | null,
+  appDetail: true, // 大多数测试看的是详情；默认收起的单独测
   appLog: null as AppLogLine[] | null,
   appKey: null as { id: string; key: string; url?: string } | null,
-  appsProbe: null as { ok: boolean; at: string; error?: string } | null,
+  appProbe: null as { id: string; ok: boolean; at: string; error?: string } | null,
 }));
 
 vi.mock("react-dom", async () => {
@@ -26,8 +26,8 @@ vi.mock("../store.ts", () => ({
   useAppSelect: <T,>(fn: (s: typeof state) => T) => fn(state),
   shallow: Object.is,
   closeApp: vi.fn(), controlApp: vi.fn(), deleteApp: vi.fn(), getAppsListScroll: () => 0, goHome: vi.fn(), openApp: vi.fn(),
-  openSettingsSection: vi.fn(), probeApps: vi.fn(), loadPluginCatalog: vi.fn(), publishApp: vi.fn(),
-  setAppAccess: vi.fn(), setAppAutostart: vi.fn(), setAppsFilter: vi.fn(), setAppsListScroll: vi.fn(), setNotice: vi.fn(), showAppInChat: vi.fn(), loadAppKey: vi.fn(), resetAppKey: vi.fn(),
+  openSettingsSection: vi.fn(), probeApp: vi.fn(), loadPluginCatalog: vi.fn(), publishApp: vi.fn(),
+  setAppAccess: vi.fn(), setAppAutostart: vi.fn(), setAppDetail: vi.fn(), setAppPinned: vi.fn(), lastApp: () => null, setAppsListScroll: vi.fn(), setNotice: vi.fn(), showAppInChat: vi.fn(), loadAppKey: vi.fn(), resetAppKey: vi.fn(),
 }));
 vi.mock("../sprites.tsx", () => ({ Avatar: () => <span className="avatar" /> }));
 vi.mock("./SettingsParts.tsx", () => ({ SetNavHead: ({ title }: { title: string }) => <div>{title}</div> }));
@@ -65,27 +65,43 @@ beforeEach(() => {
   state.openAppId = null;
   state.appLog = null;
   state.appKey = null;
-  state.appsProbe = null;
-  state.appsFilter = null;
+  state.appProbe = null;
+  state.appDetail = true;
 });
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe("应用", () => {
-  it("列表里运行中的排前面，带网页的写地址，公开的和凭密钥的有标记", () => {
+  it("电脑上左边一列：常用的在前，其余运行中的在前；第二行是谁做的，没在运行、打不开的改写状态", () => {
+    state.apps = apps.map((app) => (app.id === "notes" ? { ...app, pinnedAt: ago(1) } : app));
     const html = renderToStaticMarkup(<Apps narrow={false} />);
-    expect(html.indexOf("每日打卡")).toBeLessThan(html.indexOf("小店订单"));
-    expect(html.indexOf("小店订单")).toBeLessThan(html.indexOf("共享笔记"));
-    expect(html).toContain("apps.example.com/daka");
-    expect(html).toContain("公开");
-    expect(html).toContain("凭密钥");
-    expect(html).not.toContain("/apps/orders");
+    const at = (text: string) => html.indexOf(text);
+    expect(at("常用")).toBeLessThan(at("共享笔记"));
+    expect(at("共享笔记")).toBeLessThan(at("其他"));
+    expect(at("其他")).toBeLessThan(at("每日打卡"));
+    expect(at("每日打卡")).toBeLessThan(at("小店订单"));
+    expect(html).toContain("<small>Hob</small>");
+    expect(html).toContain("已停止");
+    expect(html).toContain("地址无法打开");
   });
 
-  it("地址算不出来的写「地址打不开」，不放网址", () => {
+  it("手机上铺成图标；没在运行和打不开的变淡；没有常用的就不分组", () => {
+    const html = renderToStaticMarkup(<Apps narrow tab />);
+    expect(html.match(/class="app-tile /g)).toHaveLength(4);
+    expect(html.match(/class="app-tile off"/g)).toHaveLength(3);
+    expect(html).not.toContain("其他");
+  });
+
+  it("点开应用就是应用本身，管理项在「详情」里；没有网页的直接是详情", () => {
+    state.appDetail = false;
+    state.appLog = [];
+    state.openAppId = "daka";
     const html = renderToStaticMarkup(<Apps narrow={false} />);
-    expect(html).toContain("地址无法打开");
-    expect(html).not.toContain("stock.apps");
+    expect(html).toContain('src="https://apps.example.com/daka/"');
+    expect(html).toContain("app-open-detail");
+    expect(html).not.toContain("访问权限");
+    state.openAppId = "orders";
+    expect(renderToStaticMarkup(<Apps narrow={false} />)).toContain("Hob 启动时自动运行");
   });
 
   it("打开一个带网页的：有地址、谁能打开和网页本身，下面是输出", () => {
@@ -112,7 +128,7 @@ describe("应用", () => {
   it("探测不通时，地址好的应用也换成「地址打不开」", () => {
     state.openAppId = "daka";
     state.appLog = [];
-    state.appsProbe = { ok: false, at: new Date().toISOString(), error: "连接超时" };
+    state.appProbe = { id: "daka", ok: false, at: new Date().toISOString(), error: "连接超时" };
     const html = renderToStaticMarkup(<Apps narrow={false} />);
     expect(html).not.toContain("<iframe");
     expect(html).toContain("连接超时");
@@ -156,28 +172,6 @@ describe("应用", () => {
     const html = renderToStaticMarkup(<AssistantApps apps={appsInPlace(placed, { assistantId: "g-home", groupId: "g-home" }, groups)} showAssistant />);
     expect(html).toContain("存储");
     expect(html).toContain("状态板");
-  });
-
-  it("应用页每行写它在哪：群名、话题名；手动启动的有标记；左栏可按群筛，选了助手连话题里的一起列", () => {
-    state.apps = placed;
-    state.groups = groups;
-    state.assistantTopics = [{ id: "tp-move", name: "下月搬家" }];
-    const html = renderToStaticMarkup(<Apps narrow={false} />);
-    expect(html).toContain("运维");
-    expect(html).toContain("备份脚本");
-    expect(html).toContain("下月搬家");
-    expect(html).toContain("手动启动");
-    expect(html).not.toContain("tp-move");
-    state.appsFilter = "g-home";
-    const filtered = renderToStaticMarkup(<Apps narrow={false} />);
-    expect(filtered).toContain("状态板");
-    expect(filtered).toContain("备份进度");
-    expect(filtered).not.toContain("每日打卡");
-    state.appsFilter = "hob";
-    const mine = renderToStaticMarkup(<Apps narrow={false} />);
-    expect(mine).toContain("每日打卡");
-    expect(mine).toContain("打包清单");
-    expect(mine).not.toContain("状态板");
   });
 
   it("打开的应用有「Hob 启动时自动运行」开关，照 autostart 开或关", () => {
@@ -287,7 +281,7 @@ describe("应用", () => {
         app={apps[0]!}
         onClose={vi.fn()}
         initialSources={[
-          { id: "official", name: "Hob 官方", url: "https://github.com/FFatTiger/hob-plugins", git: true, official: true },
+          { id: "official", name: "Hob 官方", url: "https://github.com/hob-bot/hob-plugins", git: true, official: true },
           { id: "json-1", name: "只读 JSON", url: "https://example.com/index.json", git: false },
         ]}
       />,
@@ -301,7 +295,7 @@ describe("应用", () => {
         app={apps[0]!}
         onClose={vi.fn()}
         initialSources={[
-          { id: "official", name: "Hob 官方", url: "https://github.com/FFatTiger/hob-plugins", git: true, official: true },
+          { id: "official", name: "Hob 官方", url: "https://github.com/hob-bot/hob-plugins", git: true, official: true },
           { id: "mine", name: "tester/hob-plugins", subtitle: "Hob 官方", url: "https://github.com/tester/hob-plugins", git: true },
         ]}
       />,

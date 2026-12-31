@@ -1,4 +1,4 @@
-// 后台功能单独调一次模型的用量：推荐提问、首页推荐、话题起名、头像标志物这几处没有会话，
+// 后台功能单独调一次模型的用量：推荐提问、话题起名、头像标志物这几处没有会话，
 // 服务商回的 usage 在这里追加一条（数据库的 system/background-usage.jsonl），消耗页按来源分开算。
 // 动态用它自己的会话统计，主动联系是主对话里带 proactive 标记的一轮，都不记在这里。
 import type { AssistantMessage, Context, Model } from "@earendil-works/pi-ai";

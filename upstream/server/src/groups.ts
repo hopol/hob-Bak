@@ -40,6 +40,7 @@ import type { Destination } from "./channels/store.ts";
 import { CWD_IMMUTABLE, isWorkspaceCwdChanged, normalizeWorkspaceCwdInput, topicCwdLockedByGroup, validateWorkspaceCwd } from "./workspace.ts";
 import { publicCardRecord } from "./cards.ts";
 import { groupNodeOf, lockedByParent, nodeOf, resolveCwd, resolveReplyMode } from "./ownership.ts";
+import { sanitizeErrorSummary } from "./text.ts";
 
 /** 一条用户消息引出的助手回合上限：挡来回 @ 的死循环，不是限制正常协作。 */
 export const MAX_WAVE_TURNS = 20;
@@ -82,6 +83,10 @@ export interface DeliverEventOptions {
   onDelivered?: () => void;
   /** 同群话题自动转交链路（用户新发消息触发时清零）。 */
   topicHandoffChain?: string[];
+  /** 定时任务触发信息，供群内派任务继承 routineId */
+  routineTrigger?: { id: string; name: string };
+  /** 定时任务指定了发送线路时，这一波回复发到这里 */
+  destination?: Destination;
 }
 
 /** 一条用户消息引出的一串助手回合，turns 是已经开了几个（按 @ 接力计，不含全员依次轮到的回合）。 */
@@ -117,6 +122,8 @@ interface Wave {
   memoryReported?: boolean;
   /** 同群话题自动转交链路（用户新发消息清零）。 */
   topicHandoffChain?: string[];
+  routineTrigger?: { id: string; name: string };
+  destination?: Destination;
 }
 
 /** 一个成员正在说的这一轮：正文（@ 检测用）、当前这条消息的条目、最后一条说成的条目、叫到它的条目。 */
@@ -133,6 +140,8 @@ interface RunningTurn {
   event?: true;
   /** 这一条还没出条目时攒着的开头：可能是 NO_REPLY，确定不是再推 */
   pending?: string;
+  /** 正在写的这一条，带着写到现在的正文：写完才落盘，中途打开的人靠它看到前半截 */
+  writing?: GroupItem & { text: string };
   /** 流式脱敏器：防止跨分片吐出 Webhook 密钥 */
   redactor?: ReturnType<typeof createStreamRedactor>;
   /** 这一轮以 NO_REPLY 收尾：收到了用户消息的话，替它挂 👀 */
@@ -975,9 +984,14 @@ export class GroupManager {
     if ((candidate.handoverPending || this.isHandoverPending(this.store.group(gid))) && !candidate.userInitiated) return;
     // 后台回流轮次在当前话题仍有其他在跑/排队/等待中的任务时，不推中间进度播报
     if (!candidate.bypassBusy && this.runtime.router.hasPendingWork(candidate.assistantId, { groupId: gid })) return;
+    const dest = wave.destination;
+    const destLine = dest?.auto || dest?.borrowed ? dest.to : undefined;
+    const group = this.store.group(gid);
+    const channelTakesPush = destLine && group ? this.runtime.channels.takesPushForLine(destLine, groupNodeOf(group)) : false;
+    if (channelTakesPush) return;
     pushAssistantTurnEnd(
       { push: this.runtime.push, store: this.store, unread: (_id, place) => (place?.groupId ? this.unreadOf(place.groupId) : 0) },
-      { assistantId: candidate.assistantId, place: { groupId: gid }, text: candidate.text },
+      { assistantId: candidate.assistantId, place: { groupId: gid }, text: candidate.text, ...(destLine && dest?.borrowed ? { bypassChannel: true as const } : {}) },
     );
   }
 
@@ -1202,6 +1216,8 @@ export class GroupManager {
       memoryUserItems: [],
       memoryReplies: [],
       ...(options.topicHandoffChain?.length ? { topicHandoffChain: [...options.topicHandoffChain] } : {}),
+      ...(options.routineTrigger ? { routineTrigger: options.routineTrigger } : {}),
+      ...(options.destination ? { destination: options.destination } : {}),
     };
     const delivery = options.deliveryId ? { id: options.deliveryId, ...(options.onDelivered ? { onDelivered: options.onDelivered } : {}) } : undefined;
     await this.schedule(gid, assistantId, wave, triggerId, text, workDone, false, options.files, delivery);
@@ -1299,6 +1315,7 @@ export class GroupManager {
     const key = `${gid}@${assistantId}`;
     const turn: RunningTurn = { text: "", wave, ...(event !== undefined ? { event: true as const } : {}), ...(triggerId ? { triggerId } : {}) };
     if (isDirectUserTurn) turn.destination = this.runtime.channels.destinationOf(groupNodeOf(group), input?.items.findLast((item) => item.kind === "user")?.via);
+    else if (wave.destination) turn.destination = wave.destination;
     this.turns.set(key, turn);
     const waveUserItems = this.waveDirectUserItems(gid, wave, input?.items ?? []);
     const recallQuery =
@@ -1307,7 +1324,7 @@ export class GroupManager {
     let text = "";
     let outcome: TurnOutcome | undefined;
     try {
-      const prompt = this.inputText(assistantId, group, input ?? { items: [] }, event, eventFiles, wave.userInitiated);
+      const prompt = this.inputText(assistantId, group, input ?? { items: [] }, event, eventFiles, wave.userInitiated, turn.destination);
       const files = [...new Set([...(input ? this.inputFiles(input) : []), ...(eventFiles ?? [])])];
       outcome = await this.runtime.router.deliverMember(
         gid,
@@ -1325,6 +1342,7 @@ export class GroupManager {
           ...(delivery?.id ? { deliveryId: delivery.id } : {}),
           ...(delivery?.onDelivered ? { onDelivered: delivery.onDelivered } : {}),
           ...(wave.topicHandoffChain?.length ? { topicHandoffChain: wave.topicHandoffChain } : {}),
+          ...(wave.routineTrigger ? { routineTrigger: wave.routineTrigger } : {}),
         },
       );
       text = turn.text;
@@ -1334,7 +1352,7 @@ export class GroupManager {
       if (reviewing && !wave.skipHandoverOwnerNotify && assistantId !== group.ownerId && !outcome?.error && (!turn.silent || turn.lastId)) wave.handoverReviewEpoch = epoch;
     } catch (error) {
       // 中途出错：已经写好的那几段照常留着（和单聊一致），再写失败原因
-      const message = error instanceof Error ? error.message : String(error);
+      const message = sanitizeErrorSummary(error, { fallback: t("操作失败，请稍后重试。") });
       const failure = t("回复失败：{error}。@{name} 发送一条消息即可重试。", { error: message, name: this.nameOf(assistantId) });
       this.note(gid, assistantId, failure, "info");
       this.runtime.channels.outbox.text(groupNodeOf(group), failure, this.replyTo(gid, assistantId));
@@ -1348,9 +1366,9 @@ export class GroupManager {
       this.finalizeSegmentTurn(gid, assistantId, false);
       this.turns.delete(key);
     }
-    // 这一轮收到了用户的消息、回了 NO_REPLY、自己也没点表情也没有发展示卡片：替它挂 👀，用户看得出消息到了
+    // 这一轮收到了用户的消息、回了 NO_REPLY、自己也没点表情也没有发展示卡片、也没有发到聊天软件：替它挂 👀，用户看得出消息到了
     const userItem = input?.items.findLast((item) => item.kind === "user");
-    if (userItem && turn.silent && !turn.lastId && !outcome?.text && !this.store.groupState(gid).reactions?.[userItem.id]?.[assistantId]) this.react(gid, assistantId, "👀", userItem.id);
+    if (userItem && turn.silent && !turn.lastId && !outcome?.text && !outcome?.sentChannel && !this.store.groupState(gid).reactions?.[userItem.id]?.[assistantId]) this.react(gid, assistantId, "👀", userItem.id);
     if ((this.epochs.get(gid) ?? 0) !== epoch) return;
     if (outcome) {
       if (outcome.userInitiated) {
@@ -1414,7 +1432,7 @@ export class GroupManager {
    * 这一轮的输入：这些条目按「名字：内容」一行一条，前面带现在的时间。
    * 事件那一轮还把事件接在后面，它先看到群里刚发生的事，不照着过时的事件做。
    */
-  private inputText(assistantId: string, group: Group, input: TurnInput, event?: EventText, eventFiles?: string[], answered = false): string {
+  private inputText(assistantId: string, group: Group, input: TurnInput, event?: EventText, eventFiles?: string[], answered = false, destination?: Destination): string {
     const lines = input.items.map((item) => this.lineOf(item, group.id)).filter(Boolean);
     const eventText = event === undefined ? undefined : typeof event === "function" ? event() : event;
     const eventLine = eventText === undefined
@@ -1422,7 +1440,7 @@ export class GroupManager {
       : `[hob-event] ${eventText}${eventFiles?.length ? `\n附件：${eventFiles.join("、")}` : ""}`;
     const body = [lines.join("\n"), ...(eventLine === undefined ? [] : [eventLine])].filter(Boolean).join("\n\n");
     const via = event === undefined ? input.items.findLast((item) => item.kind === "user")?.via : answered ? this.runtime.channels.lastVia(groupNodeOf(group)) : undefined;
-    return `${nowBlock(this.runtime, assistantId, { groupId: group.id }, via)}\n\n${body}`;
+    return `${nowBlock(this.runtime, assistantId, { groupId: group.id }, via, destination)}\n\n${body}`;
   }
 
   private inputFiles(input: TurnInput): string[] {
@@ -1496,7 +1514,10 @@ export class GroupManager {
       limit,
     });
     const storedReactions = this.store.groupState(gid).reactions;
-    const page = res.items.map((item) => {
+    // 正在写的几条，盘上只有空条目（不显示）：带上写到现在的正文，中途打开群的人也看得到，后面的字接着推
+    const writing = options.before || res.hasMoreAfter ? [] : [...this.turns].flatMap(([key, turn]) => (key.startsWith(`${gid}@`) && turn.writing ? [{ ...turn.writing }] : []));
+    const items = writing.length ? [...res.items, ...writing].sort((a, b) => a.at.localeCompare(b.at)) : res.items;
+    const page = items.map((item) => {
       if (item.kind !== "user") return item;
       const reactions = reactionsList(storedReactions?.[item.id]);
       return reactions ? { ...item, reactions } : item;
@@ -1553,9 +1574,25 @@ export class GroupManager {
       turn.pending = undefined;
       const item = this.append(gid, { kind: "assistant", speaker: assistantId, text: "", streaming: true });
       turn.itemId = item.id;
+      turn.writing = { ...item, text: "" } as RunningTurn["writing"];
       this.bus.emit({ type: "group-item", groupId: gid, item });
     }
-    this.bus.emit({ type: "group-delta", groupId: gid, itemId: turn.itemId, text: redactWebhookSecrets(delta) });
+    this.emitDelta(gid, turn, redactWebhookSecrets(delta));
+  }
+
+  private emitDelta(gid: string, { writing }: RunningTurn, text: string): void {
+    if (!writing) return;
+    this.bus.emit({ type: "group-delta", groupId: gid, itemId: writing.id, text, from: writing.text.length });
+    writing.text += text;
+  }
+
+  /** 模型的那次请求作废重来：写了一半的这一条从头再写。 */
+  restartReply(gid: string, assistantId: string): void {
+    const turn = this.turns.get(`${gid}@${assistantId}`);
+    if (!turn) return;
+    turn.redactor = undefined;
+    turn.pending = undefined;
+    if (turn.writing) turn.writing.text = "";
   }
 
   /** 说完一条：完整正文按同一个 id 再写一行（后者覆盖前面的）；下一段文字是另一条。正文里的交互卡片建记录，id 跟着条目走。 */
@@ -1566,10 +1603,11 @@ export class GroupManager {
     const id = turn.itemId;
     if (id && turn.redactor) {
       const tail = turn.redactor.flush();
-      if (tail) this.bus.emit({ type: "group-delta", groupId: gid, itemId: id, text: tail });
+      if (tail) this.emitDelta(gid, turn, tail);
     }
     turn.itemId = undefined;
     turn.pending = undefined;
+    turn.writing = undefined;
     turn.redactor = undefined;
     // NO_REPLY 这个词永远不显示：去掉之后什么都不剩，就当作这一段没说；事件那一轮回了 NO_REPLY 的这一段整段不写
     const visible = turn.event && saysNoReply(text) ? "" : stripNoReply(text);
@@ -1697,7 +1735,7 @@ export class GroupManager {
   }
 
   /** 条目更新（图片画完、失败）：同一个 id 再写一行，读的时候后者覆盖前者。 */
-  updateImageItem(gid: string, id: string, update: { status: "done" | "failed"; path?: string; error?: string }): GroupItem | undefined {
+  updateImageItem(gid: string, id: string, update: { status: "done" | "failed"; path?: string; size?: string; error?: string }): GroupItem | undefined {
     const timeline = this.store.groupTimeline(gid);
     const item = readGroupWindowFromLog(timeline, { around: id, limit: 5 }).items.find((entry) => entry.id === id && entry.kind === "image")
       ?? this.store.groupItems(gid).find((entry) => entry.id === id && entry.kind === "image");

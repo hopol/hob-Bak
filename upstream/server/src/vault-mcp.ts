@@ -1,11 +1,10 @@
 // 自带密码库的进程内 MCP 服务：助手能用的工具、卡片，和 Hob 填登录时用的角色工具。
-// 由 PipeTransport + StdioServerTransport（双 PassThrough）在 Hob 进程内直连，不启子进程、不占用户沙箱。
-import { PassThrough } from "node:stream";
-import { PipeTransport } from "@earendil-works/pi-mcp";
+// 在 Hob 进程内直连，不启子进程、不占用户沙箱。
+import type { PipeTransport } from "@earendil-works/pi-mcp";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import type { PluginLoginView } from "../../shared/types.ts";
+import { inProcessTransport } from "./mcp-in-process.ts";
 import {
   deletePassword,
   generatePassword,
@@ -237,42 +236,4 @@ export function createVaultMcpServer(home: string): McpServer {
 }
 
 /** 用 PipeTransport + 双 PassThrough 在 Hob 进程内接起自带密码库 MCP，不经过子进程或用户沙箱。 */
-export function createBuiltinVaultTransport(home: string): PipeTransport {
-  return new PipeTransport({
-    open: async ({ onStdout }) => {
-      const toServer = new PassThrough();
-      const fromServer = new PassThrough();
-      fromServer.on("data", (chunk: Buffer) => onStdout(chunk));
-      const server = createVaultMcpServer(home);
-      const transport = new StdioServerTransport(toServer, fromServer);
-      let closed = false;
-      let resolveExited!: () => void;
-      const exited = new Promise<void>((resolve) => {
-        resolveExited = resolve;
-      });
-      await server.connect(transport);
-      const prevOnClose = transport.onclose;
-      transport.onclose = () => {
-        prevOnClose?.();
-        resolveExited();
-      };
-      const shutdown = () => {
-        if (closed) return;
-        closed = true;
-        toServer.end();
-        void server.close().catch(() => {}).finally(() => {
-          fromServer.end();
-          resolveExited();
-        });
-      };
-      return {
-        write: (data) => {
-          if (!closed) toServer.write(data);
-        },
-        closeStdin: shutdown,
-        close: shutdown,
-        exited,
-      };
-    },
-  });
-}
+export const createBuiltinVaultTransport = (home: string): PipeTransport => inProcessTransport(() => createVaultMcpServer(home));

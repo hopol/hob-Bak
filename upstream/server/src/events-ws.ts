@@ -1,7 +1,6 @@
 import { WebSocket, WebSocketServer } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
-import type { HobEvent } from "../../shared/types.ts";
 import type { HobRuntime } from "./runtime.ts";
 import { sessionToken, validCookie } from "./auth/cookie.ts";
 
@@ -30,9 +29,11 @@ export function createEventsUpgrade(runtime: HobRuntime): UpgradeEndpoint {
     wss.handleUpgrade(req, socket, head, (ws) => {
       socket.off("error", pendingError);
       const detach = runtime.push.attachClient(clientId);
-      const unsubscribe = runtime.bus.subscribe((event: HobEvent) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(event), () => undefined);
+      const unsubscribe = runtime.events.attach(requestUrl.searchParams.get("since"), (data) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(data, () => undefined);
       });
+      // 页面问一声还通不通：路上断了浏览器自己察觉不到，靠有没有回音判断
+      ws.on("message", () => ws.send('{"type":"pong"}', () => undefined));
       let alive = true;
       ws.on("pong", () => { alive = true; });
       const heartbeat = setInterval(() => {

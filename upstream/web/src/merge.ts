@@ -41,14 +41,17 @@ export function mergeItems(current: Item[], incoming: Item | Item[], limit = ITE
   return visible.length > limit ? visible.slice(-limit) : visible;
 }
 
-/** 流式追加：条目不存在（或不是助手消息）就原样返回。 */
-export function applyDelta(items: Item[], itemId: string, text: string): Item[] {
+/**
+ * 流式追加：条目不存在（或不是助手消息）就原样返回。
+ * from 是这一段从第几个字符写起：取对话的途中推来的字，取到的正文里可能已经有了，从那里换掉就不会重复；前面缺字时不接，等写完换成全文。
+ */
+export function applyDelta(items: Item[], itemId: string, text: string, from?: number): Item[] {
   const i = items.findIndex((item) => item.id === itemId);
   if (i < 0) return items;
   const item = items[i];
-  if (item.kind !== "assistant") return items;
+  if (item.kind !== "assistant" || (from ?? 0) > item.text.length) return items;
   const next = items.slice();
-  next[i] = { ...item, text: item.text + text };
+  next[i] = { ...item, text: item.text.slice(0, from) + text };
   return next;
 }
 

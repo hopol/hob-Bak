@@ -17,11 +17,11 @@ describe("云桌面版本", () => {
     expect(needsDesktopUpdate("1.29.9")).toBe(true);
     expect(needsDesktopUpdate(undefined)).toBe(true);
     expect(needsDesktopUpdate("legacy")).toBe(true);
-    expect(needsDesktopUpdate("2.0.0-test")).toBe(true);
+    expect(needsDesktopUpdate("2.0.11-test")).toBe(true);
   });
 
   it("当前版本或更高版本不需要更新", () => {
-    expect(needsDesktopUpdate("2.0.0")).toBe(false);
+    expect(needsDesktopUpdate("2.0.11")).toBe(false);
     expect(needsDesktopUpdate("2.1.0")).toBe(false);
   });
 

@@ -10,7 +10,7 @@ test("输入命令失败后队列继续执行", async () => {
   let calls = 0;
   class HttpError extends Error {}
   const screen = { inputQueue: Promise.resolve() };
-  const context = { context: { getStore: () => screen }, HttpError, sleep: async () => {}, actionArgs: () => [], run: async () => ({ code: ++calls === 1 ? 1 : 0, err: "failed" }), firstLine: String };
+  const context = { BROWSER_ONLY: false, context: { getStore: () => screen }, HttpError, sleep: async () => {}, actionArgs: () => [], run: async () => ({ code: ++calls === 1 ? 1 : 0, err: "failed" }), firstLine: String };
   vm.createContext(context);
   vm.runInContext(queueCode, context);
   await assert.rejects(context.doInput([{ type: "key" }]));

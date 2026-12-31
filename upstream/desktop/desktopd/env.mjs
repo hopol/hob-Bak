@@ -28,6 +28,7 @@ export const STRIPPED_ENV_KEYS = new Set([
   "DESKTOP_RUNTIME_DIR",
   "DESKTOP_MAX_SCREENS",
   "DESKTOP_IDLE_MINUTES",
+  "DESKTOP_TAB_IDLE_MINUTES",
   "DESKTOP_EPHEMERAL_ORPHAN_MINUTES",
   "DESKTOP_RESOLUTION",
   "DESKTOP_BROWSER",
@@ -256,6 +257,13 @@ export function screenExecEnv(screen, extraEnv, opts = {}) {
   }
 
   return env;
+}
+
+/** 浏览器模式：家目录、PATH 都是用户自己的，只去掉 Hob 的变量和桌面会话，不让它在用户的屏幕上弹窗口。 */
+export function browserEnv(baseEnv, { tz, lang }) {
+  const skip = new Set(["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "NODE_CHANNEL_FD", "NODE_OPTIONS"]);
+  const env = Object.fromEntries(Object.entries(baseEnv).filter(([key, value]) => value !== undefined && !skip.has(key) && !isStrippedBaseEnvKey(key)));
+  return { ...env, TZ: tz, LANG: lang.LANG, LANGUAGE: lang.LANGUAGE };
 }
 
 /**

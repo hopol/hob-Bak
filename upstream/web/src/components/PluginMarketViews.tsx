@@ -52,9 +52,9 @@ export function PluginPreInstallDetail({
 }) {
   const name = pluginName(item.manifest, item.id);
   const hasProviders = hasProviderContribution(item.manifest, item.hasProviders);
-  const unofficial = isUnofficialPlugin(item.manifest, item.hasProviders);
+  const unofficial = isUnofficialPlugin(item.manifest, item.hasProviders) || Boolean(item.community);
   const reviewed = pluginReviewedVersion(item.manifest, item.version);
-  const publisher = pluginPublisher(item.manifest);
+  const publisher = item.community?.publisher || pluginPublisher(item.manifest);
   const sourceUrl = pluginSourceUrl(item.manifest);
   const permissions = pluginPermissions(item.manifest, item.hasProviders);
   const shared = hasAccount(useApp().me);
@@ -89,9 +89,10 @@ export function PluginPreInstallDetail({
               {publisher ? (
                 <div className="plugin-kv">
                   <span className="k">{t("维护者")}</span>
-                  <span className="v">{publisher}</span>
+                  <span className="v">{publisher}{item.community?.verified ? ` · ${t("已验证")}` : ""}</span>
                 </div>
               ) : null}
+              {item.community?.contact ? <div className="plugin-kv"><span className="k">{t("联系方式")}</span><span className="v">{item.community.contact}</span></div> : null}
               {sourceUrl ? (
                 <div className="plugin-kv">
                   <span className="k">{t("来源")}</span>
@@ -385,7 +386,7 @@ export function AppMarketCard({
 }) {
   const name = item.manifest?.name || item.id;
   const kindLabel = item.manifest?.web ? t("带网页") : t("后台运行");
-  const meta = [kindLabel, sourceLabel].filter(Boolean).join(" · ");
+  const meta = [kindLabel, item.community?.publisher ? `${t("社区")} · ${item.community.publisher}` : sourceLabel].filter(Boolean).join(" · ");
   const installedCount = item.installedAssistants.length;
   const requiredCount = Object.values(item.manifest?.config ?? {}).filter((field) => field.required).length;
   const head = (
@@ -426,7 +427,7 @@ export function AppMarketCard({
           {t("应用")} · v{item.version || "?"}
           {requiredCount > 0 ? ` · ${t("需配置 {n} 项", { n: requiredCount })}` : ""}
         </span>
-        <span className="plugin-card-unoff">{item.official ? t("官方仓库") : t("第三方来源")}</span>
+        <span className="plugin-card-unoff">{item.community ? t("社区") : item.official ? t("官方仓库") : t("第三方来源")}</span>
       </div>
     </div>
   );

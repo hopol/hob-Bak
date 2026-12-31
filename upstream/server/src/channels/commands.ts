@@ -12,6 +12,7 @@ import type { ChannelManager } from "./manager.ts";
 import { childTopics, closeTopic, contextUsage, createTopic, groupIdOf, isBusy, isTopic, nodeModels, nodeState, renameTopic, runningIds, setNodeModel, stopNode, type NodeModels } from "./nodes.ts";
 import { nodeTodos, runningNow, stopRunning, todoLines, workingLines } from "./progress.ts";
 import type { ChannelLine, ChannelPost } from "./store.ts";
+import type { ChannelCapabilities } from "./types.ts";
 
 export const MAX_TOPIC_TITLE = 40;
 /** 「现在说的话题」是它：下一条消息开新话题 */
@@ -45,6 +46,10 @@ export function parseCommand(text: string, botName?: string): { name: string; ar
   if (!NAMES.has(name.toLowerCase()) || (mention && botName && mention.toLowerCase() !== botName.replace(/^@/, "").toLowerCase())) return undefined;
   return { name: name.toLowerCase(), args: args.trim() };
 }
+
+/** 提示里写到的命令，换成用户在这个平台上真能发的名字。 */
+export const commandText = (text: string, { commandPrefix = "" }: ChannelCapabilities): string =>
+  commandPrefix ? text.replace(/(?<![\w/.:])\/([a-z]+)(?![\w/])/g, (all, name: string) => (NAMES.has(name) ? `/${commandPrefix}${name}` : all)) : text;
 
 export function commandsFor(channels: ChannelManager, line: ChannelLine): Command[] {
   const { node } = line;

@@ -1,9 +1,9 @@
 # Hob 云桌面（独立服务）：一条命令起一个可观看/可操作的 Linux 桌面容器。
-# 镜像 ghcr.io/ffattiger/hob-desktop（加 --build 用本目录源码构建）。
+# 镜像 ghcr.io/hob-bot/hob-desktop（加 --build 用本目录源码构建）。
 # 说明见 README.md；Hob 一侧的对接是票 56。
 services:
   hob-desktop:
-    image: ghcr.io/ffattiger/hob-desktop:latest
+    image: ghcr.io/hob-bot/hob-desktop:latest
     build: .
     restart: unless-stopped
     environment:
@@ -11,7 +11,7 @@ services:
       # 时区填 IANA 名（默认 UTC），语言填 BCP 47 标签（默认 zh-CN，如 en-US、ja-JP）。
       TZ: ${TZ:-UTC}
       DESKTOP_LANG: ${DESKTOP_LANG:-zh-CN}
-      # 分辨率（默认 1280x800）：DESKTOP_RESOLUTION: 1440x900
+      DESKTOP_RESOLUTION: ${DESKTOP_RESOLUTION:-1280x800}
       # 令牌（默认首次启动自动生成并写进 /data/token）：DESKTOP_TOKEN: 自定义令牌
       # 空闲回收时间（分钟，可用小数）：DESKTOP_IDLE_MINUTES: 30
       # 同时运行的屏幕上限：DESKTOP_MAX_SCREENS: 6
@@ -28,19 +28,18 @@ services:
       - hob-desktop-data:/data
     shm_size: 1gb
     stop_grace_period: 60s
-    # 可选：宿主机有硬件 GPU（如 Intel/AMD DRM 节点）时透传 /dev/dri，desktopd 会自动启用硬件渲染，
-    # 不再叠加 --enable-unsafe-swiftshader 软件回退。按宿主机 render 组 GID 调整 group_add。
+    # 可选：宿主机有 Intel/AMD 显卡时把它接进来，浏览器会自动改用硬件渲染（没有显卡不用管）。
     # devices:
     #   - "/dev/dri:/dev/dri"
-    # group_add:
-    #   - "render"
-    #   - "video"
     #
     # 可选：启用容器内 Chrome 原生内核沙箱（减少降级 --no-sandbox）：
     # 某些宿主机默认 seccomp 或 AppArmor 会阻止 Chrome 创建 user/PID namespace。
-    # 推荐在宿主机内核开启 unprivileged user namespaces，并挂载仅放行 clone/unshare/setns
-    # 所需调用的最小自定义 seccomp 策略文件（或安装专用 AppArmor profile）；切勿使用 --privileged
-    # 或 seccomp=unconfined。
+    # 1. 检查内核参数 kernel.unprivileged_userns_clone（Debian 等发行版需为 1）；
+    # 2. Ubuntu 24.04+ 默认开启 kernel.apparmor_restrict_unprivileged_userns=1，建议安装仅授权
+    #    Chrome/容器路径的专用 AppArmor profile（避免全局关闭保护）；
+    # 3. 挂载仅放行 clone/unshare/setns 等必需调用的最小自定义 seccomp 策略文件；
+    # 4. 验证未降级：docker exec hob-desktop ps -ef | grep -E "chrome|chromium" 确认不含 --no-sandbox。
+    # 切勿使用 --privileged 或 seccomp=unconfined。
     # security_opt:
     #   - seccomp=/path/to/chrome-seccomp.json
 

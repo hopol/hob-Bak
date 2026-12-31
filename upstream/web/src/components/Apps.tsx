@@ -1,25 +1,27 @@
 // 应用：助手替用户挂着的后台进程。带网页的从 app.url 打开（地址由启动配置里的应用方式决定），其余只在后台跑，看状态和输出。
 // 每个应用归创建它的会话（place）：右栏的「应用」页签按它分；应用页（全部应用）每行写它在哪，可按助手或群筛。
-import { Fragment, memo, useEffect, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { APP_ICON_PRESETS, APP_ICON_PRESET_NAMES, APP_ICON_TINTS, APP_ICON_TINT_IDS, DEFAULT_APP_ICON, appIconTint } from "../../../shared/app-icons.ts";
-import { t, currentLocale } from "../../../shared/i18n.ts";
+import { t, tIn, currentLocale } from "../../../shared/i18n.ts";
 import type { AppAccess, AppConfigFieldView, AppStats, AppStatus, AppSummary, AppUpdate, GroupSummary, PluginSourceView } from "../../../shared/types.ts";
 import { appAddress, canEmbed } from "../app-url.ts";
 import { copyText } from "../clipboard.ts";
+import { AppPublishExtra } from "../hosted.tsx";
 import { Icon } from "../icons.tsx";
 import { MOCK_HOST, mockAppHtml } from "../mock-apps.ts";
 import { Avatar } from "../sprites.tsx";
 import {
-  MOCK, closeApp, controlApp, deleteApp, exportAppZip, focusComposer, getAppsListScroll, goHome, loadAppConfig, loadAppKey, loadApps, loadPluginCatalog, openApp, openPlugins, openSettingsSection, probeApps, publishApp, resetAppKey, rollbackMarketApp, select, setAppAccess, setAppAutostart, setAppIcon, setAppsFilter, setAppsListScroll, setNotice, setText, showAppInChat, updateMarketApp, useApp, useAppSelect,
+  MOCK, closeApp, controlApp, deleteApp, exportAppZip, focusComposer, getAppsListScroll, goHome, lastApp, loadAppConfig, loadAppKey, loadApps, loadPluginCatalog, openApp, openNotificationUrl, openPlugins, openSettingsSection, probeApp, publishApp, resetAppKey, rollbackMarketApp, select, setAppAccess, setAppAutostart, setAppDetail, setAppIcon, setAppPinned, setAppsListScroll, setNotice, setText, shallow, showAppInChat, updateMarketApp, useApp, useAppSelect,
   type AppsProbe,
 } from "../store.ts";
 import { clock, fmtWhen } from "../util.ts";
 import { AppConfigFieldInput, AppEnvPanel, normalizeFieldValue, sortConfigEntries, validateConfigFieldDraft } from "./AppEnvFields.tsx";
 import { AppIcon, PresetAppIcon } from "./AppIcon.tsx";
+import { AppTile, pinnedApps, useAppMenu } from "./AppPins.tsx";
 import { DetailRow } from "./DetailRow.tsx";
 import { DialogShell } from "./DialogShell.tsx";
-import { EmptyState, FilterEmpty } from "./EmptyState.tsx";
+import { EmptyState } from "./EmptyState.tsx";
 import { ErrorState } from "./ErrorState.tsx";
 import { SetNavHead } from "./SettingsParts.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
@@ -31,8 +33,8 @@ function hobOrigin(): string {
   return typeof location === "undefined" ? "" : location.origin;
 }
 
-/** 地址打不开：服务端算不出地址，或者去探过、探不通。这时不放一个点了打不开的链接，也不嵌 iframe。 */
-function broken(app: AppSummary, probe: AppsProbe | null): boolean {
+/** 地址打不开：服务端算不出地址，或者打开它时探过、探不通（列表不探）。这时不放一个点了打不开的链接，也不嵌 iframe。 */
+function broken(app: AppSummary, probe?: AppsProbe | null): boolean {
   if (!app.web) return false;
   return Boolean(app.unavailable) || !app.url || probe?.ok === false;
 }
@@ -107,77 +109,56 @@ export function appsInPlace(apps: AppSummary[], place: Place, groups: { id: stri
   return sortApps(apps.filter((app) => app.assistantId === place.assistantId && !app.place?.groupId && !app.place?.topicId));
 }
 
-/** 应用页左栏的筛选：选了助手，列它的全部应用（含话题和群里的）；选了群，列群里和它话题里的。 */
-function inFilter(app: AppSummary, filter: string, groups: GroupSummary[]): boolean {
-  if (app.assistantId === filter) return true;
-  const gid = app.place?.groupId;
-  return Boolean(gid) && (gid === filter || groups.some((g) => g.id === gid && g.parentId === filter));
-}
-
-/** 应用在哪：助手名之后接群名（群话题再加话题名）、助手话题的话题名；名字找不到时退回 id。 */
-function whereParts(app: AppSummary, groups: GroupSummary[], topics: { id: string; name: string }[]): string[] {
-  const parts: string[] = [];
-  const spot = app.place?.groupId ? groups.find((g) => g.id === app.place!.groupId) : undefined;
-  if (app.place?.groupId && !spot) parts.push(app.place.groupId);
-  if (spot?.parentId) parts.push(groups.find((g) => g.id === spot.parentId)?.name ?? spot.parentId, spot.name);
-  else if (spot) parts.push(spot.name);
-  if (app.place?.topicId) parts.push(topics.find((topic) => topic.id === app.place!.topicId)?.name ?? app.place.topicId);
-  return parts;
-}
-
-/** 应用在哪那一行：头像和助手名，后面用 · 接群名、话题名。 */
-function AppWhere({ app }: { app: AppSummary }) {
-  const s = useApp();
-  const assistant = s.assistants.find((a) => a.id === app.assistantId);
-  return (
-    <>
-      {assistant ? <Avatar assistantId={assistant.id} sprite={assistant.sprite} size={16} /> : null}
-      <span>{assistant?.name ?? app.assistantId}</span>
-      {[...whereParts(app, s.groups, s.assistantTopics), ...(app.computer ? [t("运行于 {name}", { name: app.computer.name })] : [])].map((part) => <Fragment key={part}><span aria-hidden="true">·</span><span>{part}</span></Fragment>)}
-    </>
-  );
-}
-
 /** tab：手机底部「应用」标签里那一页，没有返回键（它本身就是根页）。 */
 export function Apps({ narrow, tab }: { narrow: boolean; tab?: boolean }) {
   const s = useApp();
   const listRef = useRef<HTMLElement>(null);
-  // 列表打开时先探一下应用地址：探不通就把「打开」换成「地址打不开」
-  useEffect(() => { void probeApps(); }, []);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       const target = event.target as HTMLElement | null;
       if (target?.closest("[role=dialog], .amenu")) return;
-      if (s.openAppId) closeApp();
+      if (s.openAppId && (narrow || s.appReturn)) closeApp();
       else if (!tab) goHome();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [s.openAppId, tab]);
+  }, [s.openAppId, s.appReturn, narrow, tab]);
 
   const open = s.apps.find((app) => app.id === s.openAppId);
+  // 电脑上右边一直开着一个：上次用的，没有就是第一个
+  const first = narrow || open ? undefined : (s.apps.find((app) => app.id === lastApp()) ?? pinnedApps(s.apps)[0] ?? sortApps(s.apps)[0])?.id;
+  useLayoutEffect(() => { if (first) openApp(first); }, [first]);
   useEffect(() => {
-    if (!open && listRef.current) listRef.current.scrollTop = getAppsListScroll();
-  }, [open, s.appsFilter]);
-  if (open) return <OpenedApp app={open} narrow={narrow} />;
+    if (narrow && !open && listRef.current) listRef.current.scrollTop = getAppsListScroll();
+  }, [open, narrow]);
+  // 手机上打开的应用盖在标签页上面，标签里那一份还是列表，不把同一个网页再载入一遍
+  if (narrow && open && !tab) return <OpenedApp app={open} narrow />;
 
-  const apps = sortApps(s.apps.filter((app) => !s.appsFilter || inFilter(app, s.appsFilter, s.groups)));
-  const assistants = s.assistants.filter((a) => s.apps.some((app) => app.assistantId === a.id));
-  // 群只列群本身（话题的应用算在群里），和右栏一致
-  const groups = s.groups.filter((g) => !g.parentId && s.apps.some((app) => app.place?.groupId && inFilter(app, g.id, s.groups)));
-  const countOf = (id: string) => s.apps.filter((app) => inFilter(app, id, s.groups)).length;
-  const filters = (
-    <div className="hob-chips page-filters" role="tablist" aria-label={t("来自")}>
-      <button role="tab" aria-selected={!s.appsFilter} className={`hob-chip${s.appsFilter ? "" : " on"}`} onClick={() => setAppsFilter(null)}>{t("全部")}</button>
-      {assistants.map((a) => (
-        <button key={a.id} role="tab" aria-selected={s.appsFilter === a.id} className={`hob-chip${s.appsFilter === a.id ? " on" : ""}`} onClick={() => setAppsFilter(a.id)}>{a.name}</button>
-      ))}
-      {groups.map((g) => (
-        <button key={g.id} role="tab" aria-selected={s.appsFilter === g.id} className={`hob-chip${s.appsFilter === g.id ? " on" : ""}`} onClick={() => setAppsFilter(g.id)}>{g.name}</button>
-      ))}
-    </div>
-  );
+  const pins = pinnedApps(s.apps);
+  const rest = sortApps(s.apps.filter((app) => !app.pinnedAt));
+  const groups = [{ label: t("常用"), apps: pins }, { label: pins.length ? t("其他") : "", apps: rest }].filter((group) => group.apps.length);
+  const blank = s.appsError && !s.apps.length ? (
+    <ErrorState title={t("应用加载失败")} error={s.appsError} onRetry={() => void loadApps()} />
+  ) : s.appsLoaded === false ? (
+    <DelayedSkeleton kind="cards" count={4} />
+  ) : !s.apps.length ? (
+    <EmptyState
+      icon="apps"
+      title={t("暂无应用")}
+      action={{
+        label: t("让 Hob 做一个"),
+        onClick: () => {
+          goHome();
+          void select("hob").then(() => {
+            setText(t("帮我做一个应用："));
+            focusComposer();
+          });
+        },
+      }}
+      secondaryAction={{ label: t("浏览市场"), onClick: () => openPlugins(null, "market") }}
+    />
+  ) : null;
   return (
     <main className={`setpage apps-page${narrow ? " narrow" : ""}${tab ? " in-tab" : ""}`}>
       {narrow ? (
@@ -188,95 +169,55 @@ export function Apps({ narrow, tab }: { narrow: boolean; tab?: boolean }) {
               <span className="t">{t("应用")}</span>
             </div>
           )}
-          {assistants.length || groups.length ? filters : null}
+          <section className="apps-main" ref={listRef} onScroll={(event) => setAppsListScroll(event.currentTarget.scrollTop)}>
+            {blank ?? groups.map((group) => (
+              <Fragment key={group.label}>
+                {group.label ? <h2 className="app-tiles-t">{group.label}</h2> : null}
+                <div className="app-tiles">{group.apps.map((app) => <AppTile key={app.id} app={app} size={60} className={app.status !== "running" || broken(app) ? "off" : ""} />)}</div>
+              </Fragment>
+            ))}
+          </section>
         </>
       ) : (
-        <nav className="setnav" aria-label={t("应用")}>
-          <SetNavHead title={t("应用")} />
-          <div className="setnav-scroll">
-            <button className={`navrow${s.appsFilter ? "" : " sel"}`} onClick={() => setAppsFilter(null)}>
-              <span>{t("全部")}</span>
-              <span className="knowledge-count">{s.apps.length || ""}</span>
-            </button>
-            {assistants.length ? <div className="knowledge-label">{t("来自")}</div> : null}
-            {assistants.map((a) => (
-              <button key={a.id} className={`navrow${s.appsFilter === a.id ? " sel" : ""}`} onClick={() => setAppsFilter(a.id)}>
-                <span>{a.name}</span>
-                <span className="knowledge-count">{countOf(a.id)}</span>
-              </button>
-            ))}
-            {groups.length ? <div className="knowledge-label">{t("群")}</div> : null}
-            {groups.map((g) => (
-              <button key={g.id} className={`navrow${s.appsFilter === g.id ? " sel" : ""}`} onClick={() => setAppsFilter(g.id)}>
-                <Icon name="hash" size={15} className="navrow-ic" />
-                <span>{g.name}</span>
-                <span className="knowledge-count">{countOf(g.id)}</span>
-              </button>
-            ))}
-          </div>
-        </nav>
+        <>
+          <nav className="setnav apps-nav" aria-label={t("应用")}>
+            <SetNavHead title={t("应用")} />
+            <div className="setnav-scroll">
+              {groups.map((group) => (
+                <Fragment key={group.label}>
+                  {group.label ? <div className="knowledge-label">{group.label}</div> : null}
+                  {group.apps.map((app) => <AppRow key={app.id} app={app} sel={app.id === s.openAppId} />)}
+                </Fragment>
+              ))}
+            </div>
+          </nav>
+          {open ? <OpenedApp app={open} narrow={false} /> : <section className="apps-main">{blank}</section>}
+        </>
       )}
-      <section className="apps-main" ref={listRef} onScroll={(event) => setAppsListScroll(event.currentTarget.scrollTop)}>
-        {s.appsError && !s.apps.length ? (
-          <ErrorState title={t("应用加载失败")} error={s.appsError} onRetry={() => void loadApps()} />
-        ) : s.appsLoaded === false ? (
-          <DelayedSkeleton kind="cards" count={4} />
-        ) : !s.apps.length ? (
-          <EmptyState
-            icon="apps"
-            title={t("暂无应用")}
-            action={{
-              label: t("让 Hob 做一个"),
-              onClick: () => {
-                goHome();
-                void select("hob").then(() => {
-                  setText(t("帮我做一个应用："));
-                  focusComposer();
-                });
-              },
-            }}
-            secondaryAction={{ label: t("浏览市场"), onClick: () => openPlugins(null, "market") }}
-          />
-        ) : !apps.length ? (
-          <FilterEmpty onReset={() => setAppsFilter(null)} />
-        ) : (
-          <div className="apps-list">{apps.map((app) => <AppRow key={app.id} app={app} />)}</div>
-        )}
-      </section>
     </main>
   );
 }
 
-function AppRow({ app }: { app: AppSummary }) {
-  const s = useApp();
-  const address = appAddress(app);
-  const off = broken(app, s.appsProbe);
-  const update = (s.appUpdates ?? []).find((u) => u.id === app.id);
+/** 列表里的一个应用：图标、名字，第二行写是谁做的；没在运行、打不开、有新版本时改写这些。 */
+function AppRow({ app, sel }: { app: AppSummary; sel: boolean }) {
+  const s = useAppSelect((st) => ({ owner: st.assistants.find((a) => a.id === app.assistantId)?.name, update: (st.appUpdates ?? []).some((u) => u.id === app.id) }), shallow);
+  const menu = useAppMenu(app);
   return (
-    <button className="app-row" onClick={() => openApp(app.id)}>
-      <span className="app-row-top">
-        <AppIcon app={app} />
-        <span className="app-row-title">
+    <>
+      <button type="button" className={`apps-nav-row${sel ? " sel" : ""}`} aria-current={sel ? "page" : undefined} {...menu.handlers} onClick={() => { if (!menu.takeHeld()) openApp(app.id); }}>
+        <AppIcon app={app} size={36} />
+        <span className="apps-nav-text">
           <span className="app-row-name">{app.name}</span>
-          <span className="app-row-state">
-            <Status app={app} />
-            {app.status === "running" && !away(app) ? <><span aria-hidden="true">·</span><span>{upFor(app.since)}</span></> : null}
-            {app.missingConfig?.length ? <span className="app-need-config">{t("待配置")}</span> : null}
-            {app.autostart ? null : <span className="app-manual">{t("手动启动")}</span>}
-            {update ? <span className="app-update-badge">{t("有新版本 {current} → {latest}", { current: update.current, latest: update.latest })}</span> : null}
-          </span>
+          <small>
+            {app.missingConfig?.length ? <span className="app-need">{t("待配置")}</span>
+              : away(app) || app.status !== "running" ? <Status app={app} />
+              : broken(app) ? <span className="app-broken">{t("地址无法打开")}</span>
+              : s.update ? t("有新版本") : s.owner ?? app.assistantId}
+          </small>
         </span>
-      </span>
-      <span className="app-row-sub">{app.summary}</span>
-      <span className="app-row-meta"><AppWhere app={app} /></span>
-      {app.web && !away(app) ? (
-        <span className="app-row-meta">
-          {off ? <span className="app-broken">{t("地址无法打开")}</span> : <span className="app-addr">{address}</span>}
-          {app.visitsToday ? <><span aria-hidden="true">·</span><span className="app-visits">{t("今日 {n} 次访问", { n: app.visitsToday })}</span></> : null}
-          <AccessBadge access={app.web.access} />
-        </span>
-      ) : null}
-    </button>
+      </button>
+      {menu.menu}
+    </>
   );
 }
 
@@ -348,7 +289,7 @@ function AppData({ app, stats }: { app: AppSummary; stats: AppStats | null }) {
   );
 }
 
-/** 打开的应用：顶上一行是名字、状态和操作；下面是几条事实、数据、网页本身（带网页的）和最近的输出。 */
+/** 打开的应用：能在这里用的，网页占满整页，地址、权限、数据、输出收在「详情」里；没有网页、没在运行或打不开的直接是详情。 */
 function OpenedApp({ app, narrow }: { app: AppSummary; narrow: boolean }) {
   const s = useApp();
   const menu = useMenu();
@@ -368,17 +309,30 @@ function OpenedApp({ app, narrow }: { app: AppSummary; narrow: boolean }) {
   const canPublish = !app.computer && (!app.source || Boolean(app.source.modified));
   const assistant = s.assistants.find((a) => a.id === app.assistantId);
   const address = appAddress(app);
-  const off = broken(app, s.appsProbe);
+  const probe = s.appProbe?.id === app.id ? s.appProbe : null;
+  const off = broken(app, probe);
   const html = MOCK ? mockAppHtml(app.id) : undefined;
   const running = app.status === "running";
   const copy = () => void copyText(app.url ?? "").then((ok) => setNotice(ok ? t("已复制") : t("复制失败：浏览器不允许写入剪贴板")));
-  const split = Boolean(app.web) && !narrow;
+  const usable = Boolean(app.web) && running && !off && (Boolean(html) || canEmbed(app, hobOrigin()));
+  const detail = s.appDetail || !usable;
   useEffect(() => {
     setFocusMissingNonce(0);
     setHighlightMissing(undefined);
     setUpdateDialogOpen(false);
     setMarketErr(null);
   }, [app.id]);
+  // 打开这一个时才探：浏览器到不了它的地址，就换成一句说明，不留一块打不开的网页
+  const reach = app.web && app.status === "running" && !app.unavailable ? app.url : undefined;
+  useEffect(() => { if (reach) void probeApp(app.id, reach); }, [app.id, reach]);
+  // 应用里点「打开对话」：嵌在这里的网页换不了外面这一页，发一条消息来，由 Hob 切过去。只认用户刚点过的
+  useEffect(() => {
+    const onMessage = ({ data }: MessageEvent) => {
+      if (data?.type === "hob:open" && /^#\/(chat|group)\/./.test(String(data.hash)) && navigator.userActivation?.isActive !== false) openNotificationUrl(data.hash);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
   const shot = MOCK && typeof location !== "undefined" ? new URLSearchParams(location.search).get("appShot") : null;
   const shotDone = useRef(false);
   useEffect(() => {
@@ -563,6 +517,7 @@ function OpenedApp({ app, narrow }: { app: AppSummary; narrow: boolean }) {
                 {app.published ? t("发布新版本") : t("发布到市场")}
               </button>
             ) : null}
+            {canPublish ? <AppPublishExtra app={app} /> : null}
           </span>
         </div>
       ) : null}
@@ -573,20 +528,27 @@ function OpenedApp({ app, narrow }: { app: AppSummary; narrow: boolean }) {
       {off ? (
         <div className="app-frame-off app-frame-broken">
           <div className="app-broken-t">{away(app) ? t("电脑离线") : t("地址无法打开")}</div>
-          <p className="app-frame-why">{brokenWhy(app, s.appsProbe)}</p>
+          <p className="app-frame-why">{brokenWhy(app, probe)}</p>
           {away(app)
             ? <button className="hob-btn" onClick={() => openSettingsSection("computers")}>{t("查看电脑")}</button>
-            : <button className="hob-btn" onClick={() => openSettingsSection("apps")}>{t("在设置中查看配置方法")}</button>}
+            : <>
+                {reach ? <button className="hob-btn" onClick={() => void probeApp(app.id, reach)}>{t("重试")}</button> : null}
+                <button className="hob-btn" onClick={() => openSettingsSection("apps")}>{t("在设置中查看配置方法")}</button>
+              </>}
         </div>
-      ) : !running ? <p className="app-frame-off">{t("应用没在运行")}</p>
-      : !html && !canEmbed(app, hobOrigin()) ? (
+      ) : !running ? (
+        <div className="app-frame-off app-frame-broken">
+          <p className="app-frame-why">{t("应用没在运行")}</p>
+          <button className="hob-btn app-open-ctl" onClick={() => control()}>{t("启动")}</button>
+        </div>
+      ) : !html && !canEmbed(app, hobOrigin()) ? (
         <div className="app-frame-off app-frame-broken">
           <div className="app-broken-t">{t("无法在此处嵌入打开")}</div>
           <p className="app-frame-why">{t("应用和 Hob 不在同一个站点，嵌在这里浏览器会拦掉登录状态。")}</p>
           <a className="hob-btn" href={app.url} target="_blank" rel="noreferrer">{t("在新窗口打开")}</a>
         </div>
       ) : (
-        <iframe key={`${app.id}:${app.since}:${frameTick}`} sandbox="allow-scripts allow-forms allow-same-origin" title={app.name} {...(html ? { srcDoc: html } : { src: app.url })} />
+        <iframe key={`${app.id}:${app.since}:${frameTick}`} sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox" title={app.name} {...(html ? { srcDoc: html } : { src: app.url })} />
       )}
     </div>
   ) : null;
@@ -604,44 +566,46 @@ function OpenedApp({ app, narrow }: { app: AppSummary; narrow: boolean }) {
       ) : <p className="apps-empty">{t("暂无输出。")}</p>}
     </>
   );
+  const Root = narrow ? "main" : "section";
+  const control = () => void controlApp(app.id, running ? "restart" : "start").then((res) => {
+    if (res.ok) {
+      setHighlightMissing(undefined);
+      setFrameTick((n) => n + 1);
+    } else if (res.missing?.length) {
+      setHighlightMissing(res.missing);
+      setFocusMissingNonce((n) => n + 1);
+    }
+  });
   return (
-    <main className={`setpage app-open${narrow ? " narrow" : ""}`}>
+    <Root className={narrow ? "setpage app-open narrow" : "apps-main app-open"}>
       <div className="sethead app-open-head">
-        <button className="hob-icon-btn" title={t("返回")} aria-label={t("返回")} onClick={closeApp}><Icon name="left" size={17} /></button>
+        {narrow || s.appReturn ? <button className="hob-icon-btn" title={t("返回")} aria-label={t("返回")} onClick={() => (narrow && usable && s.appDetail ? setAppDetail(false) : closeApp())}><Icon name="left" size={17} /></button> : null}
+        <AppIcon app={app} size={24} />
         <span className="t">{app.name}</span>
-        {narrow ? null : <Status app={app} />}
+        {narrow || usable ? null : <Status app={app} />}
         <span className="app-open-actions">
           {app.web && off && !away(app) ? (
-            <button className="hob-btn app-open-go" title={brokenWhy(app, s.appsProbe)} onClick={() => openSettingsSection("apps")}>
+            <button className="hob-btn app-open-go" title={brokenWhy(app, probe)} onClick={() => openSettingsSection("apps")}>
               <Icon name="info" size={15} />{narrow ? null : <span>{t("地址无法打开")}</span>}
             </button>
-          ) : app.web && running && !off ? (
-            <a className="hob-btn app-open-go" href={app.url} target="_blank" rel="noreferrer">
-              <Icon name="out" size={15} />{narrow ? null : <span>{t("打开")}</span>}
-            </a>
           ) : null}
-          <button
-            className="hob-btn app-open-ctl"
-            onClick={() => void controlApp(app.id, running ? "restart" : "start").then((res) => {
-              if (res.ok) {
-                setHighlightMissing(undefined);
-                setFrameTick((n) => n + 1);
-              } else if (res.missing?.length) {
-                setHighlightMissing(res.missing);
-                setFocusMissingNonce((n) => n + 1);
-              }
-            })}
-          >
-            {running ? t("重启") : t("启动")}
-          </button>
+          {usable ? (
+            <button className="hob-btn app-open-detail" aria-pressed={s.appDetail} onClick={() => setAppDetail(!s.appDetail)}>
+              {t("详情")}{update || app.missingConfig?.length ? <span className="app-open-dot" role="img" aria-label={update ? t("有新版本 {version}", { version: update.latest }) : t("待配置")} /> : null}
+            </button>
+          ) : app.web && !running ? null : <button className="hob-btn app-open-ctl" onClick={control}>{running ? t("重启") : t("启动")}</button>}
+          {app.web && running && !off ? (
+            <a className="hob-icon-btn app-open-go" href={app.url} target="_blank" rel="noreferrer" title={t("在新窗口打开")} aria-label={t("在新窗口打开")}><Icon name="out" size={17} /></a>
+          ) : null}
           <button className="hob-icon-btn" title={t("更多")} aria-label={t("更多")} onClick={(event) => menu.toggle("app", event.currentTarget)}>
             <Icon name="more" size={18} />
           </button>
         </span>
       </div>
-      {split ? (
-        <div className="app-body split">
-          {frame}
+      {/* 网页一直是第一个，展开、收起详情时它不重新加载 */}
+      <div className={`app-body${usable ? " use" : app.web && !narrow ? " split" : ""}`}>
+        {frame}
+        {detail ? (
           <div className="app-side">
             {marketCard}
             {facts}
@@ -657,27 +621,12 @@ function OpenedApp({ app, narrow }: { app: AppSummary; narrow: boolean }) {
             <AppData app={app} stats={s.appStats} />
             {output}
           </div>
-        </div>
-      ) : (
-        <div className="app-body">
-          {marketCard}
-          {facts}
-          <AppEnvPanel
-            app={app}
-            config={s.appConfig?.appId === app.id ? s.appConfig : null}
-            configError={s.appConfigError}
-            focusMissingNonce={focusMissingNonce}
-            highlightMissing={highlightMissing}
-            onReload={() => void loadAppConfig(app.id)}
-            onSavedRestarted={() => setFrameTick((n) => n + 1)}
-          />
-          <AppData app={app} stats={s.appStats} />
-          {frame}
-          {output}
-        </div>
-      )}
+        ) : null}
+      </div>
       {menu.menu ? createPortal(
         <div className="amenu" ref={menu.box}>
+          <button onClick={() => { menu.close(); void setAppPinned(app.id, !app.pinnedAt); }}>{app.pinnedAt ? t("取消常用") : t("设为常用")}</button>
+          {usable ? <button onClick={() => { menu.close(); control(); }}>{t("重启")}</button> : null}
           {running ? <button onClick={() => { menu.close(); void controlApp(app.id, "stop"); }}>{t("停止")}</button> : null}
           <button onClick={() => { menu.close(); void showAppInChat(app); }}>{t("在对话中查看")}</button>
           {app.computer ? null : (
@@ -718,7 +667,7 @@ function OpenedApp({ app, narrow }: { app: AppSummary; narrow: boolean }) {
           <p className="app-dialog-note">{t("数据不会回退；新版本修改过的数据，旧版本可能无法读取。")}</p>
         </DialogShell>
       ) : null}
-    </main>
+    </Root>
   );
 }
 
@@ -904,7 +853,7 @@ export function PublishDialog({
         <div className="app-dialog-note">{t("正在加载来源…")}</div>
       ) : gitSources.length === 0 ? (
         <div className="app-publish-tip">
-          {t("没有可用的 Git 仓库来源。请先 fork 官方仓库 FFatTiger/hob-plugins，再把 fork 地址加为市场来源。")}
+          {t("没有可用的 Git 仓库来源。请先 fork 官方仓库 hob-bot/hob-plugins，再把 fork 地址加为市场来源。")}
         </div>
       ) : (
         <div className="app-publish-sources" role="radiogroup" aria-label={t("发布到哪个来源")}>
@@ -941,7 +890,7 @@ export function PublishDialog({
       )}
       {!loading && gitSources.length > 0 && writableSources.length === 0 ? (
         <div className="app-publish-tip">
-          {t("暂无可写的自有来源。如需发布到自己的来源，请先 fork 官方仓库 FFatTiger/hob-plugins，再在「插件 → 市场 → 来源」中添加 fork 地址。")}
+          {t("暂无可写的自有来源。如需发布到自己的来源，请先 fork 官方仓库 hob-bot/hob-plugins，再在「插件 → 市场 → 来源」中添加 fork 地址。")}
         </div>
       ) : null}
       <div className="gcreate-label">{t("本次更新内容")}</div>
@@ -1077,7 +1026,6 @@ function AppKey({ app }: { app: AppSummary }) {
 /** 对话里的应用卡：助手启动一个应用时发的那张。内容按 appId 从应用列表实时取，状态变了卡片跟着变。 */
 export const AppCard = memo(function AppCard({ appId, fresh, itemId }: { appId: string; fresh: boolean; itemId: string }) {
   const app = useAppSelect((s) => s.apps.find((entry) => entry.id === appId));
-  const probe = useAppSelect((s) => s.appsProbe);
   if (!app) {
     return (
       <div className={`hov${fresh ? " enter" : ""}`} data-item-id={itemId}>
@@ -1085,7 +1033,7 @@ export const AppCard = memo(function AppCard({ appId, fresh, itemId }: { appId: 
       </div>
     );
   }
-  const off = broken(app, probe);
+  const off = broken(app);
   const address = appAddress(app);
   const open = () => openApp(app.id, true);
   return (
@@ -1122,12 +1070,11 @@ const SHOT_VIEW_WIDTH = 1024;
 
 /** 应用网页的缩略图（按电脑宽度排好再缩进框里，不能点，不出滚动条）；没网页、没在跑、地址打不开的不画。延迟至返回退场动画后挂载 iframe，防止返回首页瞬间并发初始化多个同源 iframe。 */
 export function AppShot({ app, className }: { app: AppSummary; className: string }) {
-  const probe = useAppSelect((s) => s.appsProbe);
   const box = useRef<HTMLDivElement>(null);
   const [ready, setReady] = useState(false);
   const [size, setSize] = useState<{ width: number; height: number }>();
   const html = MOCK ? mockAppHtml(app.id) : undefined;
-  const shot = Boolean(app.web) && app.status === "running" && !broken(app, probe) && (MOCK ? Boolean(html) : canEmbed(app, hobOrigin()));
+  const shot = Boolean(app.web) && app.status === "running" && !broken(app) && (MOCK ? Boolean(html) : canEmbed(app, hobOrigin()));
   useEffect(() => {
     if (!shot) {
       setReady(false);
@@ -1164,6 +1111,7 @@ export function AppShot({ app, className }: { app: AppSummary; className: string
         <iframe
           tabIndex={-1}
           scrolling="no"
+          loading="lazy"
           sandbox={html ? "" : "allow-scripts allow-forms allow-same-origin"}
           title=""
           style={{ width: SHOT_VIEW_WIDTH, height: size!.height / scale, transform: `scale(${scale})` }}
@@ -1184,7 +1132,7 @@ export function AssistantApps({ apps, showAssistant = false }: { apps: AppSummar
           key={app.id}
           leading={<AppIcon app={app} size={24} />}
           title={app.name}
-          detail={<>{showAssistant ? <>{s.assistants.find((a) => a.id === app.assistantId)?.name ?? app.assistantId} · </> : null}<Status app={app} />{app.autostart ? null : <> · {t("手动启动")}</>}{app.web && !away(app) ? (broken(app, s.appsProbe) ? <span className="app-broken"> · {t("地址无法打开")}</span> : <span className="app-addr"> · {appAddress(app)}</span>) : null}</>}
+          detail={<>{showAssistant ? <>{s.assistants.find((a) => a.id === app.assistantId)?.name ?? app.assistantId} · </> : null}<Status app={app} />{app.autostart ? null : <> · {t("手动启动")}</>}{app.web && !away(app) ? (broken(app) ? <span className="app-broken"> · {t("地址无法打开")}</span> : <span className="app-addr"> · {appAddress(app)}</span>) : null}</>}
           onClick={() => openApp(app.id, true)}
         />
       ))}

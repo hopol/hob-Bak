@@ -17,7 +17,7 @@ import type {
   AppConfigView,
   AppCustomEnvItem,
 } from "../../shared/types.ts";
-import { assistantDir, engineDir } from "./config.ts";
+import { assistantDir, assistantWorkDir, engineDir } from "./config.ts";
 import { proxyEnvironment } from "./network-proxy.ts";
 import {
   parseConfigSchema,
@@ -797,6 +797,7 @@ export function buildAppProcessEnv(
 
   if (opts.mode === "run") {
     if (opts.port !== undefined) merged.PORT = String(opts.port);
+    merged.HOB_WORK_DIR = assistantWorkDir(runtime.home, rec.assistantId);
     const env = runtime.scriptTools.environment(merged, opts.toolsToken ?? "", binDirs);
     return { env, secrets };
   }

@@ -2,6 +2,8 @@
 // 所有敏感值仅在内存短暂中转写入 secrets.json，绝不写入 CardRecord、cards.json、总线事件、日志或模型上下文。
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { freezeCard } from "simple-intelligent-ui";
+import { SECRET_USE } from "../../shared/cards.ts";
 import { t } from "../../shared/i18n.ts";
 import type {
   AppConfigValue,
@@ -215,7 +217,7 @@ export async function waitInFlightAppCards(runtime: HobRuntime, jobId: string): 
   if (pending.length) await Promise.allSettled(pending);
 }
 
-async function finishCardAndDeliver(
+export async function finishCardAndDeliver(
   runtime: HobRuntime,
   answered: CardRecord,
   jobId: string | undefined,
@@ -248,7 +250,9 @@ export function expireAppCard(runtime: HobRuntime, cardId: string, reason: strin
   if (!record || record.status !== "open") return undefined;
   const now = new Date().toISOString();
   let next: CardRecord;
-  if (record.appInstall) {
+  if (record.confirm?.action === SECRET_USE) {
+    next = { ...freezeCard(record, reason), version: nextCardVersion(record) } as CardRecord;
+  } else if (record.appInstall) {
     next = {
       ...record,
       version: nextCardVersion(record),
@@ -298,7 +302,7 @@ export function expireAppCardsForJob(
   const reason = options?.reason ?? t("关联任务已结束，本次确认已失效");
   for (const card of runtime.store.cards()) {
     if (card.status !== "open") continue;
-    const cardJobId = card.appInstall?.jobId ?? card.appEnv?.jobId;
+    const cardJobId = card.appInstall?.jobId ?? card.appEnv?.jobId ?? (card.confirm?.action === SECRET_USE ? card.confirm.args.jobId : undefined);
     if (!cardJobId) continue;
     if (jobId !== undefined && cardJobId !== jobId) continue;
     if (options?.skipInFlight && isAppCardInFlight(runtime, card.id)) continue;

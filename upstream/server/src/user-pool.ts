@@ -7,9 +7,10 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Hono } from "hono";
 import type { HobEvent } from "../../shared/types.ts";
-import { applyPendingRestore } from "./backup-restore.ts";
+import { acquireDirLock, applyPendingRestore } from "./backup-restore.ts";
 import { issueCookie } from "./auth/cookie.ts";
 import { OWNER_ID } from "./auth/accounts.ts";
+import { syncBuiltinApps } from "./builtin-apps.ts";
 import { letOthersRun } from "./bounds.ts";
 import { engineDir, systemDir, type HobConfig } from "./config.ts";
 import { closeDb } from "./db.ts";
@@ -49,6 +50,10 @@ interface Slot {
   /** 正在处理的请求和连着的连接 */
   leases: number;
   keepUntil: number;
+  /** 停掉这个人时用来关掉他开着的 SSE */
+  stopping: AbortController;
+  /** leases 降到 0 时叫一声，让 unload 等在途短请求做完再关库 */
+  onDrained?: () => void;
   closing?: Promise<void>;
 }
 
@@ -70,10 +75,17 @@ export interface UserPoolOptions {
   now?: () => number;
   /** 服务建好、还没开始做事时叫一次：放进共用模型 */
   prepare?: (id: string, runtime: HobRuntime) => Promise<void>;
+  /** 只借主人的配置用：加载主人时不走 startRuntime，只把插件连上 */
+  follower?: true;
 }
+
+/** 这个人现在不该由这里加载（停用、删除或归另一个进程管） */
+export class UserInactiveError extends Error {}
 
 export class UserPool {
   private readonly slots = new Map<string, Slot>();
+  /** 非主人用户的目录锁：停完、关库以后才放开，防止两个进程同时写同一份目录 */
+  private readonly locks = new Map<string, () => void>();
   /** 模型的单价对谁都一样，不用每个人各下载一份 */
   private readonly prices: UsagePrices;
   /** 官方插件市场对谁都一样，整台服务器共用一份索引、图标和包 */
@@ -121,7 +133,8 @@ export class UserPool {
       slot = this.slots.get(id);
     }
     if (!slot) {
-      slot = { user: this.load(id), leases: 0, keepUntil: 0 };
+      const stopping = new AbortController();
+      slot = { user: this.load(id, stopping.signal), leases: 0, keepUntil: 0, stopping };
       this.slots.set(id, slot);
     }
     const mine = slot;
@@ -132,22 +145,26 @@ export class UserPool {
       released = true;
       mine.leases -= 1;
       mine.keepUntil = Math.max(mine.keepUntil, this.now() + keepMs);
+      if (mine.leases === 0) mine.onDrained?.();
     };
     try {
       return { user: await mine.user, release };
     } catch (error) {
+      release();
       if (this.slots.get(id) === mine) this.slots.delete(id);
       throw error;
     }
   }
 
-  private async load(id: string): Promise<LoadedUser> {
+  private async load(id: string, userStopping: AbortSignal): Promise<LoadedUser> {
     // 停用和删号的同时可能有请求刚认完人：这里再看一次，免得把删掉的目录又建出来
-    if (!(await this.options.active(id))) throw new Error(`用户 ${id} 不存在或已停用`);
+    if (!(await this.options.active(id))) throw new UserInactiveError(`用户 ${id} 不存在或已停用`);
     const home = this.homeOf(id);
     const { config, webDir, port, shutdownSignal } = this.options;
     const publicUrl = config.multiUser!.url;
     mkdirSync(home, { recursive: true, mode: 0o700 });
+    const releaseLock = id === OWNER_ID ? undefined : await acquireDirLock(home, undefined, shutdownSignal);
+    if (releaseLock) this.locks.set(id, releaseLock);
     const context = id === OWNER_ID ? createUserContext({ ...process.env }, { host: true }) : userContextFor(home);
     context.env!.HOB_WEBHOOK_BASE_URL = `${publicUrl}/u/${id}`;
     return runInUserContext(context, async () => {
@@ -189,10 +206,18 @@ export class UserPool {
       try {
         await this.options.prepare?.(id, runtime);
         await letOthersRun();
-        await startRuntime(runtime);
-        const app = createApp(runtime, { webDir, home, shutdownSignal });
-        void runtime.apps.resume();
-        await this.options.setWake(id, new Date(this.now()));
+        const followerOwner = id === OWNER_ID && Boolean(this.options.follower);
+        if (followerOwner) {
+          // 从属进程只借主人的配置和共用模型（可能来自插件）：不跑定时、主动联系、备份、清理、渠道、动态
+          void runtime.plugins.start().catch((error) => console.error("插件连接启动失败：", error));
+        } else {
+          await startRuntime(runtime);
+        }
+        const app = createApp(runtime, { webDir, home, shutdownSignal: AbortSignal.any([shutdownSignal, userStopping]) });
+        if (!followerOwner) {
+          void runtime.apps.resume().then(() => syncBuiltinApps(runtime));
+          await this.options.setWake(id, new Date(this.now()));
+        }
         // 接下来就是他自己的第一个请求，也要读不少
         await letOthersRun();
         return { id, runtime, app, cookie: issueCookie(runtime.config), events: createEventsUpgrade(runtime), desktop: createDesktopUpgrade(runtime) };
@@ -201,8 +226,13 @@ export class UserPool {
         throw error;
       }
     }).catch(async (error: unknown) => {
-      // 还没建出服务就失败了：接上的数据库要断开，不然下次加载还当它开着
-      if (id !== OWNER_ID) { await detachRemote(home).catch(() => undefined); closeDb(home); }
+      // 还没建出服务就失败了：接上的数据库要断开、目录锁要放开，不然下次加载还当它开着
+      if (id !== OWNER_ID) {
+        await detachRemote(home).catch(() => undefined);
+        closeDb(home);
+        if (releaseLock && this.locks.get(id) === releaseLock) this.locks.delete(id);
+        releaseLock?.();
+      }
       throw error;
     });
   }
@@ -213,13 +243,31 @@ export class UserPool {
     if (!slot) return;
     slot.closing ??= (async () => {
       const user = await slot.user.catch(() => undefined);
-      if (user) await runInUserContext(user.runtime.context, async () => {
-        const wake = isIdle(user.runtime) ? nextWake(user.runtime) : new Date(this.now());
-        user.events.close();
-        user.desktop.close();
-        await stopRuntime(user.runtime, { recordInterrupted: true });
-        await this.options.setWake(id, wake);
-      });
+      try {
+        if (user) await runInUserContext(user.runtime.context, async () => {
+          const followerOwner = id === OWNER_ID && Boolean(this.options.follower);
+          const wake = followerOwner ? undefined : isIdle(user.runtime) ? nextWake(user.runtime) : new Date(this.now());
+          // 先断长连接（WebSocket、SSE、电脑连接），再等已在途的短请求收尾，避免关库瞬间返回 500
+          slot.stopping.abort();
+          user.events.close();
+          user.desktop.close();
+          user.runtime.computers.close();
+          if (slot.leases > 0) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => { slot.onDrained = undefined; resolve(); }, 5_000);
+              slot.onDrained = () => { clearTimeout(timer); slot.onDrained = undefined; resolve(); };
+            });
+          }
+          await stopRuntime(user.runtime, { recordInterrupted: !followerOwner });
+          if (!followerOwner) await this.options.setWake(id, wake);
+        });
+      } finally {
+        const releaseLock = this.locks.get(id);
+        if (releaseLock) {
+          this.locks.delete(id);
+          releaseLock();
+        }
+      }
     })().finally(() => this.slots.delete(id));
     await slot.closing;
   }
@@ -229,7 +277,9 @@ export class UserPool {
     const now = this.now();
     for (const id of await this.options.dueWakes(new Date(now + WAKE_AHEAD_MS))) {
       if (this.slots.has(id)) continue;
-      await this.acquire(id, WAKE_AHEAD_MS + WAKE_LINGER_MS).then(({ release }) => release(), (error) => console.error(`没能加载用户 ${id}：`, error));
+      await this.acquire(id, WAKE_AHEAD_MS + WAKE_LINGER_MS).then(({ release }) => release(), (error) => {
+        if (!(error instanceof UserInactiveError)) console.error(`没能加载用户 ${id}：`, error);
+      });
     }
     for (const [id, slot] of this.slots) {
       if (id === OWNER_ID || slot.closing || slot.leases || slot.keepUntil > now) continue;
@@ -246,7 +296,9 @@ export class UserPool {
   }
 
   async close(): Promise<void> {
+    // 先叫停市场的下载：刚启动时有人的服务正等着它，不然要等几百个图标下完才停得下来
+    const market = this.officialMarket.close();
     await Promise.all(this.loadedIds().map((id) => this.unload(id).catch((error) => console.error(`没能停掉用户 ${id}：`, error))));
-    await this.officialMarket.close();
+    await market;
   }
 }

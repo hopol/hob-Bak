@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AppSummary, Approval, AssistantSummary, AssistantTopicSummary, GroupSummary, Job, Routine } from "../../shared/types.ts";
 import type { FeedPost } from "../src/api.ts";
-import { addModule, DEFAULT_HOME_LAYOUT, hasHomeHistory, hiddenModules, homeFeed, homeFeedPreview, homeLayout, homeResume, homeStarters, homeSuggestions, idleSlotPosition, isHomeFeedEnabled, moveModule, nextToday, placeText, removeModule } from "../src/home.ts";
+import { addModule, DEFAULT_HOME_LAYOUT, hasHomeHistory, hiddenModules, homeFeed, homeFeedPreview, homeLayout, homeResume, homeStarters, idleSlotPosition, isHomeFeedEnabled, moveModule, nextToday, placeText, removeModule } from "../src/home.ts";
 
 // 用本地时间造时间点：首页按当地时区算「今天」，测试也一样
 const NOW = new Date(2026, 10, 2, 12, 0, 0);
@@ -143,54 +143,6 @@ describe("首页四块的取数", () => {
 });
 
 describe("首页上写给用户的那几句", () => {
-  it("推荐：首页推荐在前，再补各助手最近一轮的推荐提问（一个助手一句、最近说过话的在前）；不再按职责拼「帮我看看」", () => {
-    const say = (at: string) => ({ text: "", at });
-    const list = [
-      { id: "hob", name: "Hob", duty: "主助手", primary: true, hidden: false, last: say(iso(5)) },
-      { id: "page", name: "写作", duty: "周报和文章", primary: false, hidden: false, last: say(iso(3)), suggestions: ["提纲先给我看", "再短一点"] },
-      { id: "coin", name: "记账", duty: "账单和预算", primary: false, hidden: true, last: say(iso(1)), suggestions: ["哪类开销涨了？"] },
-      { id: "server", name: "服务器", duty: "线上和机器", primary: false, hidden: false, last: say(iso(2)) },
-      { id: "book", name: "读书", duty: "读书笔记", primary: false, hidden: true },
-    ] as AssistantSummary[];
-    expect(homeSuggestions(list, ["通用的"], [
-      { assistantId: "server", text: "备份校验的结果发我" },
-      { assistantId: "page", text: "初稿里引用的数据核对一遍" },
-    ])).toEqual([
-      { assistantId: "server", text: "备份校验的结果发我" },
-      { assistantId: "page", text: "初稿里引用的数据核对一遍" },
-      { assistantId: "coin", text: "哪类开销涨了？" },
-      { assistantId: "page", text: "提纲先给我看" },
-    ]);
-    // 没有首页推荐时只剩各助手最近一轮的推荐提问，不按职责拼一句
-    expect(homeSuggestions(list, ["通用的"])).toEqual([
-      { assistantId: "coin", text: "哪类开销涨了？" },
-      { assistantId: "page", text: "提纲先给我看" },
-    ]);
-    // 凑不满四颗就少放，不凑数
-    expect(homeSuggestions([list[0]!, list[3]!], ["甲", "乙", "丙", "丁", "戊"])).toEqual([]);
-    expect(homeSuggestions([], ["甲"])).toEqual([]);
-  });
-
-  it("只有完全新的用户（哪个助手都没说过话）才用主助手的通用例子，最多四颗", () => {
-    const fresh = [
-      { id: "hob", name: "Hob", duty: "主助手", primary: true, hidden: false },
-      { id: "page", name: "写作", duty: "周报和文章", primary: false, hidden: false },
-    ] as AssistantSummary[];
-    expect(homeSuggestions(fresh, ["甲", "乙", "丙", "丁", "戊"])).toEqual([
-      { assistantId: "hob", text: "甲" },
-      { assistantId: "hob", text: "乙" },
-      { assistantId: "hob", text: "丙" },
-      { assistantId: "hob", text: "丁" },
-    ]);
-    // 首页推荐来了就不再用通用例子
-    expect(homeSuggestions(fresh, ["甲"], [{ assistantId: "page", text: "提纲先给我看" }])).toEqual([{ assistantId: "page", text: "提纲先给我看" }]);
-  });
-
-  it("同样的句子只说一次：首页推荐和推荐提问撞了，留前一颗", () => {
-    const list = [{ id: "page", name: "写作", duty: "周报和文章", primary: false, hidden: false, last: { text: "", at: iso(1) }, suggestions: ["提纲先给我看"] }] as AssistantSummary[];
-    expect(homeSuggestions(list, [], [{ assistantId: "page", text: "提纲先给我看" }])).toEqual([{ assistantId: "page", text: "提纲先给我看" }]);
-  });
-
   it("群里派的任务写群名，群话题写群名加话题名", () => {
     const groups: GroupSummary[] = [
       { id: "g", name: "运维", purpose: "", ownerId: "hob", members: ["hob"], createdAt: iso(1), unread: 0, busy: [] },
@@ -353,7 +305,7 @@ describe("闲时首页「继续上次」与首次上手", () => {
     ]);
   });
 
-  it("完全无可见历史时继续上次为空，hasHomeHistory 为 false，且提供 4 条可用上手建议", () => {
+  it("完全无可见历史时继续上次为空，hasHomeHistory 为 false，且提供 3 件可以直接开始的事", () => {
     const brandNew = {
       assistants: [
         mkAssistant("hob"),
@@ -375,14 +327,9 @@ describe("闲时首页「继续上次」与首次上手", () => {
     };
     expect(homeResume(brandNew)).toEqual([]);
     expect(hasHomeHistory(brandNew)).toBe(false);
-    for (const host of [true, false]) {
-      const starters = homeStarters(host);
-      expect(starters).toHaveLength(4);
-      expect(new Set(starters.map((s) => s.id)).size).toBe(4);
-      expect(starters.every((s) => s.title.trim() && s.prompt.trim())).toBe(true);
-      // 服务器上的普通用户管不着那台机器，不让他去看磁盘和内存
-      expect(starters.some((s) => s.id === "check-machine")).toBe(host);
-    }
+    const starters = homeStarters();
+    expect(new Set(starters.map((s) => s.id)).size).toBe(3);
+    expect(starters.every((s) => s.title.trim() && s.prompt.trim())).toBe(true);
   });
 });
 

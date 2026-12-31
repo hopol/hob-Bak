@@ -125,11 +125,12 @@ describe("助手的提问", () => {
     await answerAsk(ask!, "发一半", port);
     expect(answers).toEqual([{ key: "A" }, { text: "发一半" }]);
   });
-  it("几个问题：逐项填完再交；答完、失效以后显示结果", async () => {
+  it("几个问题：逐项填，没填完也能交；答完、失效以后显示结果", async () => {
     let draft: Record<string, unknown> = {}, sent: unknown;
     const port: CardPort = { find: () => approvalCard(many, draft), save: async (_id, values) => { draft = { ...draft, ...values }; return undefined; }, answer: async (_id, action, values) => { sent = approvalAnswer(many, action, { ...draft, ...values }); return undefined; } };
     const caps = PLATFORMS["按钮，能改消息"]!;
-    expect((await pressCard("q-1.a0", undefined, port, caps)).notice).toBe("尚未填写：用哪张图、几点发");
+    expect(await pressCard("q-1.a0", undefined, port, caps)).toEqual({ changed: true });
+    expect(sent).toEqual({ answers: [{ key: undefined }, { text: "" }] });
     await pressCard("q-1.o0.1", undefined, port, caps);
     await answerAsk((await pressCard("q-1.t1", undefined, port, caps)).ask!, "8点半".replace("半", "30"), port);
     expect(await pressCard("q-1.a0", undefined, port, caps)).toEqual({ changed: true });

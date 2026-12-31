@@ -1,0 +1,31 @@
+{
+  "id": "hob-os",
+  "version": "1.1.0",
+  "name": "Hob OS",
+  "description": "一个可以把玩的网页桌面：你的应用排在桌面上，点开就用；还有文件、便签、编辑器、终端、系统监控和扫雷。把文件拖给篝火边的小火苗，助手就会接手处理。",
+  "icon": "icon.svg",
+  "run": "node server.mjs",
+  "web": true,
+  "autostart": false,
+  "license": "MIT",
+  "config": {
+    "HOBOS_TITLE": {
+      "type": "string",
+      "title": "桌面名称",
+      "description": "显示在浏览器标签页和顶部栏",
+      "default": "Hob OS"
+    },
+    "HOBOS_QUOTA_GB": {
+      "type": "string",
+      "title": "空间上限（GB）",
+      "description": "可选。留空时最多使用磁盘剩余空间的一半",
+      "default": ""
+    },
+    "HOBOS_READONLY_DIR": {
+      "type": "string",
+      "title": "只读文件夹",
+      "description": "可选。填写绝对路径，它会以只读方式出现在「文件」里；留空时显示助手的工作文件夹",
+      "default": ""
+    }
+  }
+}

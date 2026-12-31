@@ -8,6 +8,7 @@ import { OWNER_ID } from "./accounts.ts";
 import { Manage, ManageError, type ManageCode, type ManageHost } from "./manage.ts";
 import type { ShareableModel } from "./shared-models.ts";
 import type { OwnerSharing } from "./sharing.ts";
+import { removeSignInApp, saveSignInApp, signInApps } from "../plugin-clients.ts";
 
 export interface MultiUserHost extends ManageHost {
   /** 注册关着也能注册的邮箱和域名，HOB_ALLOWED_EMAILS 里写的 */
@@ -19,6 +20,9 @@ export interface MultiUserHost extends ManageHost {
   setWay: (what: SharedWay, on: boolean) => Promise<void>;
   /** problem 是想开云桌面却开不了的原因 */
   desktops: () => Promise<{ problem?: string }>;
+  callbackUrl: string;
+  /** 登录应用换了：正开着的人，用到它的插件重连一次 */
+  signInAppChanged: (id: string) => Promise<void>;
 }
 
 /** 一页最多列多少人；再多的靠搜名字和邮箱找 */
@@ -44,6 +48,7 @@ export class MultiUser {
         return { ref, name: names.get(ref)?.name ?? ref, provider: vendor.get(provider) || provider, shared: chosen.has(ref), ...(names.has(ref) ? can.has(ref) ? {} : { personal: true as const } : { gone: true as const }) };
       }),
       ways: Object.fromEntries(SHARED_WAYS.map((what) => [what, host.way(what)])) as MultiUserView["ways"],
+      signInApps: signInApps(owner.plugins.store.catalog()), callbackUrl: host.callbackUrl,
       ...(desktops.problem ? { desktopProblem: desktops.problem } : {}),
       ...(host.password === false ? { password: false as const } : {}),
     };
@@ -64,6 +69,12 @@ export class MultiUser {
       await host.setWay(what, on);
     }
   }
+
+  async saveApp(id: string, input: Record<string, unknown>): Promise<void> {
+    if (!saveSignInApp(id, input)) throw new ManageError("bad_request");
+    await this.host.signInAppChanged(id);
+  }
+  async removeApp(id: string): Promise<void> { removeSignInApp(id); await this.host.signInAppChanged(id); }
 
   readonly patchUser = (id: string, input: Record<string, unknown>) => this.manage.patchUser(id, input);
   readonly removeUser = (id: string) => this.manage.removeUser(id);
@@ -89,7 +100,7 @@ export function registerMultiUserRoutes(app: Hono, runtime: HobRuntime): void {
     const value: unknown = await c.req.json().catch(() => undefined);
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   };
-  const route = (method: "GET" | "PATCH" | "POST" | "DELETE", path: string, run: (page: MultiUser, c: Context) => Promise<object | void>) =>
+  const route = (method: "GET" | "PATCH" | "POST" | "PUT" | "DELETE", path: string, run: (page: MultiUser, c: Context) => Promise<object | void>) =>
     app.on(method, `${base}${path}`, async (c) => {
       if (!runtime.multiUser) return c.json({ error: t("接口不存在"), code: "not_found" }, 404);
       try { return c.json(await run(runtime.multiUser, c) ?? await runtime.multiUser.view(), 200, { "cache-control": "no-store" }); }
@@ -103,5 +114,7 @@ export function registerMultiUserRoutes(app: Hono, runtime: HobRuntime): void {
   route("PATCH", "", async (page, c) => page.change(await body(c)));
   route("PATCH", "/users/:id", async (page, c) => { await page.patchUser(c.req.param("id")!, await body(c)); });
   route("DELETE", "/users/:id", (page, c) => page.removeUser(c.req.param("id")!));
+  route("PUT", "/sign-in-apps/:id", async (page, c) => page.saveApp(c.req.param("id")!, await body(c)));
+  route("DELETE", "/sign-in-apps/:id", (page, c) => page.removeApp(c.req.param("id")!));
   route("POST", "/users/:id/reset-link", (page, c) => page.resetLink(c.req.param("id")!));
 }

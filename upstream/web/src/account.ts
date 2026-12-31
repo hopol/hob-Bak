@@ -1,16 +1,19 @@
 // 登录和账号的接口（shared/accounts.ts 的形状），加上网址里带进来的几种状态：重设密码、从 App 来登录。
 import { currentLocale } from "../../shared/i18n.ts";
-import type { AuthInfo, DeviceView, LoginLink, Me } from "../../shared/accounts.ts";
+import type { AppLoginQr, AuthInfo, DeviceView, LoginLink, Me } from "../../shared/accounts.ts";
 import { req } from "./api.ts";
 
 export interface AccountApi {
   info(): Promise<AuthInfo>;
   signIn(email: string, password: string): Promise<void>;
   signUp(email: string, password: string, name: string): Promise<{ verify: boolean }>;
+  resend(email: string): Promise<void>;
   forgot(email: string): Promise<void>;
   reset(token: string, password: string): Promise<void>;
   social(provider: string): Promise<{ url: string }>;
-  approveApp(): Promise<{ redirect: string }>;
+  approveApp(): Promise<{ redirect: string } | { code: string }>;
+  /** 手机登录的二维码；address 是码里用哪个地址，只有单机能选 */
+  appQr(address?: string): Promise<AppLoginQr>;
   logout(): Promise<void>;
   rename(name: string): Promise<void>;
   deleteAccount(password: string): Promise<void>;
@@ -46,10 +49,12 @@ const real: AccountApi = {
   info: () => call("auth/info"),
   signIn: (email, password) => call("auth/sign-in", { email, password }),
   signUp: (email, password, name) => call("auth/sign-up", { email, password, name }),
+  resend: (email) => call("auth/resend", { email }),
   forgot: (email) => call("auth/forgot", { email }),
   reset: (token, password) => call("auth/reset", { token, password }),
   social: (provider) => { const next = params.get("next"); return call("auth/social", { provider, app: authEntry.app, ...(next ? { next } : {}) }); },
   approveApp: () => call("auth/app/approve", {}),
+  appQr: (address) => call("auth/app/qr", { address }),
   logout: () => call("logout", {}),
   rename: (name) => call("account", { name }, "PATCH"),
   deleteAccount: (password) => call("account", { password }, "DELETE"),
@@ -63,15 +68,16 @@ const real: AccountApi = {
 /* ---------- 演示数据（?mock=1&account=…） ---------- */
 
 const MOCKED = params.get("mock") === "1";
-/** login / register / reset / app 看登录页的几种样子；owner / member 看多用户的设置页，trial 是不能用自己的 Key 的普通用户；不写就是单机 */
+/** login / register / reset / app / cli 看登录页的几种样子；owner / member 看多用户的设置页，trial 是不能用自己的 Key 的普通用户；不写就是单机 */
 const demo = MOCKED ? params.get("account") : null;
+const demoAppLogin = MOCKED ? params.get("app-login") : null;
 export const demoLogin = demo !== null && !["owner", "member", "trial"].includes(demo);
 
 const role = demo === "member" || demo === "trial" ? "member" as const : "owner" as const;
-export const demoMe: Me = { id: role === "owner" ? "owner" : "ut9c4v6h2ndse", name: role === "owner" ? "Robin" : "Jonas", ...(demo ? { email: role === "owner" ? "robin@example.com" : "jonas.lindqvist@example.com" } : {}), role, can: { hostSettings: role === "owner", ownKeys: demo !== "trial", ...(demo === "owner" ? { multiUser: true as const } : {}), } };
+export const demoMe: Me = { id: role === "owner" ? "owner" : "ut9c4v6h2ndse", name: role === "owner" ? "Robin" : "Jonas", ...(demo || demoAppLogin ? { email: role === "owner" ? "robin@example.com" : "jonas.lindqvist@example.com" } : {}), role, can: { hostSettings: role === "owner", ownKeys: demo !== "trial", ...(role === "member" && params.get("models") === "none" ? { sharedModels: false } : {}), ...(demo === "owner" ? { multiUser: true as const } : {}), } };
 
 export const demoInfo: AuthInfo = {
-  mode: "multi", serverVersion: "1.0.0", password: true, signUp: "open", canResetPassword: true,
+  mode: "multi", serverVersion: "1.0.0", password: true, signUp: "open", canResetPassword: true, cliLogin: true,
   providers: [{ id: "apple", name: "Apple", kind: "apple" }, { id: "google", name: "Google", kind: "google" }, { id: "github", name: "GitHub", kind: "github" }],
 };
 
@@ -90,8 +96,14 @@ function mock(): AccountApi {
   ];
   return {
     info: () => Promise.resolve(demoInfo),
-    signIn: () => wait(undefined), signUp: () => wait({ verify: true }), forgot: () => wait(undefined), reset: () => wait(undefined),
-    social: () => new Promise(() => undefined), approveApp: () => new Promise(() => undefined), logout: () => wait(undefined),
+    signIn: () => wait(undefined), signUp: () => wait({ verify: true }), resend: () => wait(undefined), forgot: () => wait(undefined), reset: () => wait(undefined),
+    social: () => new Promise(() => undefined),
+    approveApp: () => (authEntry.app === "cli" ? wait({ code: "hobCliDemoCode0123456789abcdefghijkLMNOPQRS" }) : new Promise(() => undefined)),
+    appQr: async (address) => {
+      const [{ QR }, { demoAddresses }] = await Promise.all([import("./mock-channels.ts"), import("./mock-computers.ts")]);
+      return { url: "hob://login?server=https%3A%2F%2Fhob.example.com&code=demo", qrSvg: QR, expiresAt: ago(-0.05), ...(demo ? {} : { address: address ?? demoAddresses[0]!.url, addresses: demoAddresses }) };
+    },
+    logout: () => wait(undefined),
     rename: async (name) => { demoMe.name = name; }, deleteAccount: () => wait(undefined),
     devices: () => wait(devices), endDevice: async (device) => { devices = devices.filter((item) => item.id !== device); },
     links: () => wait(links), link: () => new Promise(() => undefined),
@@ -106,8 +118,8 @@ export const accountApi: AccountApi = MOCKED ? mock() : real;
 export interface AuthEntry {
   /** 重设密码的令牌（邮件或管理员给的链接） */
   reset?: string;
-  /** 从 App 打开的登录：登录好以后要点一下「继续」才把登录交给 App */
-  app: boolean;
+  /** 从 App 或命令行打开的登录：登录好以后要点一下「继续」 */
+  app?: "app" | "cli";
   /** App 上点的是哪家第三方登录 */
   provider?: string;
   /** 从那一家回来：绑定好了，或者 failed 里是没绑成的原因 */
@@ -119,12 +131,14 @@ export interface AuthEntry {
 export function readAuthEntry(search: string): AuthEntry {
   const query = new URLSearchParams(search);
   const text = (name: string) => query.get(name)?.trim() || undefined;
+  const appLogin = query.get("app-login");
+  const app: AuthEntry["app"] = appLogin === "1" ? "app" : appLogin === "cli" ? "cli" : undefined;
   const reset = text("reset"), provider = text("provider"), linked = text("linked");
-  return { app: query.get("app-login") === "1", failed: text("error") ?? (query.has("auth-error") ? "failed" : false), ...(reset ? { reset } : {}), ...(provider ? { provider } : {}), ...(linked ? { linked } : {}) };
+  return { ...(app ? { app } : {}), failed: text("error") ?? (query.has("auth-error") ? "failed" : false), ...(reset ? { reset } : {}), ...(provider ? { provider } : {}), ...(linked ? { linked } : {}) };
 }
 
 export const authEntry: AuthEntry = demoLogin
-  ? { app: demo === "app", failed: false, ...(demo === "reset" ? { reset: "demo" } : {}) }
+  ? { ...(demo === "app" ? { app: "app" as const } : demo === "cli" ? { app: "cli" as const } : {}), failed: false, ...(demo === "reset" ? { reset: "demo" } : {}) }
   : readAuthEntry(typeof location === "undefined" ? "" : location.search);
 
 /** 用过的参数从网址里去掉：重设链接不留在历史里。 */
@@ -149,7 +163,7 @@ export function forgetPreviousUser(userId: string): boolean {
 
 /** User-Agent 说成人话：「Chrome · macOS」；认不出就原样给一小段。 */
 export function deviceLabel(device: Pick<DeviceView, "kind" | "name">): string {
-  if (device.kind === "ios") return device.name;
+  if (device.kind === "ios" || device.kind === "cli") return device.name;
   const ua = device.name;
   const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "";
   const system = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : "";

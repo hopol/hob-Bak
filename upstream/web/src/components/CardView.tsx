@@ -1,5 +1,6 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { currentLocale, t, tIn } from "../../../shared/i18n.ts";
+import { answeredByAssistant, LOGIN_SAVE, optionalFields } from "../../../shared/cards.ts";
 import type { CardActionRequest, CardElement, CardRecord } from "../../../shared/types.ts";
 import {
   CardView as BaseCardView,
@@ -10,12 +11,14 @@ import {
   type CardMarkdownProps,
   type CardValuesOutcome,
 } from "simple-intelligent-ui/react";
-import { cardElementChildren } from "simple-intelligent-ui";
-import { answerCard, openEmbeddedImage, saveCardValues } from "../store.ts";
+import { cardElementChildren, cardIsQuickChoice } from "simple-intelligent-ui";
+import { answerCard, cardPassword, openEmbeddedImage, saveCardValues } from "../store.ts";
 import { ApiError } from "../api.ts";
 import { appUrl } from "../base-url.ts";
 import { Markdown } from "./Markdown.tsx";
+import { plainLongLabels } from "../card-item.ts";
 import { fitWide } from "../fit-wide.ts";
+import { isNarrow } from "../theme.ts";
 import { Icon, isIconName } from "../icons.tsx";
 import { AppEnvCard, AppInstallCard } from "./AppActionCards.tsx";
 import { SetupCard } from "./SetupCards.tsx";
@@ -71,7 +74,6 @@ export function CardView({
   fresh,
   itemId,
   onSubmit,
-  disableIncompleteSubmit = false,
   bare = false,
   readOnly = false,
   skeleton = false,
@@ -81,7 +83,6 @@ export function CardView({
   fresh: boolean;
   itemId?: string;
   onSubmit?: (request: CardActionRequest) => Promise<void> | void;
-  disableIncompleteSubmit?: boolean;
   bare?: boolean;
   /** 只展示、不能操作（回复正文里没建记录的卡片） */
   readOnly?: boolean;
@@ -117,6 +118,16 @@ export function CardView({
   }
 
   if (record.setup) return <SetupCard record={record} fresh={fresh} itemId={itemId} bare={bare} readOnly={readOnly} className={className} />;
+
+  // 保存登录的卡：密码不在卡片记录里，打开时单独取；同一个账号又登录了一次会换版本，重新取
+  const wantsPassword = record.confirm?.action === LOGIN_SAVE && record.status === "open" && !readOnly;
+  const [password, setPassword] = useState("");
+  useEffect(() => {
+    if (!wantsPassword) return;
+    let left = false;
+    cardPassword(record.id).then((found) => { if (!left) setPassword(found); }, () => {});
+    return () => { left = true; };
+  }, [wantsPassword, record.id, record.version]);
 
   const plugin = record.owner.type === "plugin";
   const isSecretCard = Boolean(record.secret);
@@ -192,9 +203,25 @@ export function CardView({
   ].filter(Boolean).join(" ");
 
   const unavailable = record.status === "open" ? record.feedback?.unavailable : undefined;
+  const narrow = typeof window !== "undefined" && isNarrow();
+  const open = record.status === "open";
+  const card = useMemo(() => {
+    const base = answeredByAssistant(record) ? optionalFields(record.card, open && !cardIsQuickChoice(record.card)) : record.card;
+    return narrow ? plainLongLabels(base) : base;
+  }, [record.card, narrow, open]);
+  const shown = { ...record, card, ...(wantsPassword && password ? { values: { ...record.values, password } } : {}) };
+  // 答完以后没有内容可看的（保存登录、密钥）收成一行灰字，和「在浏览器打开」做完以后一样
+  if (record.status === "done" && record.result && record.card.header?.title && !record.card.body.elements.length) return (
+    <div className={`b q qhandoff qhandoff-done${fresh ? " enter" : ""}`} data-item-id={bare ? undefined : itemId}>
+      <Icon name={record.result.action.kind === "cancel" ? "close" : "check"} size={14} />
+      <span className="qhandoff-done-state">{record.result.buttonText}</span>
+      <span className="qhandoff-done-text">{[record.card.header.title, record.card.header.subtitle].filter(Boolean).join(" · ")}</span>
+    </div>
+  );
   const body = (
     <BaseCardView
-      record={unavailable ? { ...record, feedback: { ...record.feedback, unavailable: undefined } } : record}
+      key={password}
+      record={unavailable ? { ...shown, feedback: { ...record.feedback, unavailable: undefined } } : shown}
       disabledReason={unavailable}
       formulas
       imagePolicy="auto"
@@ -206,7 +233,6 @@ export function CardView({
       mode={assistantMode ? "assistant" : "form"}
       keepSubmitOnDone={isSecretCard || assistantMode}
       includeVersion={assistantMode}
-      disableIncompleteSubmit={disableIncompleteSubmit}
       readOnly={readOnly}
       skeleton={skeleton}
       className={mergedClassName}

@@ -100,13 +100,13 @@ describe("群/群话题向群外助手转交（message_assistant）", () => {
         },
       ]);
 
-      // 转交前在群话题内设待办，验证交接后清空
+      // 转交前在群话题内设待办：还是自己的，不跟着交过去
       const updateTodos = findTool(hob, "po", "update_todos", { groupId: topic.id })!;
       await updateTodos.execute("td", { items: [{ text: "确认违约金条款", status: "doing" }] });
 
       const tool = findTool(hob, "po", "message_assistant", { groupId: topic.id })!;
       const res = await tool.execute("c1", { assistantId: "legal", note: "请审查供应商协议第 5 条" }) as { terminate?: boolean };
-      expect(res.terminate).toBe(true);
+      expect(res.terminate).not.toBe(true);
 
       const allDelegations = hob.runtime.store.delegations();
       expect(allDelegations).toHaveLength(1);
@@ -160,7 +160,7 @@ describe("群/群话题向群外助手转交（message_assistant）", () => {
       );
 
       expect(legalReceived).toContain("转自群「产品交付群」话题「供应商协议」的「产品负责人」");
-      expect(legalReceived).toContain("确认违约金条款");
+      expect(legalReceived).not.toContain("确认违约金条款");
       expect(topicReceived).toContain("协议审查无阻塞风险");
       const reopened = hob.runtime.store.group(topic.id)!;
       expect(reopened.closedAt).toBeUndefined();
@@ -350,7 +350,7 @@ describe("同群话题直接互转（open_topic）与防死循环", () => {
       // A -> B（已关闭自动重开），综合落只读 note 且不调用 deliverEvent(group.id, ...)
       hob.faux.setResponses([text("B 收到"), text("A 收到回传")]);
       const aToB = await toolA.execute("s2", { topic: topicB.id, note: "接口字段已定，请联调" }) as { terminate?: boolean };
-      expect(aToB.terminate).toBe(true);
+      expect(aToB.terminate).not.toBe(true);
       expect(hob.runtime.store.group(topicB.id)?.closedAt).toBeUndefined();
       expect(deliverSpy.mock.calls.some(([gid]) => gid === group.id)).toBe(false);
       expect(hob.runtime.groups.items(group.id).items.some((item) => item.kind === "note" && item.text === "话题「需求梳理」转到了话题「接口联调」" && item.targetGroupId === topicB.id)).toBe(true);
@@ -366,7 +366,7 @@ describe("同群话题直接互转（open_topic）与防死循环", () => {
 
       const toolB = findTool(hob, "po", "open_topic", { groupId: topicB.id })!;
       const bToA = await toolB.execute("s3", { topic: topicA.id, note: "联调已通过，回传给你" }) as { terminate?: boolean };
-      expect(bToA.terminate).toBe(true);
+      expect(bToA.terminate).not.toBe(true);
 
       // 再次 A -> B（chain=[A,B]，目标 B 已出现且不是单次返回）应拦截
       const aToBAgain = await toolA.execute("s4", { topic: topicB.id, note: "再来一次" }) as { isError?: boolean; content: { text: string }[] };
@@ -382,7 +382,7 @@ describe("同群话题直接互转（open_topic）与防死循环", () => {
       // 用户在 A 新发消息重置链路后，A 可以再次转出
       vi.mocked(hob.runtime.router.turnOrigin).mockReturnValue({ userInitiated: true, bypassBusy: true, externalDriven: false });
       const afterReset = await toolA.execute("s6", { title: "新拆话题", note: "把压测单独拆出去" }) as { terminate?: boolean };
-      expect(afterReset.terminate).toBe(true);
+      expect(afterReset.terminate).not.toBe(true);
       expect(deliverSpy.mock.calls.some(([gid]) => gid === group.id)).toBe(false);
     } finally {
       hob.close();
@@ -407,7 +407,7 @@ describe("同助手多话题互转（open_topic）与提示词", () => {
 
       // A -> B：主对话落只读 note 且不唤醒主对话
       const aToB = await toolA.execute("m2", { topic: b.id, note: "航班 10 点落地，请订附近酒店" }) as { terminate?: boolean };
-      expect(aToB.terminate).toBe(true);
+      expect(aToB.terminate).not.toBe(true);
       expect(eventSpy.mock.calls.some(([, , , place]) => !place?.topicId)).toBe(false);
       expect(hob.runtime.router.items("planner").items.some((item) => item.kind === "note" && item.text === "话题「订机票」转到了话题「订酒店」" && item.targetTopicId === b.id)).toBe(true);
       expect(hob.runtime.router.items("planner", {}, { topicId: a.id }).items.some((item) => item.kind === "note" && item.text === "转到了话题「订酒店」" && item.targetTopicId === b.id)).toBe(true);
@@ -420,7 +420,7 @@ describe("同助手多话题互转（open_topic）与提示词", () => {
         return { userInitiated: true, bypassBusy: true, externalDriven: false };
       });
       const toolB = findTool(hob, "planner", "open_topic", { topicId: b.id })!;
-      expect(((await toolB.execute("m3", { topic: a.id, note: "酒店已订好" })) as { terminate?: boolean }).terminate).toBe(true);
+      expect(((await toolB.execute("m3", { topic: a.id, note: "酒店已订好" })) as { terminate?: boolean }).terminate).not.toBe(true);
       expect(((await toolA.execute("m4", { topic: b.id, note: "再转回去" })) as { isError?: boolean }).isError).toBe(true);
       const toolC = findTool(hob, "planner", "open_topic", { topicId: c.id })!;
       expect(((await toolC.execute("m5", { title: "新话题", note: "超上限" })) as { isError?: boolean }).isError).toBe(true);

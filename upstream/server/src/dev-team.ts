@@ -10,6 +10,8 @@ import type { Assistant, Group } from "../../shared/types.ts";
 import { userDb } from "./db.ts";
 import type { CreateGroupInput } from "./groups.ts";
 import type { Store } from "./store.ts";
+import { listPasswords } from "./passwords.ts";
+import type { PluginHost } from "./plugin-host.ts";
 import type { PluginStore } from "./plugin-store.ts";
 
 export interface DevTeamRole {
@@ -131,6 +133,21 @@ export function seedBuiltinVault(plugins: PluginStore, onUpdated?: (id: string) 
   }
 }
 
+/**
+ * 密码库同时只用一个，以前能两个一起开着。自带的从没存过登录、外接的已经配好、所有助手都能用的，只留外接的；
+ * 存过登录的不动，两边都还能用，等用户自己换。
+ */
+export async function leaveOneVault(plugins: PluginHost): Promise<void> {
+  const { store } = plugins, on = store.list().filter((plugin) => plugin.enabled && plugins.isVault(plugin.id));
+  if (!on.some(({ id }) => id === "vault")) return;
+  try {
+    const ready = on.some((plugin) => { if (plugin.id === "vault" || plugin.assistants) return false; const { missing, profiles } = store.view(plugin.id); return !missing.length && profiles?.length !== 0; });
+    if (!ready) return;
+    const { logins, deleted } = await listPasswords(store.home);
+    if (!logins.length && !deleted.length) store.patch("vault", { enabled: false });
+  } catch (error) { console.error("检查密码库失败，两个都保持开着：", error instanceof Error ? error.message : error); }
+}
+
 export const DEFAULT_BUNDLED_PLUGINS = ["github"] as const;
 
 export function defaultPluginsRoot(): string {
@@ -204,17 +221,19 @@ interface SeededFile {
   hacker?: boolean;
   vault?: boolean;
   plugins?: Record<string, "installed" | "uninstalled">;
+  /** 装过的自带应用（builtin-apps.ts）：id → 装进去的那份代码的指纹 */
+  apps?: Record<string, string>;
 }
 
 const SEEDED = "system/seeded.json";
 
-function readSeeded(home: string): SeededFile {
+export function readSeeded(home: string): SeededFile {
   const value = userDb(home).read<unknown>(SEEDED, {});
   return value && typeof value === "object" ? (value as SeededFile) : {};
 }
 
 /** 记住别的键，只改给的这几个。 */
-function writeSeeded(home: string, value: SeededFile): void {
+export function writeSeeded(home: string, value: SeededFile): void {
   userDb(home).write(SEEDED, { ...readSeeded(home), ...value });
 }
 

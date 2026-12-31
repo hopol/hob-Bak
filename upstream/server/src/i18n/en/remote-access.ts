@@ -9,7 +9,7 @@ export const remoteAccessEn: Record<string, string> = {
   "Hob 运行在容器中，请在主机上运行 Tailscale 命令。": "Hob is running in a container. Run the Tailscale commands on the host instead.",
   "Tailscale 未连接，请先登录并连接 Tailscale。": "Tailscale isn't connected. Sign in and connect Tailscale first.",
   "Tailscale 未连接，远程访问启动失败。": "Tailscale isn't connected; remote access couldn't start.",
-  "当前打开 Hob 的地址不能用于接入电脑，请改用 https 地址或 IP 地址打开 Hob 后重试。": "The current Hob address can't be used to connect a computer. Open Hob using an https address or an IP address and try again.",
+  "当前打开 Hob 的地址不能在其他设备上使用，请改用 https 地址或 IP 地址打开 Hob 后重试。": "The current Hob address can't be used on other devices. Open Hob using an https address or an IP address and try again.",
   "开启后，公网上任何人都能打开 Hob 的登录页面，请确认登录密码足够安全。": "Anyone on the internet will be able to open Hob's sign-in page. Make sure the login password is strong.",
   "关闭后，通过该地址打开的 Hob 会断开。": "Hob sessions opened through this address will disconnect.",
   "开启远程访问（公网）": "Enable remote access (public)",

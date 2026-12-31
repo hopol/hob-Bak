@@ -7,6 +7,7 @@ import {
   PROXY_HOST_RESOLVER_RULES,
   gpuLaunchArgs,
   hasHardwareGpu,
+  pointerLaunchArgs,
   proxyLaunchArgs,
 } from "../desktopd/browser-launch.mjs";
 
@@ -17,6 +18,7 @@ const code = source.slice(source.indexOf("function ensureBrowser("), source.inde
 test("浏览器始终按带调试口的模式启动并移除无效/强覆盖参数", () => {
   assert.match(source, /--disable-blink-features=AutomationControlled/);
   assert.match(source, /--webrtc-ip-handling-policy=disable_non_proxied_udp/);
+  assert.match(source, /pointerLaunchArgs\(/);
   assert.match(source, /gpuLaunchArgs\(/);
   assert.match(source, /proxyLaunchArgs\(/);
   assert.doesNotMatch(source, /SpoofWebGLInfo/);
@@ -28,9 +30,44 @@ test("浏览器始终按带调试口的模式启动并移除无效/强覆盖参�
   assert.doesNotMatch(source, /clean-start/);
 });
 
+test("pointerLaunchArgs 与 chromiumArgs 输出仅含一个 --blink-settings= 且四个键值完整", () => {
+  const ptr = pointerLaunchArgs();
+  assert.deepEqual(ptr, [
+    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+  ]);
+  // 提取并运行 server.mjs 中的 chromiumArgs，核实整条命令行只有唯一一个 --blink-settings=
+  const startIdx = source.indexOf("function chromiumArgs(");
+  const endIdx = source.indexOf("\nasync function launchBrowser(");
+  assert.ok(startIdx >= 0 && endIdx > startIdx);
+  const fnCode = source.slice(startIdx, endIdx);
+  const ctx = {
+    BROWSER_ONLY: false,
+    LANG_SETTING: { tag: "zh-CN", acceptLanguage: "zh-CN,zh;q=0.9" },
+    hasHardwareGpu: () => false,
+    pointerLaunchArgs,
+    gpuLaunchArgs,
+    proxyLaunchArgs,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fnCode, ctx);
+  const args = ctx.chromiumArgs("demo", "/tmp/profile", false, null, { hasGpu: false });
+  const blinkArgs = args.filter((arg) => arg.startsWith("--blink-settings="));
+  assert.equal(blinkArgs.length, 1);
+  assert.equal(
+    blinkArgs[0],
+    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+  );
+  // 也核实带代理与硬件 GPU 时仍唯一
+  const argsWithProxy = ctx.chromiumArgs("demo", "/tmp/profile", false, { localProxyUrl: "http://127.0.0.1:43210" }, { hasGpu: true });
+  assert.equal(argsWithProxy.filter((arg) => arg.startsWith("--blink-settings=")).length, 1);
+  assert.equal(argsWithProxy.filter((arg) => arg === "--enable-unsafe-swiftshader").length, 0);
+});
+
 test("GPU 探测与软件回退参数策略", () => {
-  assert.deepEqual(gpuLaunchArgs({ hasGpu: true }), []);
-  assert.deepEqual(gpuLaunchArgs({ hasGpu: false }), ["--enable-unsafe-swiftshader"]);
+  assert.deepEqual(gpuLaunchArgs({ hasGpu: true }), ["--use-angle=vulkan", "--ignore-gpu-blocklist"]);
+  // SwiftShader 只当后备：排第一的必须是 Mesa，不然有真人验证的网站会一直重复验证
+  assert.deepEqual(gpuLaunchArgs({ hasGpu: false }), ["--use-angle=gl-egl", "--ignore-gpu-blocklist", "--disable-gpu-compositing", "--enable-unsafe-swiftshader"]);
+  assert.match(fs.readFileSync(new URL("../Dockerfile", import.meta.url), "utf8"), /\blibegl1\b/);
 
   assert.equal(
     hasHardwareGpu({

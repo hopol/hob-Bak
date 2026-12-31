@@ -173,7 +173,6 @@ describe("全新安装首次配模型端到端", () => {
       await page.waitForSelector(".home-setup");
       expect(await page.locator(".home-setup-t").innerText()).toBe("添加一个模型");
       expect(await page.locator(".home-ask").count()).toBe(0);
-      expect(await page.locator(".home-sug").count()).toBe(0);
       expect(await page.locator(".hs-tiles").count()).toBe(0);
       expect(await page.locator(".push-prompt").count()).toBe(0);
 
@@ -194,13 +193,12 @@ describe("全新安装首次配模型端到端", () => {
       await expect.poll(() => modelSwitch.getAttribute("aria-pressed")).toBe("true");
       await expect.poll(() => page.locator(".provider-model").count()).toBe(1);
 
-      // 保存后自动回到首页，卡片消失、输入框与上手建议出现，此时仍未收到回复，不弹通知
+      // 保存后自动回到首页，卡片消失、输入框和三件能马上开始的事出现，此时仍未收到回复，不弹通知
       await page.getByRole("button", { name: "保存", exact: true }).click();
       await page.waitForSelector("main.home .home-ask");
       await page.waitForSelector("main.home .hs-starters");
       expect(await page.locator(".home-setup").count()).toBe(0);
       expect(await page.locator(".hs-tiles").count()).toBe(0);
-      expect(await page.locator(".home-sug").count()).toBe(0);
       expect(await page.locator(".push-prompt").count()).toBe(0);
 
       // 3. 在首页发第一句话 → 进对话 → 收到回复后通知弹窗才出现，且不遮挡页面标题
@@ -329,7 +327,7 @@ describe("全新安装首次配模型端到端", () => {
 
       await page.locator(".chead.mobile .chead-btn.left").click();
       await page.locator(".mtab", { hasText: "首页" }).click();
-      await page.waitForSelector("main.ph .ph-say");
+      await page.waitForSelector(".ph-dock .ph-say");
       expect(await page.locator("main.ph .hs-tiles").count()).toBe(1);
       expect(await page.locator(".ph-quiet").count()).toBe(0);
       expect(await page.locator(".push-prompt").count()).toBe(0);

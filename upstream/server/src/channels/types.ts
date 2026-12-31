@@ -92,6 +92,10 @@ export interface ChannelCapabilities {
   silent?: boolean;
   /** 能注册原生命令菜单 */
   commandsMenu?: boolean;
+  /** 用户在平台上发命令时，名字前面要加的字：平台自己占了 /status 这类名字 */
+  commandPrefix?: string;
+  /** 用户说过话以后多少小时内才发得到；没写就是没有 */
+  replyHours?: number;
 }
 
 export interface ChannelSpan {
@@ -203,6 +207,13 @@ export interface ChannelWebhookResponse {
   body?: string;
 }
 
+export interface ChannelForm {
+  title: string;
+  /** 提交按钮上的字 */
+  submit: string;
+  fields: CardFieldNode[];
+}
+
 export interface ChannelLineContext {
   id: string;
   config: Record<string, string>; // 非敏感项
@@ -210,7 +221,11 @@ export interface ChannelLineContext {
   state: Record<string, unknown>; // 平台自己要记的（如收到哪一条了），saveState 后下次启动还在
   /** 外面能访问到 Hob 时才有 */
   webhookUrl?: string;
+  /** 平台发图要给网址、自己来下载时用：这一个文件的短期地址，十分钟后失效。外面访问不到 Hob 时返回 undefined */
+  hostFile?(file: ChannelFile): string | undefined;
   saveState(patch: Record<string, unknown>): void;
+  /** fields.dialog 的平台：按下按钮后弹窗里填什么。按卡片现在的样子现算，重启以后、填过一半的都对；不用弹窗的按钮返回 undefined */
+  form(messageId: string, token: string): ChannelForm | undefined;
   inbound(event: ChannelInbound): void;
   status(status: ChannelStatus): void;
 }

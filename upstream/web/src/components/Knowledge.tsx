@@ -15,7 +15,7 @@ import { readStoredKnowledgeView, storeKnowledgeView, type KnowledgeView } from 
 import { canUseOwnKeys } from "../account.ts";
 import {
   closeKnowledge, createKnowledgeCollection, deleteKnowledgeCollection, deleteKnowledgeEntry,
-  fileUrl, jumpToItem, loadKnowledge, openFilePreview, openJob, patchKnowledgeEntry,
+  fileUrl, jumpToItem, jumpToJob, loadKnowledge, openFilePreview, patchKnowledgeEntry,
   photoUrl, renameKnowledgeCollection, setKnowledgeFilter, uploadKnowledge, useApp, type State,
   patchAssistant, reindexKnowledge, openSettings, setSection, setNotice,
   getState,
@@ -310,7 +310,7 @@ export function EntryRow({ entry, collections, assistants, selected, category, v
   const sourceButton = source && (source.itemId || source.jobId) ? (
     <button type="button" className="knowledge-source" onClick={() => {
       if (source.itemId) void jumpToItem(source.assistantId, source.itemId);
-      else if (source.jobId) { closeKnowledge(); openJob(source.jobId); }
+      else if (source.jobId) void jumpToJob(source.jobId);
     }}>{t("出处")}</button>
   ) : null;
   const dotsButton = (

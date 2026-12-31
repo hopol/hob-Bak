@@ -4,6 +4,7 @@ import { staff } from "../../shared/service.ts";
 import { containsSensitiveFragment, redactSensitiveText } from "../../shared/redact.ts";
 import type { ProviderOAuthErrorCode } from "../../shared/types.ts";
 import { admin } from "./quota.ts";
+import { isContextOverflow, isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 
 /** 左栏头像下的小字：去掉多余空白，超过 max 个字符按 Unicode 码点截断（不劈开代理对，不补省略号）。 */
 export function clampDuty(value: string, max = 8): string {
@@ -218,6 +219,17 @@ export function plainError(message: string, code = ""): Error {
 /** 是不是 plainError 写的那句 */
 export const isPlainError = (message: string | undefined): boolean => ownWords.has(message ?? "");
 
+/** 引擎或用户的名单认为值得重试。Hob 自己的提示、上下文超长和用户停止不归名单管。 */
+export function isRetryableModelError(message: AssistantMessage, extraErrors: readonly string[] = []): boolean {
+  if (message.stopReason === "aborted" || isPlainError(message.errorMessage) || isContextOverflow(message)) return false;
+  if (isRetryableAssistantError(message)) return true;
+  const text = (message.errorMessage ?? "").toLowerCase();
+  // 纯数字当错误码，只认独立出现的；其余按原样包含
+  return extraErrors.some((entry) => /^\d+$/.test(entry)
+    ? new RegExp(`(?<![a-z0-9])${entry}(?![a-z0-9])`).test(text)
+    : text.includes(entry.toLowerCase()));
+}
+
 /**
  * 统一的模型/传输层错误脱敏与受控摘要：
  * - 401/403 一律丢弃上游响应体，防止上游回显请求头或 API Key；
@@ -384,12 +396,43 @@ export function modelCallFailureText(raw: string | undefined, modelName?: string
       ? t("{model} 登录凭据已过期且尝试刷新失败，请先在本机 pi 重新登录，再到「设置 → 服务商 → 从本机导入」重新导入。", { model: name })
       : t("登录凭据已过期且尝试刷新失败，请先在本机 pi 重新登录，再到「设置 → 服务商 → 从本机导入」重新导入。");
   }
+  // 过一会儿自己会好的（断流、超时、限流、上游出错），原因用户帮不上忙；Key 不对、请求有误这些才写出来
+  if (raw && !/^4(?!08|29)/.test(extractHttpStatus(raw) ?? "") && isRetryableAssistantError({ stopReason: "error", errorMessage: raw } as AssistantMessage)) return modelUnavailable();
   const error = briefModelError(raw);
   const detail = name
     ? t("{model} 调用失败（{error}）", { model: name, error })
     : t("模型调用失败（{error}）", { error });
   return forReply ? t("未能回复：{detail}。可重新发送。", { detail }) : detail;
 }
+
+export function retryActivityLabel(reason: string | undefined, delayMs: number, attempt: number): string {
+  const status = reason?.match(/\b(401|403|429|500|502|503|504|520|524|525)\b/)?.[1];
+  const shortReason = status ? t("模型服务返回 {status}", { status }) : (reason ?? "模型服务出错").split(/\r?\n|。(?=\S)/, 1)[0];
+  if (delayMs >= 60_000) {
+    return t("{n} 分钟后重试（第 {attempt} 次）· {reason}", { n: Math.max(1, Math.round(delayMs / 60_000)), attempt, reason: shortReason });
+  }
+  return t("{n} 秒后重试（第 {attempt} 次）· {reason}", { n: Math.max(1, Math.round(delayMs / 1000)), attempt, reason: shortReason });
+}
+
+function retryWaitText(waitedMs: number): string {
+  const seconds = Math.max(0, Math.round(waitedMs / 1000));
+  return seconds >= 60 ? t("{n} 分钟", { n: Math.round(seconds / 60) }) : t("{n} 秒", { n: seconds });
+}
+
+/** 模型那边一时用不了、重试也没用时给用户看的那一句。真正的原因在日志和给助手的记录里。 */
+export const modelUnavailable = (): string => t("模型暂不可用，请稍后再试。");
+
+/** 只给助手看的事实记录，不复用用户提示里的措辞。 */
+export function retryFailureModelNote(raw: string | undefined, modelName: string | undefined, attempts: number, waitedMs: number, transient: boolean): string {
+  return [
+    `模型：${modelName?.trim() || "未知"}`,
+    `错误：${raw?.trim() || "模型服务出错"}`,
+    `请求次数：${attempts}`,
+    `累计等待：${retryWaitText(waitedMs)}`,
+    `判断：${transient ? "临时性的服务或网络错误" : "需要有人处理的错误（例如更换密钥、检查额度或修正请求参数）"}`,
+  ].join("；");
+}
+
 
 export type OverflowCompactionReason =
   | "timeout"

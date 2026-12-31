@@ -13,6 +13,7 @@ import { readTodos, sessionTodos } from "../todos.ts";
 import { short } from "./card-chat.ts";
 import type { ChannelLive, ChannelManager } from "./manager.ts";
 import { closeTopic, delegationNode, groupIdOf, handoverNode, nodeJobs, nodePath, nodeState, placeOf, runningIds, stopNode, type TopicNode } from "./nodes.ts";
+import { commandText } from "./commands.ts";
 import type { ChannelBlock, ChannelButton } from "./types.ts";
 
 const JOB_STATUS: Record<JobStatus, () => string> = {
@@ -48,7 +49,7 @@ const took = (from: string, now: number, ended?: number): string =>
 function jobFacts(store: HobRuntime["store"], job: Job, now: number): string {
   const { reads, commands, edits } = job.stats, steps = reads + commands + edits;
   return facts(
-    waitingText(job, (id) => store.job(id)?.title) ?? JOB_STATUS[job.status](),
+    waitingText(job, (id) => store.job(id)?.title) ?? (job.agent && job.status === "waiting" ? t("等待批准") : JOB_STATUS[job.status]()),
     job.status === "running" ? took(job.startedAt ?? job.createdAt, now) : !active(job) && job.durationMs !== undefined && took("", now, job.durationMs),
     steps > 0 && t("{n} 次操作", { n: steps }),
   );
@@ -190,7 +191,7 @@ export function progressOf(channels: ChannelManager, { caps, line }: ChannelLive
   // 之后改不了：开始时说一声，结果由助手来说
   if (!found || (!live && found.going === false && !found.fixed)) return undefined;
   const { title, fixed = [], going, open, buttons = [] } = found, canPress = live && caps.buttons;
-  const rows = [...fixed, ...(live ? found.rows : going ? [t("已开始。发送 /tasks 可查看进度或停止任务。")] : []), !canPress && buttons.some(({ action }) => action === "go") && t("发送 /topics 可切换话题。")];
+  const rows = [...fixed, ...(live ? found.rows : going ? [commandText(t("已开始。发送 /tasks 可查看进度或停止任务。"), caps)] : []), !canPress && buttons.some(({ action }) => action === "go") && commandText(t("发送 /topics 可切换话题。"), caps)];
   return {
     blocks: [{ type: "text", spans: [{ text: title, bold: true }, ...rows.flatMap((row) => (row ? [{ text: `\n${row}` }] : []))] }],
     buttons: [

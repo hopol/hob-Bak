@@ -34,7 +34,7 @@ function write(home: string, entries: LoginAutoEntry[]): void {
 
 export function saveLoginAuto(home: string, entry: Omit<LoginAutoEntry, "at">): LoginAutoEntry {
   const next = { ...entry, at: new Date().toISOString() };
-  const entries = readLoginAuto(home).filter((item) => !(item.provider === entry.provider && item.itemId === entry.itemId && item.host === entry.host && item.username === entry.username));
+  const entries = readLoginAuto(home).filter((item) => !(item.provider === entry.provider && item.itemId === entry.itemId && item.host === entry.host && item.username === entry.username && item.assistantId === entry.assistantId));
   entries.push(next);
   write(home, entries);
   return next;

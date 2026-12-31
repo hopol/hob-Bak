@@ -147,7 +147,7 @@ describe("命令面板本地过滤与分组", () => {
     expect(mocks.openAssistantTopic).toHaveBeenCalledWith("book", "tp-1", true);
 
     items.find((i) => i.id === "j:j-1")!.run();
-    expect(mocks.jumpToJob).toHaveBeenCalledWith("hob", "j-1");
+    expect(mocks.jumpToJob).toHaveBeenCalledWith("j-1");
 
     items.find((i) => i.id === "r:r-1")!.run();
     expect(mocks.openRoutine).toHaveBeenCalledWith("r-1");

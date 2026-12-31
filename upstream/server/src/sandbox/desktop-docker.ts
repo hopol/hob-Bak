@@ -20,6 +20,14 @@ const GATE = "/run/hob-gate";
 const START_MS = 60_000;
 /** 停的时候给里面多久收尾：浏览器要把登录状态写回盘上 */
 const STOP_S = 15;
+const DESKTOP_VERSION = /^\d+\.\d+\.\d+$/;
+const DESKTOP_IMAGE_PREFIX = "ghcr.io/hob-bot/hob-desktop:";
+
+/** 决定这次开哪个镜像：部署时写死了 HOB_DESKTOP_IMAGE 就不看请求版本；否则只认 x.y.z */
+export function desktopImage(fallback: string, fixed: boolean, version?: string): string {
+  if (fixed || typeof version !== "string" || !DESKTOP_VERSION.test(version)) return fallback;
+  return `${DESKTOP_IMAGE_PREFIX}${version}`;
+}
 
 export interface DesktopLimits { memoryMb: number; cpus: number; pids: number }
 
@@ -118,22 +126,25 @@ interface DesktopHealth { screens?: { running?: boolean }[] }
 /** 开着几块屏幕；关掉的也在清单里，不算 */
 export const openScreens = ({ screens = [] }: DesktopHealth): number => screens.filter(({ running }) => running).length;
 
-export function desktopRuntime(host: DockerHost, { image, runDir, limits, timezone, lang, urls, runtime }: { image: string; runDir: string; limits: DesktopLimits; timezone: string; lang?: string; urls: string[]; /** Docker 的运行时名字，不写用默认的 */ runtime?: string }): DesktopRuntime & { /** 不是普通容器 */ strong: boolean; /** 用 Hob 自己的镜像开一个试试规则，不行就抛出原因 */ check: () => Promise<void> } {
+export function desktopRuntime(host: DockerHost, { image, fixedImage = false, runDir, limits, timezone, lang, urls, runtime }: { image: string; /** 部署时写死了 HOB_DESKTOP_IMAGE，不按请求里的版本换镜像 */ fixedImage?: boolean; runDir: string; limits: DesktopLimits; timezone: string; lang?: string; urls: string[]; /** Docker 的运行时名字，不写用默认的 */ runtime?: string }): DesktopRuntime & { /** 不是普通容器 */ strong: boolean; /** 用 Hob 自己的镜像开一个试试规则，不行就抛出原因 */ check: () => Promise<void> } {
   // 沙箱服务自己接着的那张网：上面只有它和各人的桌面，没有数据库和 Hob
   const network = host.networks[0], strong = Boolean(runtime) && runtime !== "runc";
   // Docker 的 127.0.0.11 在 gVisor 里用不了，域名一律问沙箱服务
   const dns = strong || FAKE_DNS ? host.address : undefined;
   const oci = runtime ? { Runtime: runtime } : {};
   const dataDir = (home: string) => host.onHost(join(home, DESKTOP_DIR));
-  let pulling: Promise<void> | undefined, failed: Error | undefined;
+  const imageOf = (version?: string) => desktopImage(image, fixedImage, version);
+  // 同一台机器跑两个版本的 Hob 时会同时用到两个镜像，下载中和失败状态各记各的
+  const pulling = new Map<string, Promise<void>>();
+  const failed = new Map<string, Error>();
 
-  const pull = async () => {
-    console.log(`开始下载云桌面镜像 ${image}`);
+  const pull = async (target: string) => {
+    console.log(`开始下载云桌面镜像 ${target}`);
     // 进度一行一个 JSON；中途失败也回 200，原因写在最后几行里
-    const said = await dockerText("POST", `/images/create?fromImage=${encodeURIComponent(image)}`);
+    const said = await dockerText("POST", `/images/create?fromImage=${encodeURIComponent(target)}`);
     const wrong = /"error":"([^"]+)"/.exec(said)?.[1];
     if (wrong) throw new Error(wrong);
-    console.log("云桌面镜像下好了");
+    console.log(`云桌面镜像下好了 ${target}`);
   };
 
   /** 给一个刚起来、还没跑用户程序的容器装规则，回它的地址 */
@@ -179,21 +190,32 @@ export function desktopRuntime(host: DockerHost, { image, runDir, limits, timezo
       } finally { await docker("DELETE", `/containers/${id}?force=1&v=1`); }
     },
 
-    async prepare() {
-      if (pulling) return false;
-      if (await docker("GET", `/images/${image}/json`).then(() => true, () => false)) return true;
-      if (failed) { const error = failed; failed = undefined; throw error; }
-      pulling = pull().catch((error: unknown) => { failed = new Error(`云桌面镜像下载失败：${error instanceof Error ? error.message : String(error)}`); console.error(failed.message); }).finally(() => { pulling = undefined; });
+    async prepare(version) {
+      const target = imageOf(version);
+      if (pulling.has(target)) return false;
+      if (await docker("GET", `/images/${target}/json`).then(() => true, () => false)) return true;
+      if (pulling.has(target)) return false;
+      const error = failed.get(target);
+      if (error) { failed.delete(target); throw error; }
+      const job = pull(target)
+        .catch((err: unknown) => {
+          const wrapped = new Error(`云桌面镜像下载失败：${err instanceof Error ? err.message : String(err)}`);
+          failed.set(target, wrapped);
+          console.error(wrapped.message);
+        })
+        .finally(() => { pulling.delete(target); });
+      pulling.set(target, job);
       return false;
     },
 
-    async start(home, { token, ...own }) {
+    async start(home, { token, version, ...own }) {
+      const target = imageOf(version);
       const gate = join(runDir, "desktops", createHash("sha256").update(home).digest("hex").slice(0, 16));
       rmSync(gate, { recursive: true, force: true });
       mkdirSync(gate, { recursive: true, mode: 0o755 });
       if (strong) writeFileSync(join(gate, "resolv.conf"), `nameserver ${host.address}\n`, { mode: 0o644 });
       const { Id: id } = await docker("POST", "/containers/create", {
-        Image: image,
+        Image: target,
         Hostname: "desktop",
         // 镜像的入口照用，只是先等规则装好
         Entrypoint: ["/bin/sh", "-c", `until [ -e ${GATE}/ready ]; do /bin/sleep 0.05; done; exec /usr/bin/tini -- /app/entrypoint.sh /usr/local/bin/node /app/desktopd/server.mjs`],

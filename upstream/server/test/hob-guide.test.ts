@@ -4,7 +4,6 @@ import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import {
   BACKGROUND_MODEL_CATEGORIES,
-  BACKGROUND_MODEL_FALLBACK,
   BACKGROUND_MODEL_LABELS,
 } from "../../shared/background.ts";
 import { PLUGIN_HOOK_EVENTS, PLUGIN_HOOK_FIELDS } from "../../shared/plugin-hooks.ts";
@@ -18,13 +17,17 @@ import { READ_TOOL_OUTPUT_TOOL_NAME } from "../src/compaction/index.ts";
 import { DesktopToolSession } from "../src/desktop-tools.ts";
 import { searchTools } from "../src/search.ts";
 import { hobBuiltinSkillFile, hobBuiltinSkillsDir, visibleSkills } from "../src/skills.ts";
-import { makeHob } from "./helpers.ts";
+import { installPluginZip } from "../src/avatar-series-plugin.ts";
+import { pluginToolsForAssistant } from "../src/plugin-host.ts";
+import { appScriptTools } from "../src/apps-tools.ts";
+import { buildZip } from "../src/zip.ts";
+import { makeHob, waitFor } from "./helpers.ts";
 
 const GUIDE_DIR = join(hobBuiltinSkillsDir(), "hob-guide");
 const REFERENCES_DIR = join(GUIDE_DIR, "references");
 
 /** 文档中以反引号出现的非工具名下划线标识符（如工具参数名 prop_art）。 */
-const KNOWN_NON_TOOL_TOKENS = new Set(["prop_art"]);
+const KNOWN_NON_TOOL_TOKENS = new Set(["prop_art", "proxy_secret", "messaging_postbacks", "group_add"]);
 
 const REQUIRED_SECTIONS = ["## 是什么", "## 在哪", "## 怎么用", "## 助手能代办什么", "## 常见情况"];
 
@@ -203,6 +206,8 @@ describe("自带技能 hob-guide", () => {
       hob.runtime.plugins.credentialRolesForPlugin = () => ["list", "secret", "save"];
       hob.runtime.plugins.supportsPasskeys = () => true;
       hob.runtime.settings.setImage(hob.runtime.settings.get().revision, { source: "openai", baseUrl: "http://127.0.0.1:8080/v1", model: "gpt-image-1" });
+      // 有已配对、未停用的线路时才有 send_to_channel
+      hob.runtime.channels.store.saveLine({ id: "ln-guide", platform: "telegram", config: {}, secrets: { token: "t" }, owner: { userId: "u1", chatId: "c1" }, createdAt: "2026-12-01T00:00:00Z" });
 
       const desktopSession = new DesktopToolSession(hob.runtime, "hob");
       const realTools = new Set<string>([
@@ -217,6 +222,7 @@ describe("自带技能 hob-guide", () => {
         ...searchTools(hob.home, () => [{ name: "searxng", enabled: true, baseUrl: "http://127.0.0.1:8888" }]).map((t) => t.name),
         ...STATIC_KIOKU_TOOLS.map((t) => t.name),
         READ_TOOL_OUTPUT_TOOL_NAME,
+        ...(await appScriptTools(hob.runtime, { id: "demo", assistantId: "hob", dir: hob.home } as never)).map((t) => t.name),
       ]);
       await desktopSession.dispose();
 
@@ -291,14 +297,6 @@ describe("自带技能 hob-guide", () => {
     expect(listedKeys.map((item) => item.key)).toEqual([...BACKGROUND_MODEL_CATEGORIES]);
     for (const item of listedKeys) {
       expect(item.label).toBe(BACKGROUND_MODEL_LABELS[item.key as keyof typeof BACKGROUND_MODEL_LABELS]);
-      const fallbackRole = BACKGROUND_MODEL_FALLBACK[item.key as keyof typeof BACKGROUND_MODEL_FALLBACK];
-      expect(item.body).toContain(
-        fallbackRole === "work"
-          ? "跟随任务执行模型"
-          : fallbackRole === "session"
-            ? "跟随当前会话模型"
-            : "对话模型",
-      );
     }
   });
 
@@ -309,8 +307,22 @@ describe("自带技能 hob-guide", () => {
     expect(/^## (\d+\.\d+(?:\.\d+)?)$/m.exec(text)?.[1]).toBe(version);
   });
 
-  it("plugin-hooks.md 里的时机和清单字段与代码一致", () => {
-    const text = readFileSync(join(REFERENCES_DIR, "plugin-hooks.md"), "utf8");
+  it("「写插件」附的例子照着打包就能装上、连得上；钩子的时机和清单字段与代码一致", async () => {
+    const dir = join(hobBuiltinSkillsDir(), "hob-plugins"), example = join(dir, "example");
+    const hob = makeHob({}, { memory: "off" }), { plugins } = hob.runtime;
+    try {
+      installPluginZip(plugins.store, buildZip(readdirSync(example).map((name) => ({ name, data: readFileSync(join(example, name)) }))));
+      await plugins.start();
+      expect(plugins.states("my-weather")[0]).toMatchObject({ status: "pending_config", missing: ["API_KEY"] });
+      plugins.store.saveConfig("my-weather", { API_KEY: "test" });
+      await plugins.reload("my-weather");
+      await waitFor(() => plugins.states("my-weather")[0]?.status === "connected");
+      expect(pluginToolsForAssistant(plugins, "hob").map(({ name }) => name)).toEqual(["my-weather_current"]);
+    } finally {
+      await plugins.close();
+      hob.close();
+    }
+    const text = readFileSync(join(dir, "references/hooks.md"), "utf8");
     const rows = (heading: string) => [...text.split(`### ${heading}`)[1]!.split("\n### ")[0]!.matchAll(/^\| (`[^|]+) \|/gm)].flatMap((row) => [...row[1]!.matchAll(/`([^`]+)`/g)].map((name) => name[1]!));
     expect(rows("时机")).toEqual([...PLUGIN_HOOK_EVENTS]);
     expect(rows("清单").sort()).toEqual([...PLUGIN_HOOK_FIELDS].sort());
@@ -326,7 +338,7 @@ describe("自带技能 hob-guide", () => {
     expect(processLine).not.toContain("想得比较久");
     // 进度条和压缩提示照代码里的字写
     expect(processLine).toContain("已用 N% 上下文");
-    expect(processLine).toContain("正在压缩上下文…");
+    expect(processLine).toContain("正在整理前面的对话…");
     expect(readFileSync(join(REFERENCES_DIR, "assistants.md"), "utf8")).not.toContain("正在整理对话…");
   });
 });

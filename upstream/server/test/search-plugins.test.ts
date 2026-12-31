@@ -5,7 +5,7 @@ import { buildRouterTools } from "../src/router-tools.ts";
 import { buildSystemPrompt, buildWorkerPrompt } from "../src/prompt.ts";
 import { call, makeHob, seedPluginSource, text } from "./helpers.ts";
 
-const sentence = "你能用的工具之外，Hob 还有插件市场，装上插件就能连 GitHub、邮箱这类外部服务。用户问你能不能连某个服务，或者要做一件你手上的工具做不到的事，先用 search_plugins 查一下再回答：有合适的插件，告诉用户它叫什么、怎么装；市场里也没有，再说做不到。";
+const sentence = "你能用的工具之外，Hob 还有插件市场，装上插件就能连 GitHub、邮箱这类外部服务。用户问你能不能连某个服务，或者要做一件你手上的工具做不到的事，先用 search_plugins 查一下再回答：有合适的插件，告诉用户它叫什么、怎么装；市场里也没有，就看能不能用浏览器、命令或者自己写的程序把它办成。";
 
 describe("search_plugins", () => {
   it("查询官方市场、自定义插件及其助手范围和连接状态", async () => {

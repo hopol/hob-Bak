@@ -1,5 +1,5 @@
-commit=cc6e6317ae665be4d2ad02380ccc33716764b9a9
-timestamp=2026-12-26T08:23:42Z
+commit=25f63fcf9e3083ce2b63399c9474375c1bb52835
+timestamp=2026-12-31T09:05:26Z
 upstream_url=https://github.com/FFatTiger/hob
 upstream_branch=main
-version=2.0.0
+version=2.0.11

@@ -4,13 +4,13 @@ description: 用 browser 工具操作云桌面里的网页之前读：命令怎�
 metadata:
   title: 浏览器操作
   requires: exec
-  checked: 2026-12-25 17:23
-  sources: node_modules/playwright-core/lib/tools/skills/playwright-cli/SKILL.md server/src/playwright-cli.ts server/src/browser-tool.ts
+  checked: 2026-12-31 09:45
+  sources: node_modules/playwright-core/lib/tools/skills/playwright-cli/SKILL.md server/src/playwright-cli.ts server/src/browser-tool.ts server/src/local-desktop.ts
 ---
 
 # 用 browser 工具操作网页
 
-`browser` 接着云桌面里你当前屏幕的浏览器；屏幕休眠时会自动唤醒，已有标签页和登录态保留。网页总是在云桌面打开，和你的命令在哪里执行没有关系。
+`browser` 接着云桌面里你当前屏幕的浏览器；屏幕休眠时会自动唤醒，标签页和登录态保留，网页重新加载。后台标签页闲置 10 分钟会释放内存：画面上还在，`tab-list` 里没有，要用时按网址重新打开。网页总是在云桌面打开，和你的命令在哪里执行没有关系。
 
 - `command` 写要执行的命令，语法和 `playwright-cli` 一样，只是不带这个词。一行一条，按顺序执行，有一条失败就停下。这里不是 shell，没有管道、重定向和变量。
 - `code` 写 Playwright 脚本，原样执行，不用处理引号，相当于 `run-code`。和 `command` 二选一。
@@ -27,6 +27,13 @@ async page => {
   await page.getByRef('e15').click();
   return { submitted: true };
 }
+```
+
+刚打开或刚跳转的页面，头几秒常常是过渡画面：还在加载、还在跳转、还在做检查，后面才是要用的内容。快照里只有「请稍候」这一类文字时，等一会儿再看，十几秒里多半会自己往前走：
+
+```
+run-code "async page => { await page.waitForTimeout(8000); }"
+snapshot
 ```
 
 页面改变后，重新 snapshot 再规划下一轮。ref 属于它出现的那张快照；如果页面导航、列表刷新或操作报 ref 找不到，先重新 snapshot，再从新的 ref 继续。不要用猜出来的选择器反复尝试，因为这会把一次明确的失败变成长时间等待。
@@ -100,7 +107,7 @@ close
 
 - `upload` 的文件在哪里都行，照路径取来直接交给网页，一次合计不能超过 50 MB。
 - `--filename=` 写的截图、快照放到你写的位置。没写 `--filename` 的，放在 Hob 这边的 `.playwright-cli/` 里，结果里有路径，用 `read` 看。
-- 网页下载的文件在云桌面当前屏幕的 `downloads/` 里，用 `copy_files` 复制到要用的地方。还没下完的文件名以 `.crdownload` 结尾，等它变成正式的名字再取。脚本里收不到 `download` 事件，点完直接去那里看。
+- 网页下载的文件在云桌面当前屏幕的 `downloads/` 里，用 `copy_files` 复制到要用的地方；用的是本机浏览器时，系统提示词里写着这个目录，它和你的命令在同一台电脑上，直接用。还没下完的文件名以 `.crdownload` 结尾，等它变成正式的名字再取。脚本里收不到 `download` 事件，点完直接去那里看。
 
 ## ref 和脚本
 

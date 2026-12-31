@@ -5,7 +5,8 @@ import { createServer, type AddressInfo } from "node:net";
 import { join, posix } from "node:path";
 import { parseComputerPlace, type ComputerPlace } from "../../shared/computers.ts";
 import { t } from "../../shared/i18n.ts";
-import { DEFAULT_APP_ICON, appIconTint, isAppIconPreset, isAppIconTint } from "../../shared/app-icons.ts";
+import { getMimeType } from "hono/utils/mime";
+import { APP_ICON_PRESETS, APP_ICON_TINTS, DEFAULT_APP_ICON, appIconTint, isAppIconPreset, isAppIconTint } from "../../shared/app-icons.ts";
 import type { AppAccess, AppConfigUpdateRequest, AppConfigUpdateResponse, AppConfigView, AppIcon, AppIconChoice, AppLogLine, AppPublishedRef, AppSourceRef, AppStats, AppStatus, AppSummary, AppsMode, AppsSettings, Approval, ApprovalOption, Iso, Place } from "../../shared/types.ts";
 import {
   AppMissingConfigError,
@@ -81,6 +82,8 @@ export interface AppRecord {
   itemId?: string;
   /** Hob 重启后要不要自动拉起来。旧记录没写时读成 true；为假的在 Hob 重启后是「已停止」 */
   autostart: boolean;
+  /** 设成常用的时间；没设过时没有 */
+  pinnedAt?: Iso;
   /** 用户或助手设过的图标；没设过时用应用自带的（见 app-icon.ts），再没有就是通用的「应用」预设 */
   icon?: AppIconChoice;
   /** 从市场安装时的来源与版本信息 */
@@ -96,6 +99,7 @@ export interface AppRecord {
 
 interface Proc {
   child?: SandboxChild;
+  startedAt?: number;
   /** 本机的端口，网页从这里转过去 */
   port?: number;
   /** 程序自己监听的端口；在用户的电脑上时和 port 不是同一个 */
@@ -300,6 +304,7 @@ export class AppHost {
     const resolveSourceName = (sourceId: string, saved?: string) => {
       if (sourceId === "official") return "Hob 官方";
       if (sourceId === "local") return t("本地安装");
+      if (sourceId === "builtin") return t("Hob 自带");
       return sources?.find((s) => s.id === sourceId)?.name ?? (saved && saved !== "Hob 官方" ? saved : sourceId);
     };
     const source = rec.source ? { ...rec.source, sourceName: resolveSourceName(rec.source.sourceId, rec.source.sourceName) } : undefined;
@@ -308,12 +313,13 @@ export class AppHost {
     return {
       id: rec.id,
       name: rec.name,
-      summary: rec.summary,
+      summary: rec.source?.sourceId === "builtin" ? t(rec.summary) : rec.summary,
       assistantId: rec.assistantId,
       status: rec.status,
       since: rec.since,
       ...(rec.place?.groupId || rec.place?.topicId ? { place: rec.place } : {}),
       autostart: rec.autostart,
+      ...(rec.pinnedAt ? { pinnedAt: rec.pinnedAt } : {}),
       icon: this.iconOf(rec),
       ...(rec.web ? { web: { access: rec.access } } : {}),
       ...(rec.itemId ? { itemId: rec.itemId } : {}),
@@ -540,6 +546,13 @@ export class AppHost {
     this.save(rec);
   }
 
+  /** 设成常用、取消常用。已经是常用的再设一次不改先后。 */
+  setPinned(rec: AppRecord, on: boolean): void {
+    if (on) rec.pinnedAt ??= new Date().toISOString();
+    else delete rec.pinnedAt;
+    this.save(rec);
+  }
+
   /**
    * 图标图片在磁盘上的位置：设过的图片（用户上传的，或者助手给的应用目录里的那张）优先，
    * 其次是带网页的应用自己带的（index.html、manifest、根目录的 favicon）。有后端的不去找它运行时的页面。
@@ -570,6 +583,18 @@ export class AppHost {
       catch { /* 刚好被删了：退回预设 */ }
     }
     return { kind: "preset", name: DEFAULT_APP_ICON, color: appIconTint(rec.id) };
+  }
+
+  /** 图标做成 data 地址，给别的应用看（见 apps-tools 的 list_apps）：应用的页面和 Hob 不在同一个地址上，不能指望它带着登录来取。 */
+  iconData(rec: AppRecord): string {
+    const file = this.iconFile(rec);
+    if (file) {
+      try { return `data:${getMimeType(file) ?? "application/octet-stream"};base64,${readInside(this.runtime.home, file).toString("base64")}`; }
+      catch { /* 刚好被删了：退回预设 */ }
+    }
+    const { name, color } = rec.icon?.kind === "preset" ? rec.icon : { name: DEFAULT_APP_ICON, color: appIconTint(rec.id) };
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" fill="${APP_ICON_TINTS[color].hex}"/><g transform="translate(12 12)" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${APP_ICON_PRESETS[isAppIconPreset(name) ? name : DEFAULT_APP_ICON].paths}</g></svg>`;
+    return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
   }
 
   /** 换图标：choice 为空是用默认（应用自带的图标，再没有就通用的「应用」预设）。换走的或没在用的上传图删掉。 */
@@ -709,7 +734,8 @@ export class AppHost {
         this.stop(rec);
         return;
       }
-      if (rec.command) await this.spawn(rec);
+      // 电脑连上时会接连来几次变化：等配置文件的这一会儿，前一次可能已经起好了，再起就多出一个没人管的进程
+      if (rec.command && !this.alive(rec.id)) await this.spawn(rec);
     } catch (error) {
       // 起到一半电脑断开了，或者这时候又被停了：不是它起不来
       if (!rec.running || this.away(rec)) return;
@@ -754,6 +780,12 @@ export class AppHost {
     if (!text) { rmSync(to, { recursive: true, force: true }); return; }
     mkdirSync(to, { recursive: true });
     writeFileSync(join(to, "app.json"), text);
+  }
+
+  /** 刚起来、可能还没开始监听：这时连不上不算没有响应。 */
+  starting(id: string): boolean {
+    const { child, startedAt = 0 } = this.proc(id);
+    return Boolean(child) && child!.exitCode === null && child!.signalCode === null && Date.now() - startedAt < this.timing.readyMs;
   }
 
   /** 等网页起来：任何 HTTP 响应都算；进程先退出就直接返回 false。 */
@@ -813,7 +845,7 @@ export class AppHost {
     const ready = await (place ? this.launchThere(rec, place, credential.token) : this.launchHere(rec, credential.token)).catch((error: unknown) => { credential.revoke(); throw error; });
     if (proc.turn !== turn) { credential.revoke(); ready.close(); return undefined; }
     proc.unforward?.();
-    Object.assign(proc, { revoke: credential.revoke, unforward: ready.close, port: ready.port, listens: ready.listens });
+    Object.assign(proc, { revoke: credential.revoke, unforward: ready.close, port: ready.port, listens: ready.listens, startedAt: Date.now() });
     const redactLine = (text: string) => redactSecrets(text, ready.secrets);
     const child = proc.child = ready.start();
     pipeLines(child.stdout, (text) => this.push(proc, redactLine(text), false));

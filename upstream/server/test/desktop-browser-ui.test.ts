@@ -5,12 +5,13 @@ import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { chromium } from "playwright-core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLocale } from "../../shared/i18n.ts";
 import "../src/i18n/en/index.ts";
 import type { Approval, FillLoginCandidate } from "../../shared/types.ts";
 import { answerApproval } from "../src/actions.ts";
-import { DesktopToolSession } from "../src/desktop-tools.ts";
+import { DesktopToolSession, openDesktopBrowserScreen } from "../src/desktop-tools.ts";
 import { makeHob } from "./helpers.ts";
 import { writeSecret } from "../src/secrets.ts";
 import {
@@ -877,5 +878,218 @@ describe("desktop-browser-ui CDP parsing, monitor, and approvals", () => {
     expect(policy.DownloadBubbleEnabled).toBeUndefined();
     expect(policy.GenAiDefaultSettings).toBeUndefined();
     expect(policy.PrivacySandboxPromptEnabled).toBeUndefined();
+  });
+
+  it("lets go of the browser before handing off and keeps going when the page moves on by itself", async () => {
+    let asked = 0, movesOn = true;
+    const server = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }).end("{}"); });
+    const wss = new WebSocketServer({ server, path: "/cdp/hob" });
+    wss.on("connection", (socket) => socket.on("message", (data) => {
+      const { id, method } = JSON.parse(String(data));
+      expect(method).toBe("Target.getTargets");
+      const passed = movesOn && ++asked > 2;
+      socket.send(JSON.stringify({ id, result: { targetInfos: [
+        { targetId: "a", type: "page", title: passed ? "我的收藏" : "请稍候", url: "https://site.example/" },
+        { targetId: "b", type: "page", title: "日历", url: "https://calendar.example/" },
+        { targetId: "w", type: "service_worker", title: String(asked), url: "https://site.example/sw.js" },
+      ] } }));
+    }));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const hob = makeHob();
+    setBrowserUiTestHooks({ handoffWaitMs: 400 });
+    try {
+      hob.runtime.settings.setDesktop(hob.runtime.settings.get().revision, { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, enabled: true });
+      writeSecret(hob.home, "desktop:token", "cloud-token");
+      const moved = await prepareDesktopBrowserUi(hob.runtime, "hob", "hob", { action: "handoff", task: "点一下继续" });
+      expect(moved).toMatchObject({ kind: "message", text: expect.stringContaining("「我的收藏」https://site.example/") });
+      expect((moved as { text: string }).text).not.toContain("日历");
+      // 刚说过一次，助手看过还是要交，就直接出卡
+      expect((await prepareDesktopBrowserUi(hob.runtime, "hob", "hob", { action: "handoff", task: "点一下继续" })).kind).toBe("approval");
+    } finally { hob.close(); }
+
+    movesOn = false;
+    const still = makeHob();
+    try {
+      still.runtime.settings.setDesktop(still.runtime.settings.get().revision, { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, enabled: true });
+      writeSecret(still.home, "desktop:token", "cloud-token");
+      expect((await prepareDesktopBrowserUi(still.runtime, "hob", "hob", { action: "handoff", task: "扫码" })).kind).toBe("approval");
+    } finally { setBrowserUiTestHooks(); still.close(); wss.close(); server.close(); }
+  });
+
+  it("supports optional zero-CDP clean reload on handoff with graceful degradation", async () => {
+    const calls: string[] = [];
+    let reloadCapable = true;
+    let reloadStatus = 200;
+    let reloadBody: Record<string, unknown> = { reloaded: true };
+    const fakeRuntime = {
+      desktopScreens: {
+        resolve: (id: string) => (id === "hob" ? { id: "hob", assistantId: "hob", kind: "primary" } : undefined),
+        isHealthLoaded: () => true,
+        hasCapability: (cap: string) => cap === "browser-clean-reload" && reloadCapable,
+      },
+      desktop: {
+        request: async (path: string, init?: { method?: string }) => {
+          calls.push(`${init?.method ?? "GET"} ${path}`);
+          return new Response(JSON.stringify(reloadBody), { status: reloadStatus, headers: { "content-type": "application/json" } });
+        },
+      },
+    } as any;
+
+    // 默认 reload=false：不调用重载接口，也不写 browserHandoff.reload
+    const defaultRes = await prepareDesktopBrowserUi(fakeRuntime, "hob", "hob", {
+      action: "handoff",
+      task: "完成验证",
+    });
+    expect(defaultRes.kind).toBe("approval");
+    if (defaultRes.kind !== "approval") return;
+    expect(defaultRes.spec.browserHandoff?.reload).toBeUndefined();
+    expect(calls).toEqual([]);
+
+    // reload=true 且无 url、镜像支持能力：断开后触发零 CDP 重载
+    const okReload = await prepareDesktopBrowserUi(fakeRuntime, "hob", "hob", {
+      action: "handoff",
+      task: "刷新后完成验证",
+      reload: true,
+    });
+    expect(okReload.kind).toBe("approval");
+    if (okReload.kind !== "approval") return;
+    expect(okReload.spec.endTurn).toContain("已零 CDP 干净重载当前页");
+    expect(calls).toEqual(["POST /api/screens/hob/browser/reload"]);
+
+    // 409 cdp_active 时不阻断交接卡片，如实提示
+    calls.length = 0;
+    reloadStatus = 409;
+    reloadBody = { error: { code: "cdp_active", message: "仍有活跃 CDP 连接" } };
+    const busyReload = await prepareDesktopBrowserUi(fakeRuntime, "hob", "hob", {
+      action: "handoff",
+      task: "再次验证",
+      reload: true,
+    });
+    expect(busyReload.kind).toBe("approval");
+    if (busyReload.kind !== "approval") return;
+    expect(busyReload.spec.endTurn).toContain("零 CDP 干净重载未执行");
+    expect(busyReload.spec.endTurn).toContain("仍有活跃 CDP 连接");
+
+    // 旧镜像缺少能力时优雅降级，不发请求
+    calls.length = 0;
+    reloadCapable = false;
+    const unsupportedReload = await prepareDesktopBrowserUi(fakeRuntime, "hob", "hob", {
+      action: "handoff",
+      task: "旧镜像验证",
+      reload: true,
+    });
+    expect(unsupportedReload.kind).toBe("approval");
+    if (unsupportedReload.kind !== "approval") return;
+    expect(unsupportedReload.spec.endTurn).toContain("browser-clean-reload");
+    expect(calls).toEqual([]);
+
+    // reload=true 且带 url：仅透传 reload 标记到卡片，不提前发重载请求
+    reloadCapable = true;
+    calls.length = 0;
+    const urlReload = await prepareDesktopBrowserUi(fakeRuntime, "hob", "hob", {
+      action: "handoff",
+      task: "打开验证页",
+      url: "https://example.com/verify",
+      reload: true,
+    });
+    expect(urlReload.kind).toBe("approval");
+    if (urlReload.kind !== "approval") return;
+    expect(urlReload.spec.browserHandoff).toEqual({
+      task: "打开验证页",
+      url: "https://example.com/verify",
+      screenId: "hob",
+      reload: true,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("calls clean reload strictly after browser.close across exact, blank, and createTarget branches", async () => {
+    const targetUrl = "https://example.com/verify";
+    const runCase = async (existingUrl: string, cleanReload?: boolean) => {
+      const timeline: string[] = [];
+      const pageCdp = {
+        send: async (method: string) => { timeline.push(`pageCdp:${method}`); return {}; },
+        detach: async () => { timeline.push("pageCdp:detach"); },
+      };
+      const browserCdp = {
+        send: async (method: string) => { timeline.push(`browserCdp:${method}`); return {}; },
+        detach: async () => { timeline.push("browserCdp:detach"); },
+      };
+      const ctx = {
+        on: () => {},
+        pages: () => [{
+          isClosed: () => false,
+          url: () => existingUrl,
+          bringToFront: async () => { timeline.push("page:bringToFront"); },
+          context: () => ({ newCDPSession: async () => pageCdp }),
+        }],
+      };
+      const spy = vi.spyOn(chromium, "connectOverCDP").mockResolvedValue({
+        contexts: () => [ctx],
+        newBrowserCDPSession: async () => browserCdp,
+        close: async () => { timeline.push("browser:close"); },
+      } as any);
+      const fakeRuntime = {
+        desktopScreens: {
+          ensureScreenReady: async () => ({ cdp: "/cdp/hob" }),
+          isHealthLoaded: () => true,
+          hasCapability: (cap: string) => cap === "browser-clean-reload",
+        },
+        desktop: {
+          connection: () => ({ url: "http://127.0.0.1:6080", token: "tok" }),
+          request: async (path: string) => {
+            timeline.push(`request:${path}`);
+            return new Response(JSON.stringify({ reloaded: true }), { status: 200, headers: { "content-type": "application/json" } });
+          },
+        },
+      } as any;
+      try {
+        await openDesktopBrowserScreen(
+          fakeRuntime,
+          "hob",
+          targetUrl,
+          cleanReload === undefined ? undefined : { cleanReload },
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      return timeline;
+    };
+
+    // exact 分支：聚焦已打开页面 -> browser.close() -> browser/reload
+    const exactTimeline = await runCase(targetUrl, true);
+    expect(exactTimeline).toEqual([
+      "request:/api/screens/hob/browser/focus",
+      "page:bringToFront",
+      "browser:close",
+      "request:/api/screens/hob/browser/reload",
+    ]);
+
+    // blank 分支：导航空白页 -> detach -> browser.close() -> browser/reload
+    const blankTimeline = await runCase("about:blank", true);
+    expect(blankTimeline).toEqual([
+      "request:/api/screens/hob/browser/focus",
+      "pageCdp:Page.navigate",
+      "pageCdp:Page.bringToFront",
+      "pageCdp:detach",
+      "browser:close",
+      "request:/api/screens/hob/browser/reload",
+    ]);
+
+    // createTarget 分支：新建标签页 -> detach -> browser.close() -> browser/reload
+    const createTimeline = await runCase("https://other.example.com/", true);
+    expect(createTimeline).toEqual([
+      "request:/api/screens/hob/browser/focus",
+      "browserCdp:Target.createTarget",
+      "browserCdp:detach",
+      "browser:close",
+      "request:/api/screens/hob/browser/reload",
+    ]);
+
+    // cleanReload: false 与未传时均不触发 browser/reload
+    expect(await runCase(targetUrl, false)).not.toContain("request:/api/screens/hob/browser/reload");
+    expect(await runCase("about:blank", undefined)).not.toContain("request:/api/screens/hob/browser/reload");
+    expect(await runCase("https://other.example.com/", false)).not.toContain("request:/api/screens/hob/browser/reload");
   });
 });

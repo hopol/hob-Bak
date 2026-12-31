@@ -29,7 +29,6 @@ ${fields}`;
     expect(saveCardValues(runtime, record.id, { values }).status).toBe(200);
     expect(runtime.store.card(record.id)?.values).toEqual(values);
     expect(hob.faux.state.callCount).toBe(1);
-    expect((await answerCard(runtime, record.id, submit)).status).toBe(400);
     expect((await answerCard(runtime, record.id, { ...submit, form_value: { stars: 4 } })).status).toBe(200);
     expect(runtime.store.card(record.id)?.result?.values).toEqual({ ...values, stars: 4, ...(kind === "checklist" ? { cut: true } : {}) });
     await waitFor(() => hob.faux.state.callCount === 2);

@@ -4,12 +4,14 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { t } from "../../shared/i18n.ts";
 import type { CardRecord, Place } from "../../shared/types.ts";
 import { newId } from "./ids.ts";
+import { hideSecrets } from "./login.ts";
 import { placeFields } from "./place.ts";
 import type { HobRuntime } from "./runtime.ts";
 import {
   listSettingsAreas,
   readSettingsArea,
   resolveSecretField,
+  saveSecretField,
   updateSettingsArea,
   type SettingsAreaContext,
 } from "./settings-areas.ts";
@@ -138,9 +140,10 @@ export function buildSettingsTools(
           system: Type.Union([Type.Literal("unix"), Type.Literal("windows")], { description: "unix 是 macOS 和 Linux" }),
         }), { minItems: 1, maxItems: 10 }),
         run_by: Type.Union([Type.Literal("me"), Type.Literal("user")]),
+        temporary: Type.Optional(Type.Boolean({ description: "true 是只接入 24 小时，到时自动断开，适合用户说临时用一下的电脑；不填是长期" })),
       }),
-      execute: async (_id, params: { computers: ComputerToPair[]; run_by: "me" | "user" }) => {
-        const computers = params.computers.map(({ name, system }) => ({ name: name.trim().slice(0, 40), system }));
+      execute: async (_id, params: { computers: Omit<ComputerToPair, "temporary">[]; run_by: "me" | "user"; temporary?: boolean }) => {
+        const computers = params.computers.map(({ name, system }): ComputerToPair => ({ name: name.trim().slice(0, 40), system, ...(params.temporary ? { temporary: true } : {}) }));
         if (computers.some(({ name }) => !name)) return fail("每台电脑都要写 name，让用户认得出是哪一台。");
         if (params.run_by === "user" && computers.length > 1) return fail("用户自己运行时一次接一台：先只写第一台，接好以后再接下一台。");
         try {
@@ -154,6 +157,7 @@ export function buildSettingsTools(
             lines: [
               ...computers.map(({ name, system }) => `- **${name}** · ${system === "windows" ? "Windows" : "macOS / Linux"}`),
               "", t("同意后，助手会在以上电脑上安装连接程序，并设为自动连接。接入后，助手能在这些电脑上执行命令、读写文件。"),
+              ...(params.temporary ? ["", t("24 小时后自动断开。")] : []),
             ],
             button: t("同意接入"),
           });
@@ -202,13 +206,14 @@ export function buildSettingsTools(
     {
       name: "request_secret",
       label: "请求填写密钥",
-      description: "请用户填一个密钥、令牌或密码：对话里出一张卡，用户在卡上填，Hob 直接存好，你看不到这个值，只会收到填没填好。",
+      description: "请用户填一个密钥、令牌或密码：对话里出一张卡，用户在卡上填，Hob 直接存好，你看不到这个值，只会收到填没填好。密码库里已经有的，写上 from，Hob 直接取来存好，不用请用户填。",
       parameters: Type.Object({
         area: Type.String({ description: "哪一块设置的 id" }),
         field: Type.String({ description: "要填的是哪一项，照 show_settings 返回的名字" }),
         reason: Type.String({ description: "一句话告诉用户为什么要填、去哪拿" }),
+        from: Type.Optional(Type.String({ description: "密码库里那一条的名字，save_secret 存过或 use_secret 取过的。填了就不出卡片" })),
       }),
-      execute: async (_id, params: { area?: unknown; field?: unknown; reason?: unknown }) => {
+      execute: async (_id, params: { area?: unknown; field?: unknown; reason?: unknown; from?: unknown }) => {
         const area = typeof params.area === "string" ? params.area.trim() : "";
         const field = typeof params.field === "string" ? params.field.trim() : "";
         const reason = typeof params.reason === "string" ? params.reason.trim() : "";
@@ -217,6 +222,13 @@ export function buildSettingsTools(
         }
         try {
           const resolved = await resolveSecretField(ctx, area, field);
+          const from = typeof params.from === "string" ? params.from.trim() : "";
+          if (from) {
+            const login = await runtime.secretUse.take(assistantId, place, from), value = resolved.inputKind === "credentials" ? JSON.stringify(login) : login.password;
+            const saved = await saveSecretField(ctx, resolved.area.id, resolved.field, value).catch((error) => { throw new Error(hideSecrets(error, [login.password, login.username])); });
+            await runtime.router.addItem(assistantId, { kind: "note", icon: "info", text: formatSettingsChangedNote([saved.label]) }, place);
+            return ok(`已用密码库里的「${from}」填好「${saved.label}」。${saved.testResult ?? ""}`);
+          }
           const formElements = resolved.inputKind === "credentials"
             ? [
                 {

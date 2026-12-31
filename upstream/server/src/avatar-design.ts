@@ -160,18 +160,11 @@ export class AvatarSeriesDesigner {
     return this.runtime.avatarSeries.list().find((series) => series.design?.status === "draft");
   }
 
-  /** 出图和选角的前提：图像生成配了、辅助模型或默认对话模型也有。没有就返回原因。 */
+  /** 出图和选角的前提：图像生成配了、内容生成模型或任务模型也有。没有就返回原因。 */
   private cannotGenerateReason(): string | undefined {
     if (!imageConfigured(this.runtime.settings.settings.image)) return t("设计系列要用图像生成，还没配置：请在「设置 → 图像生成」中配置。");
     const models = this.runtime.settings.settings.models;
-    if (savedBackgroundModel(models, "assist")) return undefined;
-    try {
-      conversationPick(models, BLANK_ASSISTANT);
-      return undefined;
-    } catch (error) {
-      if (error instanceof NoModelError) return noModelNote(this.runtime.home);
-      return error instanceof Error ? error.message : String(error);
-    }
+    return savedBackgroundModel(models, "feed") || models.work.ref || models.roster.length ? undefined : noModelNote(this.runtime.home);
   }
 
   /** 要画的头像按哪些助手排：主助手永远最前，其余按左栏顺序（收起的在后）。 */
@@ -365,7 +358,7 @@ export class AvatarSeriesDesigner {
   private async askCast(prompt: string, lines: number, assistantId: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
     try {
       await this.runtime.models.get();
-      const picked = backgroundModelPick("assist", this.runtime.settings.settings.models, this.runtime.models, { thinking: "off" });
+      const picked = backgroundModelPick("feed", this.runtime.settings.settings.models, this.runtime.models, { thinking: "off" });
       if (!picked) return { ok: false, error: t("构思失败：{reason}", { reason: noModelNote(this.runtime.home) }) };
       const model = await this.runtime.pi.model(picked.ref);
       const piRuntime = await this.runtime.pi.runtime();

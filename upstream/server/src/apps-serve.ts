@@ -191,9 +191,11 @@ async function serveApp(runtime: HobRuntime, id: string, rest: string, request: 
   const seen = page ? cookieValue(request, VISITOR_COOKIE) : undefined;
   const visitor = page ? seen ?? newVisitorId() : undefined;
   let response: Response;
-  if (!rec.command) response = serveStatic(runtime.home, rec, rest);
+  if (!rec.command) response = serveStatic(runtime.home, rec, rest, request.headers.get("range"));
   else if (!apps.alive(id)) return text(503, t("应用没在运行（{status}）。在 Hob 里看它的输出，或用 show_app 看原因。", { status: statusText(rec) }));
   else response = await proxy(runtime, rec, rest, request, url);
+  // 应用的链接是发给特定的人的，默认不进搜索结果；想被搜到的应用自己写这个响应头
+  if (!response.headers.has("x-robots-tag")) response.headers.set("x-robots-tag", "noindex");
   apps.recordRequest(rec, { page, status: response.status, ...(visitor ? { visitor } : {}) });
   // 第一次来的浏览器种一个访客 cookie；应用看不到它（转发时和 hob-app-* 一起剥掉）
   return visitor && !seen ? withVisitorCookie(response, visitor, publicUrl(request).protocol === "https:") : response;
@@ -345,7 +347,7 @@ function authStart(runtime: HobRuntime, request: Request, url: URL): Response {
 }
 
 /** 静态网页：目录里的文件，目录取 index.html；不许跑出应用目录。 */
-function serveStatic(home: string, rec: AppRecord, rest: string): Response {
+function serveStatic(home: string, rec: AppRecord, rest: string, range: string | null): Response {
   let decoded: string;
   try { decoded = decodeURIComponent(rest); } catch { return text(400, t("路径不对。")); }
   const root = resolve(rec.dir);
@@ -353,8 +355,8 @@ function serveStatic(home: string, rec: AppRecord, rest: string): Response {
   if (file !== root && !file.startsWith(`${root}${sep}`)) return text(404, t("没有这个文件。"));
   if (existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
   if (!existsSync(file) || !statSync(file).isFile()) return text(404, t("没有这个文件。"));
-  const { size, body } = streamChecked(realInside(home, file));
-  return new Response(body, { headers: { "content-type": getMimeType(file) ?? "application/octet-stream", "content-length": String(size), "cache-control": "no-cache" } });
+  const { status, headers, body } = streamChecked(realInside(home, file), range);
+  return new Response(body, { status, headers: { ...headers, "content-type": getMimeType(file) ?? "application/octet-stream", "cache-control": "no-cache" } });
 }
 
 /** Hob 自己的 cookie：登录态（hob）、私有应用在应用源上的登录态（hob-app-<id>）、访问密钥的 cookie（hob-app-key-<id>）和访客 id（hob-app-vid），都不许带到应用程序那里。 */
@@ -374,16 +376,25 @@ async function proxy(runtime: HobRuntime, rec: AppRecord, rest: string, request:
   headers.set("x-forwarded-host", own.host);
   headers.set("x-forwarded-proto", own.protocol.slice(0, -1));
   const bodyless = request.method === "GET" || request.method === "HEAD";
+  const send = () => relayFetch(`http://127.0.0.1:${runtime.apps.port(rec.id)}${rest}${url.search}`, {
+    method: request.method,
+    headers,
+    body: bodyless ? undefined : request.body,
+    redirect: "manual",
+    signal: request.signal,
+    // Node 的 fetch 发流式请求体必须声明 duplex（类型里没有这个字段）
+    ...({ duplex: "half" } as object),
+  });
   try {
-    const upstream = await relayFetch(`http://127.0.0.1:${runtime.apps.port(rec.id)}${rest}${url.search}`, {
-      method: request.method,
-      headers,
-      body: bodyless ? undefined : request.body,
-      redirect: "manual",
-      signal: request.signal,
-      // Node 的 fetch 发流式请求体必须声明 duplex（类型里没有这个字段）
-      ...({ duplex: "half" } as object),
-    });
+    let upstream: Response | undefined;
+    while (!upstream) {
+      upstream = await send().catch((error: unknown) => {
+        if (bodyless && !request.signal.aborted && runtime.apps.starting(rec.id)) return undefined;
+        throw error;
+      });
+      // 刚点了启动、重启，网页往往比程序先到：等它开始监听，不把「没有响应」留在页面上
+      if (!upstream) await new Promise((resolve) => setTimeout(resolve, 200));
+    }
     const out = new Headers(upstream.headers);
     out.delete("set-cookie");
     for (const cookie of upstream.headers.getSetCookie()) if (!isHobCookie(cookie)) out.append("set-cookie", cookie);

@@ -283,7 +283,8 @@ export class PasskeySession {
     private readonly page: Page,
     private readonly cdp: CDPSession,
     private readonly browser: Browser,
-    private readonly authenticatorId: string,
+    private authenticatorId: string,
+    private readonly install: () => Promise<string>,
     waitMs: number,
     meta: {
       expectedHost: string;
@@ -331,6 +332,21 @@ export class PasskeySession {
     browser.on("disconnected", this.onBrowserGone);
     this.timer = setTimeout(() => this.finish({ kind: "timeout" }), waitMs);
     this.timer.unref();
+    void this.keepInstalled();
+  }
+
+  /**
+   * 别的调试连接从这个页面上断开时，Chrome 会把页面上的认证器一起清掉（158、159 都是）；助手每条浏览器命令都会连上再断开。
+   * 所以挂着的时候一直看着，没了就补上。ponytail: 每 100 毫秒问一次，刚清掉就点的那一下仍会落空；Chrome 改了就可以删。
+   */
+  private async keepInstalled(): Promise<void> {
+    const over = () => this.settled || this.settlingAssertion || this.closed;
+    while (!over()) {
+      await new Promise((resolve) => setTimeout(resolve, 100).unref());
+      if (over()) return;
+      try { await this.cdp.send("WebAuthn.getCredentials", { authenticatorId: this.authenticatorId }); }
+      catch { if (!over()) await this.install().then((id) => { this.authenticatorId = id; }, () => {}); }
+    }
   }
 
   private async removeAuthenticatorOnce(): Promise<void> {
@@ -567,20 +583,23 @@ export class PasskeySession {
         }
         throw new Error(`密码管理器里这条登录没有存 ${currentHost} 的通行密钥。`);
       }
-      cdp = await page.context().newCDPSession(page);
-      await cdp.send("WebAuthn.enable");
-      const added = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
-      authenticatorId = added.authenticatorId;
-      const mountedOriginals = new Map<string, PasskeyCredential>();
-      for (const item of loadable) {
-        try {
-          await cdp.send("WebAuthn.addCredential", { authenticatorId, credential: item.cdp });
-          mountedOriginals.set(item.cdp.credentialId, item.original);
-        } catch {
-          throw new Error("浏览器虚拟认证器拒绝加载这条通行密钥（参数格式或密钥类型不受支持），已停止出示。");
+      // 同一块屏上前一次挂的先摘干净：一个页面只容得下一个，晚摘会把这次的也清掉
+      for (const previous of passkeySessions(runtime)) if (previous.screenId === screenId) await previous.dispose("cancelled").catch(() => {});
+      const live = cdp = await page.context().newCDPSession(page);
+      const mountedOriginals = new Map(loadable.map((item) => [item.cdp.credentialId, item.original]));
+      const install = async (): Promise<string> => {
+        await live.send("WebAuthn.enable");
+        const { authenticatorId: id } = await live.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+        authenticatorId = id;
+        for (const item of loadable) {
+          await live.send("WebAuthn.addCredential", { authenticatorId: id, credential: item.cdp }).catch(() => {
+            throw new Error("浏览器虚拟认证器拒绝加载这条通行密钥（参数格式或密钥类型不受支持），已停止出示。");
+          });
         }
-      }
-      const mounted = new PasskeySession(session, handle.close, page, cdp, handle.browser, authenticatorId, passkeyWaitMs(), {
+        return id;
+      };
+      authenticatorId = await install();
+      const mounted = new PasskeySession(session, handle.close, page, cdp, handle.browser, authenticatorId, install, passkeyWaitMs(), {
         expectedHost: currentHost,
         uris: options.uris,
         beforeUrl: page.url(),

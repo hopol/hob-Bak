@@ -7,7 +7,9 @@ import { randomUUID } from "node:crypto";
 import { PluginSources, OFFICIAL_SOURCE, type PluginSourcesOptions } from "./plugin-sources.ts";
 import { offersPlugin } from "./quota.ts";
 import type { ProxyEnvironmentSettings } from "./network-proxy.ts";
-import { avatarSeriesDeclarations, binDeclaration, diffCapabilities, pluginCapabilities, pluginConfig, profileDeclaration, providerDeclarations, validatePluginValues, type PluginCapabilitySnapshot, type PluginConfig, type PluginConfigValue } from "./plugin-config.ts";
+import { avatarSeriesDeclarations, binDeclaration, diffCapabilities, fieldTexts, pluginCapabilities, pluginConfig, profileDeclaration, providerDeclarations, validatePluginValues, type PluginCapabilitySnapshot, type PluginConfig, type PluginConfigValue } from "./plugin-config.ts";
+import { readApi } from "./plugin-api.ts";
+import { sharedClient } from "./plugin-clients.ts";
 import { readSecrets, writeSecret } from "./secrets.ts";
 import { engineDir } from "./config.ts";
 import { userDb } from "./db.ts";
@@ -16,7 +18,7 @@ import { isDirectoryPath, isFilePath, listSubdirs } from "./fs-scan.ts";
 import { scrubSubprocessEnv } from "./subprocess-env.ts";
 import { markDefaultPluginUninstalled } from "./dev-team.ts";
 import { t } from "../../shared/i18n.ts";
-import type { PluginRunMode } from "../../shared/types.ts";
+import type { CommunityView, PluginRunMode } from "../../shared/types.ts";
 
 export interface PluginProfile {
   id: string;
@@ -28,6 +30,8 @@ export interface InstalledPlugin {
   version: string;
   source: string;
   sourceName?: string;
+  /** 社区投稿的由谁提供；官方的没有这一项 */
+  community?: CommunityView;
   enabled: boolean;
   runMode?: PluginRunMode;
   /** 凭据插件的「代填两步验证码」开关：只在打开时写，关着就不写（默认关） */
@@ -105,6 +109,12 @@ const mcpOrEmpty = (dir: string, manifest: unknown): Obj => {
   if (existsSync(mcpPath)) return readJson(mcpPath) as Obj;
   if (providerDeclarations(manifest).length > 0 || avatarSeriesDeclarations(manifest).length > 0) return { mcpServers: {} };
   throw new Error(`插件 ${basename(dir)} 缺少 mcp.json`);
+};
+/** 装之前把服务和它指向的 api.json 一起核对，写错了当场说。 */
+const checkedServices = (dir: string, manifest: unknown): { mcp: Obj; config: PluginConfig } => {
+  const mcp = mcpOrEmpty(dir, manifest), config = pluginConfig(manifest, mcp);
+  for (const service of Object.values(mcp.mcpServers as Obj)) if (object(service) && typeof service.api === "string") readApi(dir, service.api, new Set(Object.keys(config)));
+  return { mcp, config };
 };
 
 const PLUGINS = "system/plugins.json";
@@ -261,8 +271,7 @@ export class PluginStore {
     const source = preparedSource ?? (wanted === BUILTIN_SOURCE ? entry.path : this.sources.preparedPluginDir(id, wanted!));
     const manifest = readJson(join(source, "plugin.json"));
     if (!update && object(manifest) && !offersPlugin(this.home, manifest)) throw new Error("这台服务器不提供这个插件");
-    const mcp = mcpOrEmpty(source, manifest);
-    const definitions = pluginConfig(manifest, mcp);
+    const { mcp, config: definitions } = checkedServices(source, manifest);
     const nextCapabilities = pluginCapabilities(manifest, mcp);
     let previousCapabilities = old?.approvedCapabilities;
     if (old && !previousCapabilities) {
@@ -273,16 +282,18 @@ export class PluginStore {
     }
     const capabilityChanges = old && previousCapabilities ? diffCapabilities(previousCapabilities, nextCapabilities) : [];
     const declaration = profileDeclaration(manifest);
+    const from = "community" in entry ? entry.community as CommunityView | undefined : undefined;
     const next: InstalledPlugin = old
       ? {
           ...old,
           version: entry.version,
           sourceName: entry.sourceName,
+          community: from,
           ...(capabilityChanges.length
             ? { enabled: false, needsApproval: true, capabilityChanges, approvedCapabilities: previousCapabilities }
             : { approvedCapabilities: nextCapabilities, needsApproval: undefined, capabilityChanges: undefined }),
         }
-      : { id, version: entry.version, source: entry.source, sourceName: entry.sourceName, enabled: true, tools: {}, approvedCapabilities: nextCapabilities };
+      : { id, version: entry.version, source: entry.source, sourceName: entry.sourceName, ...(from ? { community: from } : {}), enabled: true, tools: {}, approvedCapabilities: nextCapabilities };
     if (old) delete next.updateError;
     if (!next.needsApproval) { delete next.needsApproval; delete next.capabilityChanges; }
     if (declaration) {
@@ -410,8 +421,7 @@ export class PluginStore {
     const id = typeof manifest.name === "string" ? manifest.name.trim() : "";
     if (!validId.test(id)) throw new Error(t("插件清单缺少有效的 name（插件 id）"));
     const version = typeof manifest.version === "string" && manifest.version.trim() ? manifest.version.trim() : "0.0.0";
-    const mcp = mcpOrEmpty(source, manifest);
-    pluginConfig(manifest, mcp);
+    const { mcp } = checkedServices(source, manifest);
     if (!offersPlugin(this.home, manifest)) throw new Error("这台服务器不提供这个插件");
     const doc = this.read();
     if (doc.plugins.some((p) => p.id === id)) throw new Error(t("插件 {id} 已安装，先卸载再装", { id }));
@@ -639,6 +649,16 @@ export class PluginStore {
     }
     return values;
   }
+  /** 服务器的主人登记过、这个人又没有自己填的登录应用：那两个配置项的值 */
+  private ownersClient(id: string, values: Record<string, PluginConfigValue>): Record<string, string> | undefined {
+    const shared = sharedClient(this.get(id), this.files(id).manifest);
+    return shared && Object.keys(shared).every((key) => !values[key]) ? shared : undefined;
+  }
+  /** 连接时用的配置：自己填的，加上主人登记的登录应用。只在 Hob 里用，不给页面和沙箱。 */
+  filled(id: string): Record<string, PluginConfigValue> {
+    const values = this.values(id);
+    return Object.assign(values, this.ownersClient(id, values));
+  }
   saveConfig(id: string, changes: Record<string, unknown>): boolean {
     const doc = this.read();
     const plugin = doc.plugins.find(p => p.id === id);
@@ -831,7 +851,7 @@ export class PluginStore {
     const fillTotp = this.fillTotp(id);
     const usePasskeys = this.usePasskeys(id);
     const fieldView = (values: Record<string, PluginConfigValue>) => Object.fromEntries(Object.entries(config).map(([key, field]) => {
-      const { default: defaultValue, ...rest } = field;
+      const { default: defaultValue, ...rest } = { ...field, ...fieldTexts(manifest, key) };
       const effective = values[key] ?? defaultValue;
       return [key, field.sensitive ? { ...rest, configured: effective !== undefined && effective !== "" && (!Array.isArray(effective) || effective.length > 0) } : { ...rest, ...(defaultValue !== undefined ? { default: defaultValue } : {}), value: effective }];
     }));
@@ -840,8 +860,10 @@ export class PluginStore {
       const profiles = plugin.profiles.map(profile => ({ id: profile.id, name: profile.name, config: fieldView(this.profileValues(id, profile)), missing: validatePluginValues(config, this.profileValues(id, profile)) }));
       return { plugin: { ...plugin, runMode, fillTotp, usePasskeys, config: {}, profiles: plugin.profiles.map(profile => ({ ...profile, config: Object.fromEntries(Object.entries(profile.config).filter(([key]) => !config[key]?.sensitive)) })) }, manifest: safeManifest, config: {}, profiles, missing: [...new Set(profiles.flatMap(profile => profile.missing))], canSleep };
     }
-    const values = this.values(id);
+    const values = this.values(id), shared = this.ownersClient(id, values);
+    // 主人登记过登录应用的，那两项就不是必填了，页面会收进「更多设置」
+    const withShared = Object.fromEntries(Object.entries(fieldView(values)).map(([key, field]) => [key, shared?.[key] ? { ...field, required: false, description: [t("可不填，此服务器已提供登录应用。"), field.description].filter(Boolean).join("\n") } : field]));
     const safeConfig = Object.fromEntries(Object.entries(plugin.config ?? {}).filter(([key]) => !config[key]?.sensitive));
-    return { plugin: { ...plugin, runMode, fillTotp, usePasskeys, config: safeConfig }, manifest: safeManifest, config: fieldView(values), missing: validatePluginValues(config, values), canSleep };
+    return { plugin: { ...plugin, runMode, fillTotp, usePasskeys, config: safeConfig }, manifest: safeManifest, config: withShared, missing: validatePluginValues(config, { ...values, ...shared }), canSleep };
   }
 }

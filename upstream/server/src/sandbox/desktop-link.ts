@@ -6,6 +6,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
 import { t } from "../../../shared/i18n.ts";
+import { REQUIRED_DESKTOP_VERSION } from "../../../shared/desktop-version.ts";
 import { readSecrets, writeSecret } from "../secrets.ts";
 import { ask } from "./container.ts";
 import { openOwnPort } from "./public-address.ts";
@@ -44,7 +45,12 @@ export class DesktopLink {
   private readonly ports: { url: string; server: Server; release: () => void }[] = [];
 
   /** place：开的时候这个人用的时区和语言，桌面里看到的时间和界面跟着他 */
-  constructor(private readonly home: string, private readonly socketPath: string, private readonly place: () => { timezone: string; lang?: string }) {
+  constructor(
+    private readonly home: string,
+    private readonly socketPath: string,
+    private readonly place: () => { timezone: string; lang?: string },
+    private readonly version = REQUIRED_DESKTOP_VERSION,
+  ) {
     let token = readSecrets(home)[TOKEN];
     if (!token) writeSecret(home, TOKEN, token = randomBytes(32).toString("base64url"));
     this.token = token;
@@ -56,7 +62,7 @@ export class DesktopLink {
     for (const watch of [false, true]) {
       const server = createServer((socket) => {
         socket.on("error", () => socket.destroy());
-        ask(this.socketPath, { action: "desktop-link", home: this.home, token: this.token, ...this.place(), watch }).then(({ socket: inner }) => {
+        ask(this.socketPath, { action: "desktop-link", home: this.home, token: this.token, ...this.place(), version: this.version, watch }).then(({ socket: inner }) => {
           if (socket.destroyed) { inner.destroy(); return; }
           // 里面那头发完就关了，这边可能还没送完：送完再关，不然最后一段会丢
           inner.on("error", () => socket.destroy()).on("close", () => socket.destroySoon());
@@ -79,7 +85,7 @@ export class DesktopLink {
 
   /** 叫起来，等到能用；开不了就抛出给用户看的原因 */
   async wake(): Promise<void> {
-    await tell(this.socketPath, { action: "desktop-open", home: this.home, token: this.token, ...this.place() }).catch((error: unknown) => { throw explain(error); });
+    await tell(this.socketPath, { action: "desktop-open", home: this.home, token: this.token, ...this.place(), version: this.version }).catch((error: unknown) => { throw explain(error); });
   }
 
   async state(): Promise<DesktopState> {

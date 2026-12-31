@@ -2,37 +2,32 @@
 // 手机首页（PhoneHome）和电脑首页（HomeBoard）都从这里取，样式也共用 styles.css 里的 .hs-*，
 // 两个页面只在排列和间距上分开，看起来是一家人。
 import { useEffect, useState, type ReactNode } from "react";
+import { AgentTag } from "../brand-icons.tsx";
 import { t } from "../../../shared/i18n.ts";
 import { staff } from "../../../shared/service.ts";
 import { plainText } from "../../../shared/plain-text.ts";
 import { activityParts } from "../../../shared/activity-text.ts";
 import type { ActivityLine, Approval, AssistantSummary, Job } from "../../../shared/types.ts";
 import { canUseOwnKeys } from "../account.ts";
-import { appUrl } from "../base-url.ts";
-import { answerHere, whereOf, type HomeFeedPreviewItem, type HomeResumeItem, type HomeStarter } from "../home.ts";
-import { Icon } from "../icons.tsx";
+import { answerHere, whereOf, type HomeResumeItem, type HomeStarter } from "../home.ts";
+import { Icon, type IconName } from "../icons.tsx";
 import { Avatar } from "../sprites.tsx";
-import { answer, jumpToApproval, openAddProvider, openAssistantMain, openAssistantTopic, openFeed, openJob, openJobs, select, selectGroup, useApp, useAppSelect } from "../store.ts";
+import { answer, jumpToApproval, jumpToJob, openAddProvider, openAssistantMain, openAssistantTopic, openJobs, select, selectGroup, startWithPrimary, useApp, useAppSelect } from "../store.ts";
 import { fmtElapsed, fmtWhen } from "../util.ts";
 import { GroupCluster } from "./Groups.tsx";
-import { openJobRow } from "./HomeSections.tsx";
 
-/** 还没有可用的对话模型：主人去添加一个；别人的模型是管理员给的，说明情况和找谁，不叫他去配。首页和对话里各有各的样式。 */
+/** 还没有可用的对话模型：去添加一个；不能用自己 Key 的，模型是管理员给的，说明情况和找谁。首页和对话里各有各的样式。 */
 export function SetupModelCard({ home }: { home?: boolean }) {
-  const me = useAppSelect((s) => s.me), member = me?.role === "member";
+  const me = useAppSelect((s) => s.me), member = me?.role === "member", own = !member || canUseOwnKeys(me);
   return (
     <div className={home ? "home-setup" : "setup"}>
       {member ? (
         <div>
-          <div className="home-setup-t">{t("模型服务暂不可用")}</div>
-          <div className="note">{t("请稍后再试。如仍无法使用，请联系{admin}。", { admin: staff() })}</div>
+          <div className="home-setup-t">{own ? t("添加一个模型") : t("模型暂不可用")}</div>
+          <div className="note">{own ? t("填写自己的 API Key 后即可开始对话。") : t("请稍后再试。如仍无法使用，请联系{admin}。", { admin: staff() })}</div>
         </div>
       ) : <div className={home ? "home-setup-t" : undefined}>{t("添加一个模型")}</div>}
-      {!member || canUseOwnKeys(me) ? (
-        <button type="button" className={member ? "hob-btn" : "hob-btn hob-btn-primary"} onClick={() => openAddProvider()}>
-          {member ? t("使用自己的 API Key") : t("添加服务商")}
-        </button>
-      ) : null}
+      {own ? <button type="button" className="hob-btn hob-btn-primary" onClick={() => openAddProvider()}>{t("添加服务商")}</button> : null}
     </div>
   );
 }
@@ -72,10 +67,11 @@ export function HomeTiles({ tiles, calm }: { tiles: HomeTile[]; calm?: string })
 }
 
 /** 一个区段：标题小、浅，后面的数是更浅的灰，右边可以放「全部」这类小东西；内容在下面。 */
-export function HomeSec({ part, title, count, aside, className, children }: { part?: string; title: string; count?: number; aside?: ReactNode; className?: string; children: ReactNode }) {
+export function HomeSec({ part, icon, title, count, aside, className, children }: { part?: string; icon?: IconName; title: string; count?: number; aside?: ReactNode; className?: string; children: ReactNode }) {
   return (
     <section className={`hs-sec${className ? ` ${className}` : ""}`} {...(part ? { "data-part": part } : {})}>
       <h2>
+        {icon ? <Icon name={icon} size={20} /> : null}
         {title}
         {count ? <span>{count}</span> : null}
         {aside ? <span className="hs-aside">{aside}</span> : null}
@@ -99,7 +95,7 @@ export function AskCard({ approval }: { approval: Approval }) {
         <span className="hs-when">{fmtWhen(approval.createdAt)}</span>
       </button>
       <div className="hs-q">{approval.title}</div>
-      {approval.detail ? <p className="hs-d">{approval.detail}</p> : null}
+      {approval.detail ? <p className="hs-d">{plainText(approval.detail)}</p> : null}
       <div className="hs-opts" data-approval={approval.id}>
         {answerHere(approval)
           ? approval.options.map((option) => (
@@ -116,11 +112,11 @@ export function LiveRow({ job, now }: { job: Job; now: number }) {
   const s = useApp();
   const owner = s.assistants.find((a) => a.id === job.assistantId);
   return (
-    <button className="hs-row live" onClick={() => openJobRow(job, owner, s.groups, s.assistantTopics ?? [])}>
+    <button className="hs-row live" onClick={() => void jumpToJob(job.id)}>
       <Avatar assistantId={job.assistantId} sprite={owner?.sprite ?? "hob"} size={34} motion="peek" />
       <span className="hs-main">
         <span className="hs-live-top">
-          <span className="hs-t">{job.title}</span>
+          <span className="hs-t"><AgentTag agent={job.agent} named={false} />{job.title}</span>
           <span className="hs-time">{fmtElapsed(job.startedAt ?? job.createdAt, now)}</span>
         </span>
         <Step line={job.activity.at(-1)} />
@@ -163,7 +159,7 @@ export function ResumeRow({ item, assistants, now }: { item: HomeResumeItem; ass
         className="hs-row hs-resume-row"
         data-resume-kind="job"
         data-resume-id={item.job.id}
-        onClick={() => openJob(item.job.id)}
+        onClick={() => void jumpToJob(item.job.id)}
       >
         <Avatar assistantId={item.assistant.id} sprite={item.assistant.sprite} size={34} />
         <span className="hs-main">
@@ -173,7 +169,7 @@ export function ResumeRow({ item, assistants, now }: { item: HomeResumeItem; ass
           </span>
           <span className="hs-resume-sub">
             <span className="hs-resume-mark done" aria-hidden="true"><Icon name="check" size={12} /></span>
-            <span className="hs-resume-meta">{meta}</span>
+            <span className="hs-resume-meta">{item.kind === "job" && item.job.agent ? <><AgentTag agent={item.job.agent} /> · </> : null}{meta}</span>
           </span>
         </span>
       </button>
@@ -293,6 +289,7 @@ export function ResumeSection({
   return (
     <HomeSec
       part={part}
+      icon="clock"
       title={t("继续上次")}
       aside={hasJobs ? <button type="button" className="hs-link" onClick={() => openJobs()}>{t("任务记录")}</button> : undefined}
     >
@@ -305,84 +302,29 @@ export function ResumeSection({
   );
 }
 
-/** 闲时首页的一条动态预览：纯只读预览，不触发 seenFeed、不改未读数、不直接拉起外链；点击跳到动态页定位到对应完整内容。 */
-export function FeedPreviewCard({ item, now }: { item: HomeFeedPreviewItem; now: number }) {
-  const { post, assistant } = item;
-  const when = fmtWhen(post.at, new Date(now));
-  const thumb = post.image ? appUrl(post.image) : post.link?.image;
-  const linkLabel = post.link ? [post.link.site, post.link.title].filter(Boolean).join(" · ") : "";
+/** 例子上的小图：做出来大概是什么样。只有形状，不写字，各种语言通用。 */
+function StarterArt({ id }: { id: HomeStarter["id"] }) {
+  const bars = (widths: number[]) => widths.map((width, i) => <i key={i} style={{ width: `${width}%` }} />);
   return (
-    <button
-      type="button"
-      className={`hs-feed-card${thumb ? " has-thumb" : ""}`}
-      data-feed-preview={post.id}
-      onClick={() => openFeed(post.id)}
-    >
-      <span className="hs-feed-head">
-        <Avatar assistantId={assistant.id} sprite={assistant.sprite} size={20} />
-        <span className="hs-feed-who">{assistant.name}</span>
-        {post.unread ? <span className="hf-new" role="img" aria-label={t("未查看")} /> : null}
-        <span className="hs-time">{when}</span>
-      </span>
-      <span className="hs-feed-body">
-        <span className="hs-feed-copy">
-          <span className={`hs-feed-text${linkLabel ? " clamped-2" : ""}`}>{plainText(post.text)}</span>
-          {linkLabel ? (
-            <span className="hs-feed-src">
-              <Icon name="globe" size={12} />
-              <span className="hs-feed-src-text">{linkLabel}</span>
-            </span>
-          ) : null}
-        </span>
-        {thumb ? (
-          <span className="hs-feed-thumb" aria-hidden="true">
-            <img src={thumb} alt="" loading="lazy" />
-          </span>
-        ) : null}
-      </span>
-    </button>
+    <span className={`hs-art ${id}`} aria-hidden="true">
+      {id === "daily-brief" ? <span className="hs-art-page"><b><Icon name="clock" size={11} />9:00</b>{bars([92, 78, 86, 54])}</span>
+        : id === "compare" ? [0, 1, 2].map((n) => <span key={n} className={`hs-art-page${n === 1 ? " best" : ""}`}><em>{n === 1 ? <Icon name="check" size={12} /> : null}</em>{bars(n === 1 ? [90, 70, 82] : [66, 84, 48])}</span>)
+        : <span className="hs-art-page">{[true, true, false].map((done, n) => <span key={n} className="hs-art-row"><em className={done ? "on" : ""}>{done ? <Icon name="check" size={9} /> : null}</em><i style={{ width: `${[52, 38, 46][n]}%` }} /></span>)}<span className="hs-art-days">{Array.from({ length: 7 }, (_, n) => <em key={n} className={n < 5 ? "on" : ""} />)}</span></span>}
+    </span>
   );
 }
 
-/** 闲时主区：动态预览（1–2 条助手最近发现的内容 + 「全部」入口）。 */
-export function HomeFeedSection({
-  items,
-  now,
-  part,
-}: {
-  items: HomeFeedPreviewItem[];
-  now: number;
-  part?: string;
-}) {
-  if (!items.length) return null;
-  return (
-    <HomeSec
-      part={part}
-      title={t("动态")}
-      aside={<button type="button" className="hs-link" onClick={() => openFeed()}>{t("全部")}</button>}
-    >
-      <div className="hs-feed-list">
-        {items.map((item) => (
-          <FeedPreviewCard key={item.post.id} item={item} now={now} />
-        ))}
-      </div>
-    </HomeSec>
-  );
-}
-
-/** 首次使用（完全无历史）时的具体上手建议：点击只预填输入框，不自动发送、不覆盖已有草稿。 */
+/** 首次使用（还没说过话）时的几件事：点一下就开始。 */
 export function StarterSection({
   starters,
-  onPick,
   part,
 }: {
   starters: HomeStarter[];
-  onPick: (starter: HomeStarter) => void;
   part?: string;
 }) {
   if (!starters.length) return null;
   return (
-    <HomeSec part={part} title={t("可以这样开始")}>
+    <HomeSec part={part} className="hs-starter-sec" title={t("选一件，现在就开始")}>
       <div className="hs-starters">
         {starters.map((starter) => (
           <button
@@ -390,11 +332,9 @@ export function StarterSection({
             type="button"
             className="hs-starter"
             data-starter={starter.id}
-            onClick={() => onPick(starter)}
+            onClick={() => startWithPrimary(starter.prompt)}
           >
-            <span className="hs-starter-ic" aria-hidden="true">
-              <Icon name={starter.icon} size={16} />
-            </span>
+            <StarterArt id={starter.id} />
             <span className="hs-starter-body">
               <span className="hs-starter-t">{starter.title}</span>
               <span className="hs-starter-p">{starter.prompt}</span>

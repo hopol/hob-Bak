@@ -14,7 +14,7 @@ export const UPGRADE_DESKTOP_PROXY_ERROR =
 export const UPGRADE_DESKTOP_LOCALE_ERROR =
   "当前云桌面镜像版本不支持每屏时区或语言覆盖（缺少 screen-locale 能力），请升级 hob-desktop 镜像。";
 export const INLINE_PROXY_CREDENTIALS_ERROR =
-  "代理用户名和密码不能通过对话或工具参数明文传递，请先在「设置 → 云桌面」添加出口代理预设并用 proxy_preset 引用。";
+  "代理用户名和密码不能通过对话或工具参数明文传递。先存进密码库（你自己生成的用 save_secret，用户手里的用 use_secret 加 account: true），再用 desktop_screen 给长期屏设 proxy 和 proxy_secret；已经在「设置 → 云桌面」存成预设的，用 proxy_preset 引用。";
 
 export const PROXY_PRESET_ID_RE = /^[a-z0-9-]{1,32}$/;
 export const MAX_DESKTOP_PROXY_PRESETS = 50;

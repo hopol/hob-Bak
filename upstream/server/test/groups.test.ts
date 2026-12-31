@@ -329,6 +329,30 @@ describe("群", () => {
     }
   });
 
+  it("成员写到一半才打开群：看得到前半截", async () => {
+    const { hob, group } = setup(20);
+    try {
+      const full = "第一处记录看完了，第二处也对得上。".repeat(6);
+      hob.faux.setResponses([text(full)]);
+      const seen = new Promise<string>((resolve) => {
+        const off = hob.runtime.bus.subscribe((event) => {
+          if (event.type !== "group-delta" || event.groupId !== group.id || !event.from) return;
+          off();
+          const item = hob.runtime.groups.items(group.id).items.find((entry) => entry.id === event.itemId);
+          resolve(item?.kind === "assistant" && item.streaming ? item.text : "");
+        });
+      });
+      await hob.runtime.groups.send(group.id, { text: "@服务器 核对一下" });
+      const half = await seen;
+      expect(half.length).toBeGreaterThan(0);
+      expect(full.startsWith(half)).toBe(true);
+      await settled(hob, group.id, 1);
+      expect(assistantItems(hob, group.id).map((item) => item.text)).toEqual([full]);
+    } finally {
+      hob.close();
+    }
+  }, 30_000);
+
   it("排到时已经没有新条目的一轮不跑，不调模型", async () => {
     const { hob, group } = setup();
     try {

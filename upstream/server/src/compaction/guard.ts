@@ -21,6 +21,7 @@ import {
   type CompactionModelLimits,
   type CompactionPolicyOptions,
 } from "./policy.ts";
+import type { ThinkingLevel } from "../config.ts";
 import {
   estimateSummaryTokens,
   prepareHobCompaction,
@@ -615,6 +616,7 @@ export interface RunCompactWithTimeoutParams {
   customInstructions?: string;
   signal: AbortSignal;
   streamFn?: StreamFn;
+  thinking?: ThinkingLevel;
   apiKey?: string;
   headers?: Record<string, string>;
   retry?: RetryPolicy;
@@ -659,6 +661,7 @@ export async function runCompactWithTimeout(
     customInstructions,
     signal: parentSignal,
     streamFn,
+    thinking,
     apiKey,
     headers,
     retry,
@@ -727,6 +730,7 @@ export async function runCompactWithTimeout(
           customInstructions,
           signal: controller.signal,
           streamFn: monitoredStreamFn,
+          ...(thinking ? { thinking } : {}),
           retry,
           replacedEstimatedTokens,
           knownSecrets,
@@ -782,8 +786,10 @@ export interface CompactionExtensionDeps {
   getRetrySettings?: () => RetryPolicy | undefined;
   /** 收集当前服务商的已知敏感值，供摘要输入/输出脱敏、兜底摘要与压缩前记忆脱敏使用。 */
   getKnownSecrets?: (providerId: string) => Iterable<string>;
-  /** 解析本次压缩使用的摘要模型（A21：「整理」upkeep 分类；未单独选则返回当前会话模型）。 */
+  /** 解析本次压缩使用的摘要模型（A21：「整理」upkeep 分类；未单独选则跟随任务执行模型）。 */
   resolveSummaryModel?: (sessionModel: Model<any>) => Model<any> | undefined | Promise<Model<any> | undefined>;
+  /** 写摘要用的思考档，按实际用的那个模型支持的档来。 */
+  summaryThinking?: (model: Model<any>) => ThinkingLevel;
   /** 读取用户时区（用于摘要时间锚定日期，A26）。 */
   getTimezone?: () => string | undefined;
   /** 当前会话落盘目录（用于摘要回读被瘦身/落盘的工具输出原文）。 */
@@ -814,6 +820,7 @@ export function createCompactionExtension(deps: CompactionExtensionDeps): Extens
     getRetrySettings,
     getKnownSecrets,
     resolveSummaryModel,
+    summaryThinking,
     getTimezone,
     spillDir,
     getAvailableTools,
@@ -1172,6 +1179,7 @@ export function createCompactionExtension(deps: CompactionExtensionDeps): Extens
           customInstructions: event.customInstructions,
           signal: event.signal,
           streamFn,
+          ...(summaryThinking ? { thinking: summaryThinking(targetModel) } : {}),
           retry: getRetrySettings?.(),
           idleTimeoutMs: guard.idleTimeoutMs,
           replacedEstimatedTokens: hobPrep.replacedEstimatedTokens,

@@ -4,6 +4,7 @@ import { fork, spawn, type ChildProcess, type ForkOptions } from "node:child_pro
 import { createServer as createHttp2Server, type Http2Server, type IncomingHttpHeaders, type ServerHttp2Stream } from "node:http2";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { constants } from "node:os";
+import type { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import type { ToolCall, ToolReply } from "./tools.ts";
@@ -26,6 +27,9 @@ export interface ServeHost {
   /** 起文件工具那个进程用的；file 不写就是旁边的 tools.ts */
   tools: { env: NodeJS.ProcessEnv; execArgv?: string[]; file?: string; args?: string[]; stdio?: ForkOptions["stdio"] };
 }
+
+/** 命令结束以后，输出安静多久就算说完了 */
+const QUIET_MS = 100;
 
 const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -85,14 +89,19 @@ export function serve(host: ServeHost): { route(stream: ServerHttp2Stream, heade
       const started = child = spawn(file, args, { cwd, env, detached, windowsHide: true, stdio: [spec.stdin ? "pipe" : "ignore", "pipe", "pipe"] });
       host.started?.(started.pid);
       started.stdin?.on("error", () => {});
-      started.stdout!.on("data", (chunk: Buffer) => send(stream, frame(FRAME.stdout, chunk), started.stdout!));
-      started.stderr!.on("data", (chunk: Buffer) => send(stream, frame(FRAME.stderr, chunk), started.stderr!));
+      // 命令结束了，它打开的程序（比如一个窗口）可能还占着输出：安静下来就不等了，那个程序留着。引擎在本机也是这样
+      let quiet: NodeJS.Timeout | undefined;
+      const settle = () => { clearTimeout(quiet); quiet = setTimeout(() => { if (stream.writableNeedDrain) return settle(); started.stdout!.destroy(); started.stderr!.destroy(); }, QUIET_MS); };
+      const pass = (type: number, from: Readable) => from.on("data", (chunk: Buffer) => { if (quiet) settle(); send(stream, frame(type, chunk), from); });
+      pass(FRAME.stdout, started.stdout!);
+      pass(FRAME.stderr, started.stderr!);
       started.on("error", fail);
       started.on("exit", (code, signal) => {
         const exit: SpawnExit = { ...(killed ? { code: null, signal: killed } : { code, signal }), ...(oom?.(signal) ? { oom: true } : {}) };
         stream.write(frame(FRAME.exit, JSON.stringify(exit)));
+        settle();
       });
-      started.on("close", () => { finished = true; stream.end(); });
+      started.on("close", () => { clearTimeout(quiet); finished = true; stream.end(); });
       if (early) kill(early);
     };
     const feed = (type: number, body: Buffer) => {

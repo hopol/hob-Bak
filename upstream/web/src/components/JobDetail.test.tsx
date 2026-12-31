@@ -43,17 +43,8 @@ vi.mock("../store.ts", () => {
   };
 });
 
-import { JobOverlay, openWorklogJob } from "./JobDetail.tsx";
-import { openJob, select, selectGroup } from "../store.ts";
+import { JobOverlay } from "./JobDetail.tsx";
 import type { Job } from "../../../shared/types.ts";
-
-it("工作记录中的群任务打开原话题和任务详情", () => {
-  const job = { id: "j-group", assistantId: "dev", groupId: "g-topic" } as Job;
-  openWorklogJob(job, true, true);
-  expect(selectGroup).toHaveBeenCalledWith("g-topic", true, true, true);
-  expect(select).not.toHaveBeenCalled();
-  expect(openJob).toHaveBeenCalledWith("j-group");
-});
 
 describe("任务详情回复", () => {
   it.each<JobStatus>(["done", "stuck", "failed", "stopped"])("%s 显示继续输入", (status) => {

@@ -13,7 +13,13 @@ export const CATEGORY_ORDER = [
   "search",
   "design",
   "media",
+  "social",
+  "reading",
+  "health",
   "finance",
+  "travel",
+  "maps",
+  "shopping",
   "home",
   "other",
 ];

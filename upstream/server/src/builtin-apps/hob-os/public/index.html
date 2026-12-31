@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Hob OS</title>
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body data-theme="light" data-dock="bottom" data-sky="light">
+  <div id="wallpaper" class="wallpaper"><canvas id="scene" class="scene"></canvas></div>
+  <div id="os-root" class="os-root">
+    <header id="topbar" class="topbar" role="banner">
+      <div class="topbar-side">
+        <button type="button" id="btn-launcher" class="bar-btn brand"><span class="brand-mark" aria-hidden="true"></span><span id="os-title"></span></button>
+        <button type="button" id="btn-search" class="bar-btn dim"><span class="glyph"></span><span id="search-label"></span><kbd>⌘K</kbd></button>
+      </div>
+      <div class="topbar-side">
+        <button type="button" id="btn-status" class="bar-btn tabular"><span id="pill-cpu"></span><span id="pill-mem"></span></button>
+        <button type="button" id="btn-theme" class="bar-btn icon"></button>
+        <span id="clock" class="clock tabular"></span>
+      </div>
+    </header>
+    <main id="desktop" class="desktop">
+      <div id="desktop-icons" class="desktop-icons"></div>
+      <div id="stickies" class="stickies"></div>
+      <button type="button" id="hearth" class="hearth"></button>
+      <div id="snap" class="snap" hidden></div>
+      <div id="windows-layer" class="windows-layer"></div>
+      <div id="drop-hint" class="drop-hint" hidden></div>
+    </main>
+    <nav id="dock" class="dock"></nav>
+    <div id="status-popover" class="popover status-popover" hidden></div>
+    <div id="launcher" class="overlay" hidden>
+      <div class="launcher-panel" role="dialog" aria-modal="true">
+        <label class="launcher-field"><span class="glyph"></span><input id="launcher-input" type="text" autocomplete="off" spellcheck="false" /></label>
+        <div id="launcher-results" class="launcher-results"></div>
+      </div>
+    </div>
+    <div id="context-menu" class="context-menu" role="menu" hidden></div>
+    <div id="modal-root" class="modal-root" hidden></div>
+    <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+  </div>
+  <script type="module" src="assets/app.js"></script>
+</body>
+</html>

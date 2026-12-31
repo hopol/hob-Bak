@@ -1,10 +1,10 @@
 // 接入电脑的接口：设置页用的那几个，和要接入的电脑拿配对码来换令牌的那一个。
 import type { Context, Hono } from "hono";
 import { t } from "../../../shared/i18n.ts";
-import { forwardedPrefix, requestOrigin } from "../apps.ts";
 import { AttemptLimit } from "../auth/attempt-limit.ts";
-import { pickHobAddress } from "../hob-address.ts";
+import { openedAddress, pickHobAddress } from "../hob-address.ts";
 import type { HobRuntime } from "../runtime.ts";
+import { isRunningInContainer } from "../tailscale.ts";
 import { userError } from "../user-facing.ts";
 import { adoptFolders, missingFolders } from "./adopt.ts";
 
@@ -17,25 +17,36 @@ export function registerComputerRoutes(app: Hono, runtime: HobRuntime): void {
   const missing = (c: Context) => c.json({ error: t("没有这台电脑。") }, 404);
   const body = async (c: Context) => (await c.req.json().catch(() => null) ?? {}) as Record<string, unknown>;
 
-  app.get("/api/computers", (c) => c.json({ computers: computers.list(), missingFolders: missingFolders(runtime) }));
+  app.get("/api/computers", (c) => {
+    const here = computers.hereView();
+    return c.json({
+      computers: computers.list(),
+      ...(here ? { here } : {}),
+      ...(here && isRunningInContainer() ? { container: true as const } : {}),
+      missingFolders: missingFolders(runtime),
+    });
+  });
   app.post("/api/computers/pairings", async (c) => {
     try {
       const data = await body(c);
       if (data.address !== undefined && typeof data.address !== "string") {
         return c.json({ error: t("地址格式无效。") }, 400);
       }
-      const origin = requestOrigin(c.req.raw);
-      const prefix = forwardedPrefix(c.req.header("x-forwarded-prefix"));
-      const current = origin ? `${origin.origin}${prefix}` : undefined;
-      const { address, addresses } = pickHobAddress(runtime, current, data.address);
-      return c.json(computers.startPairing(address, { addresses }), 201);
+      const { address, addresses } = pickHobAddress(runtime, openedAddress(c), data.address);
+      return c.json(computers.startPairing(address, { addresses, temporary: data.temporary === true }), 201);
     }
     catch (error) { return failed(c, error); }
   });
   app.patch("/api/computers/:id", async (c) => {
     try {
-      const view = computers.update(c.req.param("id"), await body(c));
+      const view = await computers.patch(c.req.param("id"), await body(c));
       return view ? c.json(view) : missing(c);
+    } catch (error) { return failed(c, error); }
+  });
+  app.post("/api/computers/:id/agents", async (c) => {
+    try {
+      const agents = await computers.detectAgents(c.req.param("id"));
+      return agents ? c.json(agents) : missing(c);
     } catch (error) { return failed(c, error); }
   });
   app.post("/api/computers/:id/folders", async (c) => {

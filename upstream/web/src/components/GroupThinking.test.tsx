@@ -275,11 +275,11 @@ describe("GroupThinking 群成员实时活动", () => {
     // 具体活动、工具和压缩态不换轮换说法
     state.groupActivity["g-home"] = {
       hob: { state: "thinking", label: "正在核对备份清单", startedAt: "2026-11-27T09:00:00.000Z" },
-      server: { state: "compacting", label: "正在压缩上下文…", startedAt: "2026-11-27T09:00:00.000Z" },
+      server: { state: "compacting", label: "正在整理前面的对话…", startedAt: "2026-11-27T09:00:00.000Z" },
     };
     html = renderToStaticMarkup(<Chat />);
     expect(html).toContain("Hob：正在核对备份清单");
-    expect(html).toContain("服务器：正在压缩上下文…");
+    expect(html).toContain("服务器：正在整理前面的对话…");
     expect(thinkingPhraseList().every((p) => !html!.includes(p))).toBe(true);
 
     // 英文界面按英文格式显示

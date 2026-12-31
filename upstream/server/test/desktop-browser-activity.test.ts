@@ -212,4 +212,33 @@ describe("browser activity observation", () => {
       expect(f.state()).toBeUndefined();
     } finally { f.observer.dispose(); }
   });
+
+  it("skips follow-up focus evaluations for script execution and reuses cached geometry across navigations", async () => {
+    const f = setup();
+    try {
+      // First navigation measures geometry once.
+      await f.command("Page.navigate", { url: "https://example.org/one" }, 100);
+      expect(f.sent).toHaveLength(1);
+      // Subsequent navigations and reloads reuse cached geometry without re-injecting Runtime.evaluate.
+      await f.command("Page.navigate", { url: "https://example.org/two" }, 101);
+      await f.command("Page.reload", {}, 102);
+      expect(f.sent).toHaveLength(1);
+      // Script commands with userGesture do not chase with GEOMETRY_AND_FOCUS on completion.
+      await f.command("Runtime.callFunctionOn", { userGesture: true, functionDeclaration: "() => 1" }, 103);
+      await f.command("Runtime.evaluate", { userGesture: true, expression: "1 + 1" }, 104);
+      expect(f.response(103, 1)).toBe(false);
+      expect(f.response(104, 2)).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(f.sent).toHaveLength(1);
+      // Input/focus commands still trigger a follow-up focus query.
+      await f.command("DOM.focus", { nodeId: 5 }, 105);
+      f.response(105);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(f.sent).toHaveLength(2);
+      await f.command("Input.dispatchKeyEvent", { type: "keyDown", key: "a" }, 106);
+      f.response(106);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(f.sent).toHaveLength(3);
+    } finally { f.observer.dispose(); }
+  });
 });

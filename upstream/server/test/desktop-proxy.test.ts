@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { statSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Approval, DesktopScreen, Job } from "../../shared/types.ts";
 import { dbFile } from "../src/db.ts";
 import { answerApproval, answerCard } from "../src/actions.ts";
@@ -32,6 +32,7 @@ import {
 } from "../src/desktop-screens.ts";
 import { createApp } from "../src/http.ts";
 import { buildRouterTools } from "../src/router-tools.ts";
+import { saveLoginAuto } from "../src/login-auto.ts";
 import { readSecrets, writeSecret } from "../src/secrets.ts";
 import { DesktopToolSession, redactDesktopOutput } from "../src/desktop-tools.ts";
 import { buildWorkerDesktopScreenTool } from "../src/desktop-screen-tools.ts";
@@ -507,6 +508,46 @@ describe("P2A-5 desktop-proxy 校验与脱敏原语", () => {
     expect(scrubbed).not.toContain("u9:p9");
     expect(scrubbed).toContain("[已隐藏]");
   });
+
+  it("支持常见静态住宅/ISP 代理凭据格式（特殊字符、国家/session 参数、IPv4/IPv6/域名与四协议）并完整脱敏", () => {
+    const creds = {
+      username: "acct-isp_01.country-us+session-ab_99=v2",
+      password: "P@ss:w0rd+1=2#3?4;5,6/7",
+    };
+    const targets: Array<{ protocol: "http" | "https" | "socks5"; host: string; port: number }> = [
+      { protocol: "http", host: "isp-exit.example.net", port: 8080 },
+      { protocol: "https", host: "203.0.113.10", port: 8443 },
+      { protocol: "socks5", host: "2001:db8::1", port: 1080 },
+    ];
+    for (const target of targets) {
+      const runtimeUrl = buildRuntimeProxyUrl(target, creds);
+      const parsed = parseDesktopProxyUrl(runtimeUrl, { allowCredentials: true });
+      expect(parsed.info).toEqual({
+        protocol: target.protocol,
+        host: target.host,
+        port: target.port,
+        hasAuth: true,
+      });
+      expect(parsed.username).toBe(creds.username);
+      expect(parsed.password).toBe(creds.password);
+
+      const pairRaw = `${creds.username}:${creds.password}`;
+      const pairEnc = `${encodeURIComponent(creds.username)}:${encodeURIComponent(creds.password)}`;
+      const b64 = Buffer.from(pairRaw, "utf8").toString("base64");
+      const scrubbed = redactDesktopProxySecrets(`err ${pairRaw} | ${pairEnc} | ${b64}`, [creds]);
+      expect(scrubbed).not.toContain(creds.username);
+      expect(scrubbed).not.toContain(creds.password);
+      expect(scrubbed).not.toContain(encodeURIComponent(creds.password));
+      expect(scrubbed).not.toContain(b64);
+    }
+    const socks5h = parseDesktopProxyUrl(
+      `socks5h://${encodeURIComponent(creds.username)}:${encodeURIComponent(creds.password)}@isp.example.net:1080`,
+      { allowCredentials: true },
+    );
+    expect(socks5h.protocol).toBe("socks5");
+    expect(socks5h.username).toBe(creds.username);
+    expect(socks5h.password).toBe(creds.password);
+  });
 });
 
 describe("P2A-5 出口代理预设、凭据隔离存储、受保护配置与零泄露", () => {
@@ -746,6 +787,46 @@ describe("P2A-5 出口代理预设、凭据隔离存储、受保护配置与零�
     expect(toolText(shownAfter)).toContain("已配置");
     expect(toolText(shownAfter)).not.toContain(cardUser);
     expect(toolText(shownAfter)).not.toContain(cardPass);
+  });
+});
+
+describe("助手给自己的长期屏设要账号密码的代理", () => {
+  it("账号密码从密码库按名字取：没允许先去 use_secret，允许后存在这块屏幕上，不出现在参数和结果里", async () => {
+    const hob = makeTempHob();
+    const sim = await startSimDesktopd();
+    hob.runtime.settings.setDesktop(hob.runtime.settings.get().revision, { url: sim.url, enabled: true });
+    writeSecret(hob.home, "desktop:token", sim.token);
+    const { plugins } = hob.runtime, login = { id: "i1", name: "家里出口", username: "exit-user", uris: [] };
+    vi.spyOn(plugins, "vaultName").mockReturnValue(undefined);
+    vi.spyOn(plugins, "credentialProviders").mockReturnValue([{ pluginId: "vault", providerName: "密码库", service: "vault", role: "list", toolName: "list" }] as never);
+    vi.spyOn(plugins, "callCredential").mockImplementation((async (_provider: unknown, args: { id?: string }) => args.id ? { ...login, password: "Exit-Pass-42" } : { logins: [login] }) as never);
+    vi.spyOn(plugins, "fillsTotp").mockReturnValue(false);
+    vi.spyOn(plugins, "usesPasskeys").mockReturnValue(false);
+    const tool = buildRouterTools(hob.runtime, "hob").find((item) => item.name === "desktop_screen")!;
+    const run = (params: object) => tool.execute("p", params as never);
+    const wanted = { action: "create", kind: "named", name: "出口屏", switch: false, proxy: "https://exit.example.net:443", proxy_secret: "家里出口" };
+
+    const early = await run(wanted);
+    expect(early.isError).toBe(true);
+    expect(toolText(early)).toContain("先调 use_secret");
+    expect(hob.runtime.desktopScreens.listForAssistant("hob").some((meta) => meta.name === "出口屏")).toBe(false);
+
+    saveLoginAuto(hob.home, { provider: "vault", itemId: "i1", host: "家里出口", username: "Hob", assistantId: "hob" });
+    expect(toolText(await run({ ...wanted, kind: "ephemeral" }))).toContain("只有长期屏");
+    expect(toolText(await run({ ...wanted, proxy: undefined }))).toContain("要和 proxy 一起填");
+    const made = await run(wanted);
+    expect(made.isError).toBeUndefined();
+    const meta = hob.runtime.desktopScreens.listForAssistant("hob").find((item) => item.name === "出口屏")!;
+    expect(meta).toMatchObject({ loginIsolation: "isolated", proxy: { protocol: "https", host: "exit.example.net", port: 443, hasAuth: true } });
+    expect(toolText(made) + JSON.stringify(meta)).not.toMatch(/exit-user|Exit-Pass-42/);
+    await hob.runtime.desktopScreens.ensureScreenReady(meta.id, "browser");
+    expect(sim.requests.find((request) => request.path.endsWith(`/screens/${meta.id}/browser/start`))?.body.proxyUrl ?? JSON.stringify(sim.requests.at(-1)!.body)).toContain("exit-user:Exit-Pass-42@exit.example.net");
+
+    // 已有的屏幕也能换上
+    const plain = await hob.runtime.desktopScreens.createScreen({ assistantId: "hob", kind: "named", name: "旧屏", loginIsolation: "isolated" });
+    expect((await run({ action: "update", screen_id: plain.id, proxy: "socks5://exit.example.net:1080", proxy_secret: "家里出口" })).isError).toBeUndefined();
+    expect(readSecrets(hob.home)[screenProxySecretKey(plain.id)]).toContain("Exit-Pass-42");
+    vi.restoreAllMocks();
   });
 });
 

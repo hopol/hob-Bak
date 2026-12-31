@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { WebSocket, type RawData } from "ws";
 import { t } from "../../shared/i18n.ts";
 import type { DesktopProxyPreset, DesktopProxyPresetView, DesktopView } from "../../shared/types.ts";
@@ -12,12 +12,15 @@ import {
   type ProxyRedactInput,
 } from "./desktop-proxy.ts";
 import { failureReason } from "./failure-reason.ts";
+import { browserName, findBrowser } from "./local-browser.ts";
+import { LocalDesktop, localDesktopDir } from "./local-desktop.ts";
 import { relayFetch } from "./network-proxy.ts";
 import { limitsOf } from "./quota.ts";
 import { DesktopLink, listDesktops, type DesktopState } from "./sandbox/desktop-link.ts";
 import { sandboxSocket } from "./sandbox/workspace.ts";
 import { readSecrets } from "./secrets.ts";
 import type { SettingsStore } from "./settings.ts";
+import { isRunningInContainer } from "./tailscale.ts";
 
 const PACE = 8 * 1024 * 1024;
 
@@ -52,44 +55,79 @@ export class DesktopHttpError extends Error {
 export class DesktopService {
   /** 服务器给每个人开的云桌面；没有就只能连自己填的 */
   private link?: DesktopLink;
+  /** 没有部署云桌面时用的本机浏览器 */
+  private browser?: LocalDesktop;
+  private found?: { at: number; wanted?: string; path?: string };
   /** 桌面刚被叫起来 */
   onWake?: () => void;
 
-  constructor(private home: string, private settings: SettingsStore, private env: NodeJS.ProcessEnv = process.env) {}
+  constructor(private home: string, private settings: SettingsStore, private env: NodeJS.ProcessEnv = process.env, /** 能不能用本机的浏览器：多用户的不行 */ private allowLocal = false) {}
 
   /** 服务器版：看沙箱服务给不给云桌面，给就接上。接不上不影响别的，只是没有云桌面 */
   async start(): Promise<void> {
     const socketPath = sandboxSocket();
-    if (!socketPath || this.link || this.deployed) return;
+    if (this.deployed) return;
+    // 容器里没有浏览器，也没有这台电脑的画面
+    if (this.allowLocal && !socketPath && !this.browser && process.env.HOB_LOCAL_BROWSER !== "off" && !isRunningInContainer()) {
+      const browser = new LocalDesktop(this.home, () => ({ ...this.place(), browser: this.browserPath() }));
+      await browser.listen();
+      this.browser = browser;
+    }
+    if (!socketPath || this.link) return;
     try {
       if (!(await listDesktops(socketPath)).max) return;
-      const link = new DesktopLink(resolve(this.home), socketPath, () => {
-        const { timezone, locale } = this.settings.settings.general;
-        return { timezone, ...(locale ? { lang: locale === "en" ? "en-US" : locale } : {}) };
-      });
+      const link = new DesktopLink(resolve(this.home), socketPath, () => this.place());
       await link.listen();
       this.link = link;
     } catch (error) { console.error("云桌面没有接上：", error instanceof Error ? error.message : String(error)); }
   }
 
-  close(): void { this.link?.close(); this.link = undefined; }
+  close(): void { this.link?.close(); this.browser?.close(); this.link = this.browser = undefined; }
 
-  /** 现在用的是不是服务器给他开的那个：主人自己填了地址的照旧用自己的 */
-  private get own(): DesktopLink | undefined {
-    return this.link && !this.deployed && !this.settings.settings.desktop?.url ? this.link : undefined;
+  private place(): { timezone: string; lang?: string } {
+    const { timezone, locale } = this.settings.settings.general;
+    return { timezone, ...(locale ? { lang: locale === "en" ? "en-US" : locale } : {}) };
   }
+
+  /** 本机的浏览器在哪。界面状态经常要问，隔几秒才重新找一次 */
+  private browserPath(): string | undefined {
+    const wanted = this.settings.settings.desktop?.browserPath;
+    if (!this.found || this.found.wanted !== wanted || Date.now() - this.found.at > 5_000) this.found = { at: Date.now(), wanted, path: findBrowser({ wanted }) };
+    return this.found.path;
+  }
+
+  /** 现在用的是不是不用填地址的那种（服务器给他开的，或者本机浏览器）：自己填了地址的照旧用自己的 */
+  private get own(): DesktopLink | LocalDesktop | undefined {
+    const own = this.link ?? (this.browser && this.browserPath() ? this.browser : undefined);
+    return own && !this.deployed && !this.settings.settings.desktop?.url ? own : undefined;
+  }
+  /** 轮到用本机浏览器时才有；browser 是找到的那个，没找到就没有 */
+  get local(): { browser?: string; path?: string } | undefined {
+    if (!this.browser || this.link || this.deployed || this.settings.settings.desktop?.url) return undefined;
+    const found = this.browserPath(), path = this.settings.settings.desktop?.browserPath;
+    return { ...(found ? { browser: browserName(found) } : {}), ...(path ? { path } : {}) };
+  }
+  /** 只有浏览器，没有别的桌面程序，也不能在里面跑命令 */
+  get browserOnly(): boolean { return this.browser !== undefined && this.own === this.browser; }
   /** 他能不能用；没有这项功能时是 undefined */
   get managed(): { allowed: boolean } | undefined {
     return this.own && { allowed: limitsOf(this.home).desktop !== false };
   }
   /** 服务器给每个人开的那种，开关开着：闲置停了也不算断开，点开或者助手要用时自动启动 */
   get wakes(): boolean { const { managed, enabled } = this.configuration(); return Boolean(managed) && enabled; }
-  async state(): Promise<DesktopState | undefined> { return this.own?.state(); }
+  async state(): Promise<Partial<DesktopState> | undefined> { return this.own?.state(); }
   /** 他自己关掉了，或者管理员不给用了 */
   async stop(): Promise<void> { await this.own?.stop(); }
 
   get deployed(): boolean {
     return !!(this.env.HOB_DESKTOP_URL && this.deploymentToken());
+  }
+
+  /** 提示词里要写的：这块屏幕的文件在哪，是不是只有浏览器 */
+  promptPlace(screenId: string): { desktopFiles: string; browserOnly?: true } {
+    return this.browserOnly
+      ? { desktopFiles: join(localDesktopDir(this.home), "files", screenId), browserOnly: true }
+      : { desktopFiles: `/data/files/${screenId}` };
   }
 
   token(): string {
@@ -153,6 +191,7 @@ export class DesktopService {
     const { token: _token, ...view } = this.configuration();
     return {
       ...view,
+      ...(this.local ? { local: this.local } : {}),
       proxyPresets: this.proxyPresetViews(),
       ...(this.defaultProxyPresetId() ? { defaultProxyPresetId: this.defaultProxyPresetId() } : {}),
     };

@@ -63,8 +63,24 @@ describe("设置 → 多用户", () => {
     const { user, release } = await gateway.pool.acquire(mia.id);
     release();
     const mine = user.app.routes.filter(({ path }) => path.startsWith(PAGE));
-    expect(new Set(mine.map(({ method, path }) => `${method} ${path}`)).size).toBe(5);
+    expect(new Set(mine.map(({ method, path }) => `${method} ${path}`)).size).toBe(7);
     for (const { method, path } of mine) expect((await ask(method, path.replace(":id", mia.id), mia.cookie, method === "GET" ? undefined : { disabled: false })).status, `${method} ${path}`).toBe(404);
+  });
+
+  it("主人登记服务方的登录应用：密钥只存不给看，编号没换可以不重填；内容不对不收", async () => {
+    expect(await view()).toMatchObject({ signInApps: [], callbackUrl: `${BASE}/api/plugins/oauth/callback` });
+    expect((await ask("PUT", `${PAGE}/sign-in-apps/photos`, owner, { clientSecret: "shh" })).status).toBe(400);
+    expect((await ask("PUT", `${PAGE}/sign-in-apps/photos`, owner, { clientId: "app-1", clientSecret: "shh-secret" })).status).toBe(200);
+    const saved = await view();
+    expect(saved.signInApps).toMatchObject([{ id: "photos", plugins: [], clientId: "app-1", hasSecret: true, updatedAt: expect.any(String) }]);
+    expect(JSON.stringify(saved)).not.toContain("shh-secret");
+    expect(JSON.stringify((await settings(mia.cookie)))).not.toContain("app-1");
+    await ask("PUT", `${PAGE}/sign-in-apps/photos`, owner, { clientId: "app-1", plugins: [] });
+    expect((await view()).signInApps[0]).toMatchObject({ hasSecret: true });
+    await ask("PUT", `${PAGE}/sign-in-apps/photos`, owner, { clientId: "app-2" });
+    expect((await view()).signInApps[0]).toMatchObject({ clientId: "app-2", hasSecret: false });
+    expect((await ask("DELETE", `${PAGE}/sign-in-apps/photos`, owner)).status).toBe(200);
+    expect((await view()).signInApps).toEqual([]);
   });
 
   it("没动过：注册默认关着；主人对话和任务用的模型直接给大家用，主人换了模型大家跟着换", async () => {

@@ -9,6 +9,7 @@ import { Avatar } from "../sprites.tsx";
 import {
   closeSub,
   deletePassword,
+  deleteSignIn,
   exportPasswords,
   importPasswords,
   importPasswordsFromPlugin,
@@ -21,7 +22,6 @@ import {
   removePluginLoginAuto,
   restorePassword,
   savePassword,
-  saveSettings,
   useApp,
 } from "../store.ts";
 import { DialogShell } from "./DialogShell.tsx";
@@ -30,8 +30,7 @@ import { ErrorState } from "./ErrorState.tsx";
 import { PasswordDetailView } from "./PasswordDetail.tsx";
 import { PasswordForm, buildPasswordPayload, type PasswordFormValues } from "./PasswordForm.tsx";
 import { PluginBadge, PluginIcon } from "./Plugins.tsx";
-import { pluginName, pluginOverallStatus } from "./plugin-meta.ts";
-import { Select } from "./Select.tsx";
+import { confirmVaultSwitch, pluginName, pluginOverallStatus } from "./plugin-meta.ts";
 import { Group, PageHead, SubBack } from "./SettingsParts.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
 import { useMenu } from "./use-menu.ts";
@@ -458,12 +457,8 @@ export function PasswordsSection() {
     [plugins],
   );
   const externalManagers = useMemo(
-    () => (plugins ?? []).filter((item) => item.plugin.id !== "vault" && Boolean(item.credentialRoles?.length)),
+    () => (plugins ?? []).filter((item) => item.plugin.id !== "vault" && item.vault),
     [plugins],
-  );
-  const savableExternalManagers = useMemo(
-    () => externalManagers.filter((item) => item.credentialRoles?.includes("save")),
-    [externalManagers],
   );
 
   // 为已安装的其他密码管理器拉取条目计数
@@ -502,6 +497,8 @@ export function PasswordsSection() {
     try {
       const updated = await patchPlugin("vault", patch);
       setPlugins((current) => current ? current.map((item) => (item.plugin.id === "vault" ? updated : item)) : current);
+      // 启用它会停用别的密码库
+      if (patch.enabled) await reloadPlugins();
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : String(caught));
     } finally {
@@ -514,6 +511,18 @@ export function PasswordsSection() {
     try {
       const updated = await removePluginLoginAuto("vault", host, username);
       setPlugins((current) => current ? current.map((item) => (item.plugin.id === "vault" ? updated : item)) : current);
+    } catch (caught) {
+      notify(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const removeSignIn = async (id: string) => {
+    setBusyAction(`sign-in:${id}`);
+    try {
+      await deleteSignIn(id);
+      await reload();
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : String(caught));
     } finally {
@@ -640,7 +649,6 @@ export function PasswordsSection() {
   const vaultEnabled = vaultPlugin ? vaultPlugin.plugin.enabled : true;
   const allAssistants = s.assistants ?? [];
   const selectedAssistants = vaultPlugin?.plugin.assistants ?? allAssistants.map((a) => a.id);
-  const saveTo = s.settings.settings.general.passwordsSaveTo ?? "";
 
   return (
     <>
@@ -758,6 +766,26 @@ export function PasswordsSection() {
         </Group>
       )}
 
+      {data?.signIns?.length ? (
+        <Group>
+          <div className="lbl">{t("使用第三方账号登录的网站")}</div>
+          <div className="group-card pw-list">
+            {data.signIns.map((item) => (
+              <div className="pw-del-row" key={item.id}>
+                <span className="pw-avatar" aria-hidden="true">{item.hosts[0]!.slice(0, 1).toUpperCase()}</span>
+                <div className="pw-row-main">
+                  <div className="pw-row-name">{item.hosts[0]}</div>
+                  <div className="pw-row-sub">{[item.username, item.via].filter(Boolean).join(" · ")}</div>
+                </div>
+                <button type="button" className="pw-link-btn" aria-label={t("删除 {name}", { name: item.hosts[0]! })} disabled={busyAction !== null} onClick={() => void removeSignIn(item.id)}>
+                  {t("删除")}
+                </button>
+              </div>
+            ))}
+          </div>
+        </Group>
+      ) : null}
+
       {vaultPlugin ? (
         <Group>
           <div className="lbl">{t("登录网站时")}</div>
@@ -774,7 +802,7 @@ export function PasswordsSection() {
                 aria-label={t("让助手使用这里的登录")}
                 aria-checked={vaultEnabled}
                 disabled={busyAction !== null}
-                onClick={() => void patchVault({ enabled: !vaultEnabled }, "enabled")}
+                onClick={() => { if (vaultEnabled || confirmVaultSwitch(t("自带密码库"), "vault", plugins ?? [])) void patchVault({ enabled: !vaultEnabled }, "enabled"); }}
               />
             </div>
 
@@ -861,7 +889,7 @@ export function PasswordsSection() {
                 {vaultPlugin.autoLogins?.length ? (
                   <div className="pw-sub-block">
                     <div className="pw-sub-head">
-                      <span className="pw-switch-title">{t("不用每次批准的网站")}</span>
+                      <span className="pw-switch-title">{t("无需每次批准的登录和密钥")}</span>
                       <span className="pw-sub-meta">{t("{n} 个", { n: vaultPlugin.autoLogins.length })}</span>
                     </div>
                     <div className="pw-auto-list">
@@ -917,40 +945,19 @@ export function PasswordsSection() {
                         </div>
                       </div>
                     </button>
-                    <button
-                      type="button"
-                      className="hob-btn"
-                      disabled={busyAction !== null}
-                      onClick={() => void migrateFromPlugin(manager)}
-                    >
-                      {migrating ? t("正在复制…") : t("复制到这里")}
-                    </button>
+                    {manager.credentialRoles?.includes("secret") ? (
+                      <button
+                        type="button"
+                        className="hob-btn"
+                        disabled={busyAction !== null}
+                        onClick={() => void migrateFromPlugin(manager)}
+                      >
+                        {migrating ? t("正在复制…") : t("复制到这里")}
+                      </button>
+                    ) : null}
                   </div>
                 );
               })}
-
-              {savableExternalManagers.length > 0 ? (
-                <div className="pw-save-to">
-                  <span className="pw-save-to-label">{t("新登录存到")}</span>
-                  <Select
-                    aria-label={t("新登录存到")}
-                    align="right"
-                    value={savableExternalManagers.some((m) => m.plugin.id === saveTo) ? saveTo : ""}
-                    onChange={(next) => {
-                      void saveSettings({ general: { passwordsSaveTo: next } }).then((ok) => {
-                        if (ok) notify(t("已保存"));
-                      });
-                    }}
-                    options={[
-                      { value: "", label: t("自带密码") },
-                      ...savableExternalManagers.map((manager) => ({
-                        value: manager.plugin.id,
-                        label: pluginName(manager.manifest, manager.plugin.id),
-                      })),
-                    ]}
-                  />
-                </div>
-              ) : null}
             </>
           ) : (
             <div className="pw-ext-row">
@@ -960,7 +967,7 @@ export function PasswordsSection() {
                 </div>
                 <div className="pw-ext-info">
                   <div className="pw-ext-name">Bitwarden</div>
-                  <div className="pw-ext-meta">{t("连接外部密码管理器，与自带密码同时使用。")}</div>
+                  <div className="pw-ext-meta">{t("改用 Bitwarden 保存登录，自带密码库会停用。")}</div>
                 </div>
               </div>
               <button

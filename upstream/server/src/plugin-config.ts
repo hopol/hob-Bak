@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { currentLocale } from "../../shared/i18n.ts";
 import { isSemver } from "../../shared/plugin-version.ts";
 import { parsePluginHooks, pluginHookDescription, pluginHookSignature, type PluginHookDeclaration } from "../../shared/plugin-hooks.ts";
 import type { PluginProviderSpec } from "../../shared/types.ts";
@@ -145,6 +146,20 @@ export function avatarSeriesDeclarations(manifest: unknown): string[] {
   return out;
 }
 
+export interface PluginClientDeclaration { id: string; clientId: string; clientSecret?: string }
+/** `extensions["com.hob.plugins"].client`：哪两个配置项是登录应用的编号和密钥。服务器的主人可以按 id 登记一份给大家用。 */
+export function clientDeclaration(manifest: unknown): PluginClientDeclaration | undefined {
+  const extensions = isRecord(manifest) ? manifest.extensions : undefined;
+  const hob = isRecord(extensions) ? extensions["com.hob.plugins"] : undefined;
+  if (!isRecord(hob) || hob.client === undefined) return undefined;
+  const { client } = hob, declared = isRecord(manifest) && isRecord(manifest.userConfig) ? manifest.userConfig : {};
+  if (!isRecord(client) || typeof client.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(client.id)) throw new Error("client.id 必须是小写字母、数字和短横线");
+  for (const key of client.clientSecret === undefined ? ["clientId"] : ["clientId", "clientSecret"]) {
+    if (typeof client[key] !== "string" || !Object.hasOwn(declared, client[key])) throw new Error(`client.${key} 必须是 userConfig 里的一个配置项`);
+  }
+  return client as unknown as PluginClientDeclaration;
+}
+
 export function profileDeclaration(manifest: unknown): PluginProfilesDeclaration | null {
   if (!isRecord(manifest)) return null;
   const extensions = manifest.extensions;
@@ -186,6 +201,7 @@ export function pluginConfig(manifest: unknown, mcp: unknown): PluginConfig {
   // 一个服务能不能多开是插件作者定的：同一个时间只能跑一份的服务声明 singleConnection；startTimeout 为连接时的启动时限（秒）
   for (const [name, server] of Object.entries(resolvedMcp.mcpServers)) {
     if (!isRecord(server)) continue;
+    if (server.api !== undefined) checkApiService(`mcpServers.${name}`, server);
     if (server.singleConnection !== undefined && typeof server.singleConnection !== "boolean") {
       throw new Error(`mcpServers.${name}.singleConnection 必须是布尔值`);
     }
@@ -196,16 +212,20 @@ export function pluginConfig(manifest: unknown, mcp: unknown): PluginConfig {
   const raw = manifest.userConfig ?? {};
   binDeclaration(manifest);
   const profiles = profileDeclaration(manifest);
-  if (profiles && isRecord(resolvedMcp.mcpServers) && Object.values(resolvedMcp.mcpServers).some(server => isRecord(server) && server.oauth !== undefined)) throw new Error("支持多个 profile 的插件暂时不能用 OAuth 登录");
+  if (profiles && isRecord(resolvedMcp.mcpServers) && Object.values(resolvedMcp.mcpServers).some(server => isRecord(server) && (server.oauth !== undefined || server.api !== undefined))) throw new Error("支持多个 profile 的插件暂时不能用 OAuth 登录，也不能用 api");
   // 钩子的处理程序必须是这个插件自己声明的服务里的工具
   hookDeclarations(manifest).forEach((hook, index) => {
     if (!isRecord(resolvedMcp.mcpServers) || !isRecord(resolvedMcp.mcpServers[hook.service])) throw new Error(`hooks[${index}].service 指向未声明的服务：${hook.service}`);
   });
   const config = parseConfigSchema(raw, "userConfig");
+  const client = clientDeclaration(manifest);
   forEachTemplate(resolvedMcp, (text, location) => {
     for (const match of text.matchAll(reference)) {
       const [, builtin, path, explicit, key] = match;
       if (builtin) continue;
+      // 登录应用可能是服务器的主人给大家用的：密钥只用来在 Hob 里换令牌，换令牌的地址也不能让填配置的人改
+      if (client && key === client.clientSecret && !location.endsWith(".oauth.clientSecret")) throw new Error(`${location} 不能用登录应用的密钥，它只能写在 oauth.clientSecret`);
+      if (client && /\.(url|oauth\.(authorizationUrl|tokenUrl|revokeUrl|authServerMetadataUrl))$/.test(location)) throw new Error(`${location} 在声明了 client 的插件里要写成固定的地址`);
       if (profiles) {
         const referenceName = explicit ? "${user_config." + key + "}" : key;
         throw new Error(`支持多个 profile 的插件用 \${hob.profiles} 读配置，不用 ${referenceName}`);
@@ -219,6 +239,31 @@ export function pluginConfig(manifest: unknown, mcp: unknown): PluginConfig {
   return config;
 }
 
+/** 配置项的名字和说明，用当前界面的语言。标准里 userConfig 只有一种文字，另一种写在 `extensions["com.hob.plugins"].fields.<键>`，例如 `{ "title": { "en": "…" } }`；没写的用原来的 */
+export function fieldTexts(manifest: Record<string, unknown>, key: string): { title?: string; description?: string } {
+  const { extensions } = manifest, hob = isRecord(extensions) ? extensions["com.hob.plugins"] : undefined;
+  const field = isRecord(hob) && isRecord(hob.fields) ? hob.fields[key] : undefined, language = currentLocale() === "en" ? "en" : "zh";
+  return Object.fromEntries((["title", "description"] as const).flatMap((name) => {
+    const texts = isRecord(field) ? field[name] : undefined, text = isRecord(texts) ? texts[language] : undefined;
+    return typeof text === "string" && text ? [[name, text]] : [];
+  }));
+}
+
+/** 只有数据的服务：`api` 指向插件里的一份 JSON，格式见 plugin-api.ts；要登录的在 `oauth` 里写两个地址。 */
+function checkApiService(name: string, server: RecordValue): void {
+  if (typeof server.api !== "string" || !/^[\w-][\w.-]*(\/[\w-][\w.-]*)*\.json$/.test(server.api)) throw new Error(`${name}.api 必须是插件里一个 .json 文件的相对路径`);
+  if (server.command !== undefined || server.url !== undefined) throw new Error(`${name} 写了 api 就不能再写 command 或 url`);
+  if (server.basic !== undefined && (!isRecord(server.basic) || typeof server.basic.username !== "string" || typeof server.basic.password !== "string")) throw new Error(`${name}.basic 要写 username 和 password`);
+  const { oauth } = server;
+  if (oauth === undefined) return;
+  if (!isRecord(oauth)) throw new Error(`${name}.oauth 必须是对象`);
+  for (const key of ["authorizationUrl", "tokenUrl", "clientId"]) if (typeof oauth[key] !== "string" || !oauth[key]) throw new Error(`${name}.oauth.${key} 必须填写`);
+  for (const key of ["authorizationUrl", "tokenUrl", "revokeUrl"]) if (oauth[key] !== undefined && !String(oauth[key]).startsWith("https://")) throw new Error(`${name}.oauth.${key} 必须是 https 地址`);
+  if (oauth.pkce !== undefined && typeof oauth.pkce !== "boolean") throw new Error(`${name}.oauth.pkce 必须是布尔值`);
+  if (oauth.tokenAuth !== undefined && !["basic", "post", "none"].includes(oauth.tokenAuth as string)) throw new Error(`${name}.oauth.tokenAuth 只能是 basic、post 或 none`);
+  if (oauth.authorizationParams !== undefined && (!isRecord(oauth.authorizationParams) || Object.values(oauth.authorizationParams).some((value) => typeof value !== "string"))) throw new Error(`${name}.oauth.authorizationParams 的每一项都必须是字符串`);
+}
+
 /** 仅替换插件协议允许引用的位置，不改变原始文件。 */
 function forEachTemplate(mcp: RecordValue, visit: (text: string, location: string) => string): RecordValue {
   const copy = structuredClone(mcp);
@@ -230,7 +275,7 @@ function forEachTemplate(mcp: RecordValue, visit: (text: string, location: strin
       if (typeof obj[key] === "string") obj[key] = visit(obj[key], location);
     };
     replace(raw, "url", `${name}.url`);
-    for (const field of ["headers", "env"]) {
+    for (const field of ["headers", "env", "query", "basic"]) {
       if (raw[field] === undefined) continue;
       if (!isRecord(raw[field])) throw new Error(`${name}.${field} 必须是对象`);
       for (const key of Object.keys(raw[field])) replace(raw[field], key, `${name}.${field}.${key}`);
@@ -244,7 +289,7 @@ function forEachTemplate(mcp: RecordValue, visit: (text: string, location: strin
     }
     if (raw.oauth !== undefined) {
       if (!isRecord(raw.oauth)) throw new Error(`${name}.oauth 必须是对象`);
-      for (const key of ["clientId", "clientSecret"]) replace(raw.oauth, key, `${name}.oauth.${key}`);
+      for (const key of ["clientId", "clientSecret", "scope", "authorizationUrl", "tokenUrl", "revokeUrl", "authServerMetadataUrl", "tokenType"]) replace(raw.oauth, key, `${name}.oauth.${key}`);
     }
   }
   return copy;

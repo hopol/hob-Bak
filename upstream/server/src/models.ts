@@ -1,4 +1,5 @@
 // 模型名单：从引擎的模型注册表拿可用的聊天模型，解析每个角色 / 每个任务用哪个模型。
+import { resolve } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type {
   Assistant,
@@ -22,7 +23,7 @@ import type {
 } from "../../shared/types.ts";
 import {
   BACKGROUND_MODEL_CATEGORIES,
-  BACKGROUND_MODEL_FALLBACK,
+  COMPACTION_THINKING,
   BACKGROUND_MODEL_LABELS,
   compactionModeOf,
   isBackgroundModelCategory,
@@ -40,7 +41,8 @@ import {
   thinkingPlan,
 } from "../../shared/thinking.ts";
 import type { PiHost } from "./pi.ts";
-import { admin, ownKeysOf } from "./quota.ts";
+import { ownKeysOf } from "./quota.ts";
+import { modelUnavailable } from "./text.ts";
 import { isHostHome } from "./user-context.ts";
 
 // 思考档的规则（档位、默认范围、默认字符、规整）在 shared/thinking.ts：前后端和假后端共用一份。
@@ -49,6 +51,12 @@ export { THINKING_LEVELS, isThinkingLevel };
 /** 共用模型在用的人那边的服务商 id（oauth-policy.ts 的 RESERVED_PROVIDER_IDS 里留着，别人不能起这个名）。 */
 export const SHARED_PROVIDER = "hob-shared";
 export const isShared = (ref: string): boolean => ref.startsWith(`${SHARED_PROVIDER}/`);
+
+const offered = new Map<string, () => boolean>();
+/** 登记怎么看有没有共用模型给这个人；上游暂时坏了的也算给着 */
+export const offerModels = (home: string, any: () => boolean): void => { offered.set(resolve(home), any); };
+/** 有没有共用模型给这个人；没登记过的当有 */
+export const givenModels = (home: string): boolean => offered.get(resolve(home))?.() ?? true;
 
 /** 保存自定义思考档前的校验：不合法就报错（http 回 400），界面原样显示原因。 */
 export function checkThinkingMap(raw: unknown): ThinkingLevelMapSetting {
@@ -120,7 +128,7 @@ export class ModelCatalog {
   /** 管理员排在第一个的共用模型 */
   private firstShared?: string;
   /** 服务方给共用模型写的用途，按模型的引用 */
-  sharedUses: Record<string, Pick<ModelInfo, "note" | "scores">> = {};
+  sharedUses: Record<string, Partial<Pick<ModelInfo, "name" | "note" | "scores">>> = {};
   private loadedAt = 0;
   private loading?: Promise<void>;
   private generation = 0;
@@ -164,9 +172,10 @@ export class ModelCatalog {
    * 设置里选着的这个，现在实际用哪个。共用模型归管理员挑，换供应商、下架时选着它的人没做错什么，也没法自己修：
    * 换成现在还提供的第一个（对话里会说一声，见 Router 的 noteSwap）。自己填 Key 的删掉了就是没有，不替他换成别的花钱；
    * 管理员不让他用自己的 Key 时，他原来选的也换成共用的第一个，让用了自己恢复。
+   * 共用的一个都没有了，就用他自己选的默认对话模型。
    */
   current(ref: string): ModelInfo | undefined {
-    return this.find(ref) ?? ((isShared(ref) || !ownKeysOf(this.pi.home)) && this.firstShared ? this.find(this.firstShared) : undefined);
+    return this.find(ref) ?? (isShared(ref) || !ownKeysOf(this.pi.home) ? this.find(this.firstShared ?? this.settings().conversation.ref) : undefined);
   }
 
   async get(maxAgeMs = 30_000): Promise<ModelInfo[]> {
@@ -203,7 +212,7 @@ export class ModelCatalog {
     this.firstShared = first && `${first.provider}/${first.id}`;
     const nextList = models
       .map((model) => infoOf(model, this.settings()))
-      .map((info) => ({ ...info, ...this.sharedUses[info.ref] }))
+      .map((info) => { const { name, ...use } = this.sharedUses[info.ref] ?? {}; return { ...info, ...use, ...(name ? { name: t(name) } : {}) }; })
       .filter((model) => {
         const deadline = usability.get(model.provider);
         return deadline === undefined || currentNow < deadline;
@@ -435,10 +444,9 @@ function missingModel(): NoModelError {
   return new NoModelError(NO_MODEL_NOTE);
 }
 
-/** 同上，按是谁来说：别人用的是服务方给的模型，不叫他去配。 */
-export const noModelNote = (home: string): string => (isHostHome(home) ? NO_MODEL_NOTE : ownKeysOf(home)
-  ? t("模型服务暂不可用，请稍后再试。如仍无法使用，请联系{admin}，或在「设置 → 服务商」中添加自己的 API Key。", { admin: admin() })
-  : t("模型服务暂不可用，请稍后再试。如仍无法使用，请联系{admin}。", { admin: admin() }));
+/** 同上，按是谁来说：用着服务方给的模型的，不叫他去配；没有给、能用自己 Key 的，请他添加。 */
+export const noModelNote = (home: string): string => (isHostHome(home) ? NO_MODEL_NOTE : ownKeysOf(home) && !givenModels(home)
+  ? t("尚无可用模型。请在「设置 → 服务商」中添加自己的 API Key。") : modelUnavailable());
 
 /** Router 这一轮用哪个模型：助手自己的对话模型，没有就全局。 */
 export function conversationPick(settings: ModelSettings, assistant: Assistant): ModelPick {
@@ -469,7 +477,7 @@ function capThinking(level: ThinkingLevel, max: ThinkingLevel | undefined): Thin
  * 后台功能统一模型解析：
  * 1. 该分类单独选了模型且当前可用 -> 使用它；
  * 2. 单独选了但不可用（服务商已删或未配置 Key）-> 记一条告警日志，退回该分类的默认模型；
- * 3. 未单独选 -> 辅助跟随对话模型，动态跟随任务执行模型，整理跟随当前会话模型。
+ * 3. 未单独选 -> 跟随任务执行模型（助手自己有默认任务模型的用它的）。
  * 默认模型同样未配置或不可用时返回 undefined。
  */
 export function backgroundModelPick(
@@ -479,7 +487,6 @@ export function backgroundModelPick(
   options: BackgroundModelOptions = {},
 ): ModelPick | undefined {
   const warn = options.warn ?? console.warn;
-  const fallbackRole = BACKGROUND_MODEL_FALLBACK[category];
   const explicit = savedBackgroundModel(settings, category);
   if (explicit) {
     const info = catalog.current(explicit.ref);
@@ -490,25 +497,14 @@ export function backgroundModelPick(
         thinking: fitThinking(thinkingLevelsOf(info), wanted),
       };
     }
-    const fallbackLabel =
-      fallbackRole === "work" ? "任务执行模型" : fallbackRole === "session" ? "当前会话模型" : "对话模型";
-    warn(`[hob] 后台功能「${BACKGROUND_MODEL_LABELS[category]}」配置的模型 ${explicit.ref} 当前不可用，已退回${fallbackLabel}。`);
+    warn(`[hob] 后台功能「${BACKGROUND_MODEL_LABELS[category]}」配置的模型 ${explicit.ref} 当前不可用，已退回任务执行模型。`);
   }
 
   let fallback: ModelPick;
-  if (fallbackRole === "work") {
-    try {
-      fallback = jobModel({ settings, assistant: options.assistant ?? GLOBAL_ASSISTANT_STUB, catalog }).model;
-    } catch {
-      return undefined;
-    }
-  } else {
-    try {
-      fallback = conversationPick(settings, options.assistant ?? GLOBAL_ASSISTANT_STUB);
-    } catch (error) {
-      if (error instanceof NoModelError) return undefined;
-      throw error;
-    }
+  try {
+    fallback = jobModel({ settings, assistant: options.assistant ?? GLOBAL_ASSISTANT_STUB, catalog }).model;
+  } catch {
+    return undefined;
   }
   const info = catalog.current(fallback.ref);
   if (!info) return undefined;
@@ -519,37 +515,21 @@ export function backgroundModelPick(
   };
 }
 
-/**
- * 解析长对话压缩摘要模型：优先采用「设置 → 模型 → 后台功能 → 整理（upkeep）」里单独指定的可用模型；
- * 未单独指定或不可用时返回 undefined，调用方直接使用当前会话模型（避免覆写话题/群/任务自带模型）。
- */
-export function resolveUpkeepSummaryModelRef(
-  settings: ModelSettings,
-  catalog: ModelCatalog,
-  options: { warn?: (message: string) => void } = {},
-): string | undefined {
-  const explicit = savedBackgroundModel(settings, "upkeep");
-  if (!explicit) return undefined;
-  const info = catalog.current(explicit.ref);
-  if (info) return info.ref;
-  const warn = options.warn ?? console.warn;
-  warn(`[hob] 后台功能「${BACKGROUND_MODEL_LABELS.upkeep}」配置的模型 ${explicit.ref} 当前不可用，已退回当前会话模型。`);
-  return undefined;
-}
-
-/** 构造 PiHost.open 共用的压缩摘要选项（整理模型解析、压缩方式与会话时区），供 Router 与 Worker 复用。 */
-export function compactionSummaryOptions<TModel>(runtime: {
+/** 构造 PiHost.open 共用的压缩摘要选项（整理模型和思考档、压缩方式与会话时区），供 Router 与 Worker 复用。一个可用的都没有时用当前会话模型。 */
+export function compactionSummaryOptions<TModel extends { provider: string; id: string }>(runtime: {
   settings: { settings: { models: ModelSettings; general: { timezone?: string } } };
   models: ModelCatalog;
   pi: { model: (ref: string) => Promise<TModel> };
-}): {
+}, assistant?: Assistant): {
   resolveSummaryModel: (sessionModel: TModel) => Promise<TModel>;
+  summaryThinking: (model: { provider: string; id: string }) => ThinkingLevel;
   compactionMode: () => CompactionMode;
   getTimezone: () => string | undefined;
 } {
+  const models = () => runtime.settings.settings.models;
   return {
     resolveSummaryModel: async (sessionModel) => {
-      const ref = resolveUpkeepSummaryModelRef(runtime.settings.settings.models, runtime.models);
+      const ref = backgroundModelPick("upkeep", models(), runtime.models, { assistant })?.ref;
       if (!ref) return sessionModel;
       try {
         return await runtime.pi.model(ref);
@@ -557,7 +537,12 @@ export function compactionSummaryOptions<TModel>(runtime: {
         return sessionModel;
       }
     },
-    compactionMode: () => compactionModeOf(runtime.settings.settings.models),
+    summaryThinking: (model) => {
+      const wanted = savedBackgroundModel(models(), "upkeep")?.thinking ?? COMPACTION_THINKING;
+      const info = runtime.models.current(`${model.provider}/${model.id}`);
+      return info ? fitThinking(thinkingLevelsOf(info), wanted) : wanted;
+    },
+    compactionMode: () => compactionModeOf(models()),
     getTimezone: () => runtime.settings.settings.general.timezone,
   };
 }

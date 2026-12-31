@@ -77,8 +77,8 @@ async function signIn(app: ReturnType<typeof createApp>): Promise<string> {
 describe("后台功能的设置", () => {
   it("新设置全部为开；旧设置缺这一节或只有几项时，缺的按开补", () => {
     expect(defaultSettings("Asia/Shanghai").general.background).toEqual(DEFAULT_BACKGROUND);
-    expect(backgroundSettings({})).toEqual({ followUp: true, homeSuggestions: true, sedimentHint: true, topicName: true, lookEmblem: true });
-    expect(backgroundSettings({ background: { followUp: false } })).toEqual({ followUp: false, homeSuggestions: true, sedimentHint: true, topicName: true, lookEmblem: true });
+    expect(backgroundSettings({})).toEqual({ followUp: true, ideas: true, sedimentHint: true, topicName: true, lookEmblem: true });
+    expect(backgroundSettings({ background: { followUp: false } })).toEqual({ followUp: false, ideas: true, sedimentHint: true, topicName: true, lookEmblem: true });
     expect(backgroundSettings({ background: { topicName: false, lookEmblem: "yes" } as unknown as Partial<BackgroundSettings> })).toMatchObject({ topicName: false, lookEmblem: true });
   });
 
@@ -87,9 +87,9 @@ describe("后台功能的设置", () => {
     try {
       const store = new SettingsStore(home);
       const saved = store.patch(store.get().revision, { general: { background: { followUp: false } } })!;
-      expect(backgroundSettings(saved.settings.general)).toMatchObject({ followUp: false, homeSuggestions: true, sedimentHint: true, topicName: true, lookEmblem: true });
+      expect(backgroundSettings(saved.settings.general)).toMatchObject({ followUp: false, sedimentHint: true, topicName: true, lookEmblem: true });
       const again = store.patch(store.get().revision, { general: { background: { topicName: false } } })!;
-      expect(backgroundSettings(again.settings.general)).toMatchObject({ followUp: false, topicName: false, homeSuggestions: true });
+      expect(backgroundSettings(again.settings.general)).toMatchObject({ followUp: false, topicName: false });
       expect(() => store.patch(store.get().revision, { general: { background: { followUp: "yes" } as unknown as Partial<BackgroundSettings> } })).toThrow(/后台功能的开关/);
       // 重读文件还是这份
       expect(backgroundSettings(new SettingsStore(home).settings.general)).toMatchObject({ followUp: false, topicName: false });
@@ -109,7 +109,7 @@ describe("后台功能的设置", () => {
       );
       const store = new SettingsStore(home);
       expect(store.settings.models.suggest).toBeUndefined();
-      expect(backgroundSettings(store.settings.general)).toMatchObject({ followUp: false, homeSuggestions: false, topicName: false, sedimentHint: true, lookEmblem: true });
+      expect(backgroundSettings(store.settings.general)).toMatchObject({ followUp: false, topicName: false, sedimentHint: true, lookEmblem: true });
       const stored = JSON.parse(readFileSync(join(home, "system", "settings.json"), "utf8")) as { settings: { models: { suggest?: unknown }; general: { background?: BackgroundSettings } } };
       expect(stored.settings.models.suggest).toBeUndefined();
       expect(stored.settings.general.background).toMatchObject({ followUp: false });
@@ -154,24 +154,6 @@ describe("关掉以后不调模型", () => {
       hob.faux.setResponses([text('["继续整理"]')]);
       withBackground(hob, { followUp: true });
       await hob.runtime.router.generateSuggestionsFor("hob");
-      expect(hob.faux.state.callCount).toBe(1);
-    } finally {
-      hob.close();
-    }
-  });
-
-  it("首页推荐：关掉时 refresh 不调模型，已有的推荐清掉", async () => {
-    const hob = makeHob({}, { followUpSuggestions: true });
-    try {
-      writeTodos(assistantTodos(hob.home, "hob"), [{ text: "写周报初稿", status: "todo" }]);
-      hob.faux.setResponses([fauxAssistantMessage([fauxText(JSON.stringify([{ assistantId: "hob", text: "周报初稿先给我看看" }]))])]);
-      await hob.runtime.homeSuggestions.refresh();
-      expect(hob.faux.state.callCount).toBe(1);
-      expect(hob.runtime.homeSuggestions.items()).toHaveLength(1);
-
-      withBackground(hob, { homeSuggestions: false });
-      expect(hob.runtime.homeSuggestions.items()).toEqual([]);
-      await hob.runtime.homeSuggestions.refresh();
       expect(hob.faux.state.callCount).toBe(1);
     } finally {
       hob.close();
@@ -259,17 +241,12 @@ describe("关掉以后不调模型", () => {
 });
 
 describe("关掉开关以后清掉界面上的旧结果", () => {
-  it("PUT /api/settings 关掉推荐提问会清掉已生成的推荐并写回文件；关掉首页推荐清空胶囊", async () => {
+  it("PUT /api/settings 关掉推荐提问会清掉已生成的推荐并写回文件", async () => {
     const hob = makeHob({}, { followUpSuggestions: true });
     try {
       hob.faux.setResponses([text("好的，提纲在文件里。"), text('["提纲先给我看"]')]);
       await hob.runtime.router.send("hob", { text: "把周报提纲整理一下" });
       await waitFor(() => (hob.runtime.router.suggestionsFor("hob")?.length ?? 0) > 0);
-
-      writeTodos(assistantTodos(hob.home, "hob"), [{ text: "写周报初稿", status: "todo" }]);
-      hob.faux.setResponses([fauxAssistantMessage([fauxText(JSON.stringify([{ assistantId: "hob", text: "周报初稿先给我看看" }]))])]);
-      await hob.runtime.homeSuggestions.refresh();
-      expect(hob.runtime.homeSuggestions.items()).toHaveLength(1);
 
       const app = createApp(hob.runtime, { home: hob.home });
       const cookie = await signIn(app);
@@ -277,13 +254,11 @@ describe("关掉开关以后清掉界面上的旧结果", () => {
       const response = await app.request("/api/settings", {
         method: "PUT",
         headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ revision: current.revision, patch: { general: { background: { followUp: false, homeSuggestions: false } } } }),
+        body: JSON.stringify({ revision: current.revision, patch: { general: { background: { followUp: false } } } }),
       });
       expect(response.status).toBe(200);
       expect(hob.runtime.router.suggestionsFor("hob")).toBeUndefined();
       expect(JSON.parse(readFileSync(join(hob.home, "system", "suggestions.json"), "utf8")).items.hob).toBeUndefined();
-      expect(hob.runtime.homeSuggestions.items()).toEqual([]);
-      expect(JSON.parse(readFileSync(join(hob.home, "system", "home-suggestions.json"), "utf8")).items).toEqual([]);
     } finally {
       hob.close();
     }
@@ -291,7 +266,7 @@ describe("关掉开关以后清掉界面上的旧结果", () => {
 });
 
 describe("后台调用的用量", () => {
-  it("推荐提问、首页推荐、话题起名、头像标志物各记一行，带来源和助手", async () => {
+  it("推荐提问、话题起名、头像标志物各记一行，带来源和助手", async () => {
     const hob = makeHob({}, { followUpSuggestions: true });
     try {
       // 推荐提问
@@ -299,12 +274,6 @@ describe("后台调用的用量", () => {
       await hob.runtime.router.generateSuggestionsFor("hob");
       expect(backgroundUsageLines(hob).at(-1)).toMatchObject({ source: "follow-up", assistantId: "hob", model: "faux-1" });
       expect(backgroundUsageLines(hob).at(-1)!.input).toBeGreaterThan(0);
-
-      // 首页推荐
-      writeTodos(assistantTodos(hob.home, "hob"), [{ text: "写周报初稿", status: "todo" }]);
-      hob.faux.setResponses([fauxAssistantMessage([fauxText(JSON.stringify([{ assistantId: "hob", text: "周报初稿先给我看看" }]))])]);
-      await hob.runtime.homeSuggestions.refresh();
-      expect(backgroundUsageLines(hob).some((line) => line.source === "home")).toBe(true);
 
       // 话题起名
       const aid = "writer";
@@ -327,7 +296,7 @@ describe("后台调用的用量", () => {
       // 消耗页看得到这些来源
       const view = await hob.runtime.usage.view();
       const sources = new Set(view.rows.map((row) => row.source));
-      for (const source of ["follow-up", "home", "topic-name", "look"]) expect(sources.has(source as never)).toBe(true);
+      for (const source of ["follow-up", "topic-name", "look"]) expect(sources.has(source as never)).toBe(true);
       expect(view.assistants.some((assistant) => assistant.id === "hob")).toBe(true);
     } finally {
       hob.close();

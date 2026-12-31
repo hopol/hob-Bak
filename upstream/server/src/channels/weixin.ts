@@ -169,7 +169,7 @@ export function weixinPlatform(root = "https://ilinkai.weixin.qq.com", cdn = "ht
     id: "weixin",
     get name() { return t("微信"); },
     config: [],
-    capabilities: { maxText: 4000, format: "markdown", blocks: ["list", "table", "code", "quote", "divider"], images: true, files: true, maxFile: MAX_FILE },
+    capabilities: { maxText: 4000, format: "markdown", blocks: ["list", "table", "code", "quote", "divider"], images: true, files: true, maxFile: MAX_FILE, replyHours: 24 },
     test: async () => ({ ok: false, error: t("微信无需填写凭据，扫码登录即可。") }),
     login: login(root),
     connect(line) {

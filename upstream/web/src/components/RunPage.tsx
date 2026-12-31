@@ -7,7 +7,7 @@ import { fileUrl, loadModels, openFilePreview } from "../store.ts";
 import { Markdown } from "./Markdown.tsx";
 import { Avatar } from "../sprites.tsx";
 import { isPreviewImage } from "../image-group.ts";
-import { barHeight, barsOf, currentRow, fmtClock, fmtStepDur, nowLabel, rowMs, stepSplit, type ProcRow, type StepKind } from "../run-steps.ts";
+import { barHeight, barsOf, currentRow, fmtClock, fmtStepDur, nowLabel, rowMs, type ProcRow, type StepKind } from "../run-steps.ts";
 import { ContextMeter } from "./ContextMeter.tsx";
 import { DelayedSkeleton } from "./Skeleton.tsx";
 import { Disclosure } from "./Disclosure.tsx";
@@ -82,13 +82,15 @@ export function StageHead({ assistantId, sprite, name, when, title, rounds }: {
 }
 
 /** 最上面一块：左上是现在的状态，右上是用时，中间柱子，左下步数和模型，右下上下文。note 是状态下面一行（失败原因、停住的提醒）。 */
-export function Summary({ head, time, note, noteTone, count, model, contextPercent, compacting, children }: {
+export function Summary({ head, time, note, noteTone, count, model, agent, contextPercent, compacting, children }: {
   head: ReactNode;
   time?: string;
   note?: string;
   noteTone?: "bad" | "warn";
   count?: number;
   model?: string;
+  /** 交给编程助手做的：图标放在它的名字前面 */
+  agent?: ReactNode;
   contextPercent?: number;
   compacting?: boolean;
   children?: ReactNode;
@@ -101,9 +103,9 @@ export function Summary({ head, time, note, noteTone, count, model, contextPerce
       </div>
       {note ? <div className={`run-sum-note${noteTone ? ` ${noteTone}` : ""}`}>{note}</div> : null}
       {children}
-      {count || model || contextPercent !== undefined || compacting ? (
+      {count || model || agent || contextPercent !== undefined || compacting ? (
         <div className="run-sum-row run-sum-foot">
-          <span className="run-sum-meta">{[count ? t("{n} 步", { n: count }) : "", model ?? ""].filter(Boolean).join(" · ")}</span>
+          <span className="run-sum-meta">{[count ? t("{n} 步", { n: count }) : "", agent ? "" : model ?? ""].filter(Boolean).join(" · ")}{agent ? <>{count ? " · " : null}{agent}</> : null}</span>
           <ContextMeter percent={contextPercent} compacting={compacting} />
         </div>
       ) : null}
@@ -332,8 +334,8 @@ function ProcRows({ rows, elapsedMs, cwd, process }: { rows: ProcRow[]; elapsedM
 function ProcLine({ row, elapsedMs, open, onToggle, cwd }: { row: Exclude<ProcRow, { type: "event" }>; elapsedMs: number; open: boolean; onToggle: () => void; cwd?: string }) {
   const bad = row.type === "tool" && Boolean(row.step.isError);
   const ms = rowMs(row, elapsedMs);
-  const body = row.type === "tool" ? <ToolBody step={row.step} cwd={cwd} /> : row.type === "think" ? <div className="run-think">{row.text}</div> : <Markdown className="run-say md" text={row.text} />;
-  const canOpen = row.type !== "tool" || hasBody(row.step);
+  const body = row.type === "tool" ? <ToolBody step={row.step} cwd={cwd} /> : row.type === "think" ? <Markdown className="run-think md" text={row.text} /> : <Markdown className="run-say md" text={row.text} />;
+  const canOpen = row.type === "tool" ? hasBody(row.step) : Boolean(row.text);
   const obj = row.label.obj;
   const computer = row.type === "tool" ? row.step.computer : undefined;
   const place = computer?.id === "desktop" ? t("云桌面") : computer?.name;
@@ -353,7 +355,7 @@ function ProcLine({ row, elapsedMs, open, onToggle, cwd }: { row: Exclude<ProcRo
         <span className={`run-o${row.label.mono ? " mono" : ""}${row.type === "think" ? " think" : ""}`} title={obj}>{obj}</span>
         {place ? <span className="run-at" title={place}><span className="sr-only">{t("在 {name} 上", { name: place })}</span><span aria-hidden="true">{place}</span></span> : null}
       </button>
-      <span className={`run-d${row.running ? " live" : ""}`} title={row.type === "tool" ? stepSplit(row.step) : undefined}>{fmtStepDur(ms)}</span>
+      <span className={`run-d${row.running ? " live" : ""}`}>{fmtStepDur(ms)}</span>
       {open && canOpen ? <div className="run-x">{body}</div> : null}
     </>
   );
@@ -363,7 +365,7 @@ function hasBody(step: JobStep): boolean {
   if (step.output || step.outputPath) return true;
   if (step.isError) return false;
   const args = step.args ?? {};
-  return Object.keys(args).length > 0 && step.name !== "bash";
+  return Object.keys(args).length > 0;
 }
 
 function editPairs(step: JobStep): { oldText: string; newText: string }[] {

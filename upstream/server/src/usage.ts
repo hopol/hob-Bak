@@ -44,6 +44,7 @@ const VALID_SOURCES = new Set<string>([
   "routine",
   "compaction",
   "feed",
+  "ideas",
   "proactive",
   "follow-up",
   "home",
@@ -492,6 +493,7 @@ function sessionOf(path: string): { archived: boolean; source: UsageSource; fold
   if (name === "router") return { archived, source: "chat", folder: parts[1]! };
   // 动态每一轮的会话单独一份：用量算动态，不算对话
   if (parts[2] === "feed") return { archived, source: "feed", folder: parts[1]! };
+  if (parts[2] === "ideas") return { archived, source: "ideas", folder: parts[1]! };
   if (parts[2] !== "jobs") return undefined;
   if (name === "worker") return { archived, source: "job", jobId: parts[3]! };
   return parts[4] === "sediment" ? { archived, source: "sediment", jobId: parts[3]!, since: Number(name) } : undefined;
@@ -933,7 +935,7 @@ export class UsageService {
     }
   }
 
-  /** 后台功能单独调模型的用量（推荐提问、首页推荐、话题起名、头像标志物、头像构思）：增量读入并按槽位累加。 */
+  /** 后台功能单独调模型的用量（推荐提问、话题起名、头像标志物、头像构思）：增量读入并按槽位累加。 */
   private syncBackground(assistants: Map<string, UsageAssistant>): boolean {
     const { rev, seq } = userDb(this.options.home).logStat(BACKGROUND_USAGE) ?? { rev: 0, seq: 0 };
     if (rev === this.background.rev && seq === this.background.seq) {

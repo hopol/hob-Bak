@@ -356,6 +356,32 @@ test("parseProxyUrl 解码用户名密码里的 percent-encoding", () => {
   assert.equal(parsed.upstream, "socks5://exit.example.net:1080", "不含凭据，可以打日志");
 });
 
+test("parseProxyUrl 与 redactProxySecrets 兼容常见静态住宅/ISP 代理凭据格式", () => {
+  const user = "acct-isp_01.region-us+session-xy_12=v1";
+  const pass = "P@ss:w0rd+1=2#3?4;5,6";
+  const encodedUser = encodeURIComponent(user);
+  const encodedPass = encodeURIComponent(pass);
+  for (const raw of [
+    `http://${encodedUser}:${encodedPass}@isp.example.net:8080`,
+    `https://${encodedUser}:${encodedPass}@203.0.113.10:8443`,
+    `socks5://${encodedUser}:${encodedPass}@[2001:db8::1]:1080`,
+    `socks5h://${encodedUser}:${encodedPass}@isp.example.net:1080`,
+  ]) {
+    const parsed = parseProxyUrl(raw);
+    assert.equal(parsed.username, user);
+    assert.equal(parsed.password, pass);
+    assert.equal(parsed.hasAuth, true);
+    const pairRaw = `${user}:${pass}`;
+    const pairEnc = `${encodedUser}:${encodedPass}`;
+    const b64 = Buffer.from(pairRaw, "utf8").toString("base64");
+    const scrubbed = redactProxySecrets(`upstream failed: ${pairRaw} / ${pairEnc} / ${b64}`, parsed);
+    assert.ok(!scrubbed.includes(user));
+    assert.ok(!scrubbed.includes(pass));
+    assert.ok(!scrubbed.includes(encodedPass));
+    assert.ok(!scrubbed.includes(b64));
+  }
+});
+
 test("parseProxyUrl 拒绝不合法协议、端口和多余部分", () => {
   for (const bad of [
     "",

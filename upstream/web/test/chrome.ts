@@ -18,7 +18,7 @@ export function findChromeExecutable(): string | undefined {
 }
 
 /** 启动供前端集成测试使用的 Chromium 实例。 */
-export function launchTestBrowser(extraArgs: string[] = []): Promise<Browser> {
+export function launchTestBrowser(extraArgs: string[] = [], options?: { ignoreDefaultArgs?: string[] }): Promise<Browser> {
   const executablePath = findChromeExecutable();
   // macOS 上 Google Chrome 默认开启 MacAppCodeSignClone，每次启动都会把整个 .app 克隆到
   // com.google.Chrome.code_sign_clone 并顺手清理旧目录；多 worker 并发起 Chrome 时克隆与清理会撞车，
@@ -26,6 +26,7 @@ export function launchTestBrowser(extraArgs: string[] = []): Promise<Browser> {
   const darwinArgs = process.platform === "darwin" ? ["--disable-features=MacAppCodeSignClone"] : [];
   return chromium.launch({
     ...(executablePath ? { executablePath } : {}),
+    ...(options?.ignoreDefaultArgs ? { ignoreDefaultArgs: options.ignoreDefaultArgs } : {}),
     args: ["--no-sandbox", ...darwinArgs, ...extraArgs],
   });
 }
@@ -84,4 +85,15 @@ export async function freezeClock(page: Page): Promise<void> {
     }
     (globalThis as { Date: DateConstructor }).Date = FixedDate as unknown as DateConstructor;
   });
+}
+
+/** 对话只加载屏幕附近的消息：往上滚，直到要找的那条出来 */
+export async function scrollUpTo(page: Page, target: Locator): Promise<Locator> {
+  const list = page.locator(".msgs, .mmsgs").first();
+  await list.waitFor();
+  for (let n = 0; n < 60 && !(await target.count()); n += 1) {
+    await list.evaluate((element) => { element.scrollTop -= element.clientHeight * 0.6; });
+    await page.waitForTimeout(100);
+  }
+  return target;
 }

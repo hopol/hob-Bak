@@ -79,7 +79,7 @@ describe("步骤的动作和对象", () => {
 });
 
 describe("过程的行", () => {
-  it("偏移按任务开始时间算；一步的用时 = 模型想的时间 + 执行时间，思考不单独计时", () => {
+  it("偏移按任务开始时间算；想的时间写在思考那一行，工具从想完开始只算执行时间", () => {
     const rows = procRows(
       [
         { id: "k", kind: "thinking", at: at(0), text: "想一想" },
@@ -92,9 +92,9 @@ describe("过程的行", () => {
       false,
     );
     expect(rows.map((row) => [row.type, row.offsetMs, row.durMs])).toEqual([
-      ["think", 0, undefined],
-      ["tool", 0, 40_002],
-      ["tool", 0, 3000],
+      ["think", 0, 40_000],
+      ["tool", 40_000, 2],
+      ["tool", 40_000, 3000],
       ["say", 50_000, 6000],
       ["think", 60_000, undefined],
     ]);
@@ -103,10 +103,16 @@ describe("过程的行", () => {
     expect(stepSplit(tool("x", 0, { durationMs: 2000 }))).toBeUndefined();
   });
 
-  it("还在跑的那步按开始时间实时算，不用记下来的模型时间", () => {
+  it("还在跑的工具从想完开始实时算；没给思考文字的，想了一秒以上也补一行思考", () => {
     const rows = procRows([tool("r", 0, { modelMs: 30_000, running: true })], START, true);
-    expect(rows[0]!.durMs).toBeUndefined();
-    expect(rowMs(rows[0]!, 45_000)).toBe(45_000);
+    expect(rows.map((row) => [row.type, row.running, row.offsetMs, rowMs(row, 45_000)])).toEqual([["think", false, 0, 30_000], ["tool", true, 30_000, 15_000]]);
+    expect(barsOf(rows, 45_000, true)).toEqual([expect.objectContaining({ id: "r", ms: 45_000, running: true })]);
+    expect(procRows([tool("r", 0, { modelMs: 400, durationMs: 5 })], START, false).map((row) => row.type)).toEqual(["tool"]);
+  });
+
+  it("先说一句再动手的，想的时间写在说的那一行，不重复算", () => {
+    const rows = procRows([{ id: "s", kind: "text", from: "assistant", at: at(0), text: "先看看" }, tool("r", 0, { modelMs: 5000, durationMs: 1000 })], START, false);
+    expect(rows.map((row) => [row.type, row.offsetMs, row.durMs])).toEqual([["say", 0, 5000], ["tool", 5000, 1000]]);
   });
 
   it("任务还在跑时，末尾没有下文的思考标为正在进行", () => {

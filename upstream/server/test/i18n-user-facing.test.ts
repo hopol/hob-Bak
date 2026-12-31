@@ -89,11 +89,11 @@ describe("server user-facing translations", () => {
   it("translates the note left for a tool call that did not go through", async () => {
     const hob = makeHob({}, { settings: { general: { locale: "en" } }, memory: "off" });
     try {
-      hob.faux.setResponses([call("start_job", { title: "Check disk", note: "" }), text("Let me fix that.")]);
+      hob.faux.setResponses([call("start_job", { title: "Check disk", note: "" }), text("NO_REPLY")]);
       await hob.runtime.router.send("hob", { text: "Check the disk" });
       await hob.runtime.router.waitIdle("hob");
       const note = hob.runtime.router.items("hob").items.find((item) => item.kind === "note" && item.text.includes("failed"));
-      expect(note).toMatchObject({ kind: "note", text: "“创建任务” failed" });
+      expect(note).toMatchObject({ kind: "note", text: "“Start job” failed" });
     } finally { hob.close(); }
   });
 

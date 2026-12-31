@@ -124,6 +124,9 @@ describe("认人", () => {
     expect((await ask("GET", "/")).text).toContain("Hob page");
     expect(await ask("GET", "/api/bootstrap")).toMatchObject({ status: 401, body: { code: "auth.required" } });
     expect((await ask("GET", "/api/plugins/oauth/callback?code=c&state=s")).text).toContain("hob://plugin-oauth?code=c&amp;state=s");
+    const client = await ask("GET", "/api/plugins/oauth/client.json");
+    expect(client).toMatchObject({ status: 200, body: { client_name: "Hob" } });
+    expect(new URL(client.body.client_id).origin).toBe(new URL(client.body.redirect_uris[0]).origin);
     const { user, release } = await gateway.pool.acquire(a.id);
     release();
     expect((await ask("GET", "/api/bootstrap", { cookie: `hob=${user.cookie}` })).status).toBe(401);
@@ -242,8 +245,8 @@ it("不看登录的路只有这几条，别的接口带上用户 id 也进不去
 });
 
 describe("停下和再起来", () => {
-  // 默认开着的巡查和动态随时可能到点，先关掉，只看这里安排的事
-  beforeAll(async () => { for (const who of [a, b]) await change(who, { general: { proactive: { enabled: false }, feed: { enabled: false } } }); });
+  // 默认开着的巡查、动态和灵感随时可能到点，先关掉，只看这里安排的事
+  beforeAll(async () => { for (const who of [a, b]) await change(who, { general: { proactive: { enabled: false }, feed: { enabled: false }, background: { ideas: false } } }); });
 
   it("没人用时停掉，再来时加载回来，数据都在；开着页面的不停；主人一直在", async () => {
     const page = events(b.cookie);

@@ -150,7 +150,7 @@ describe("删掉的工具和提示词", () => {
       expect(single).toContain(TODOS_LINE);
       expect(single).toContain("用 update_todos 列一份");
       // 任务那句：交给任务的一步就是这份里的一项，任务结束、看过结果再勾掉
-      expect(single).toContain("待办记的是你自己这一路要做的步骤。交给后台任务的一步，就是你这份里的一项，任务结束、你查看过结果再勾掉。");
+      expect(single).toContain("待办记的是你自己这一路要做的步骤。交给后台任务、转交给别的助手或群的一步，就是你这份里的一项，结果回来、你查看过再勾掉。");
       // 转交那份由代码收起，提示词里不写
       expect(single).not.toContain("交给别的助手的那部分");
       const inTopic = buildSystemPrompt(hob.runtime.store, "hob", { ...settings, group: topic });
@@ -256,39 +256,16 @@ function busyJob(hob: TestHob): void {
   hob.runtime.store.saveJob(job);
 }
 
-describe("转交时待办跟着走", () => {
-  it("有没做完的：清空，并把待办附在交接说明后", async () => {
-    const { hob } = setup();
-    try {
-      await toolOf(hob, "update_todos").execute("t", { items: items(["清点单据", "done"], ["按日期成表", "doing"], ["挑出重复的", "todo"]) });
-      const result = await toolOf(hob, "message_assistant").execute("t", { assistantId: "ops", note: "继续整理单据。" });
-      expect(textOf(result)).toBe("已转交给「服务器」。你手上那份待办（没做完 2 项）一起交过去了，已经清掉。");
-      expect(hob.runtime.router.summary(hob.runtime.store.assistant("hob")!).todos).toEqual([]);
-      expect(JSON.parse(readFileSync(todosFile(hob), "utf8"))).toEqual([]);
-      expect(archivedTodos(hob.runtime.router.items("hob").items)).toEqual([]);
-      expect(hob.runtime.store.delegations()[0]!.text).toBe("继续整理单据。\n\n「Hob」转交前列过的待办，没做完的：\n· 按日期成表\n· 挑出重复的");
-    } finally { hob.close(); }
-  });
-
-  it("没有待办：只传交接说明", async () => {
-    const { hob } = setup();
-    try {
-      const result = await toolOf(hob, "message_assistant").execute("t", { assistantId: "ops", note: "没有额外背景。" });
-      expect(textOf(result)).toBe("已转交给「服务器」。");
-      expect(archivedTodos(hob.runtime.router.items("hob").items)).toEqual([]);
-      expect(hob.runtime.store.delegations()[0]!.text).toBe("没有额外背景。");
-    } finally { hob.close(); }
-  });
-
-  it("全做完了：那份已经清过，转交返回不变", async () => {
-    const { hob } = setup();
-    try {
-      await toolOf(hob, "update_todos").execute("t", { items: items(["清点单据", "done"]) });
-      const result = await toolOf(hob, "message_assistant").execute("t", { assistantId: "ops", note: "按已经约定的方式处理。" });
-      expect(textOf(result)).toBe("已转交给「服务器」。");
-      expect(archivedTodos(hob.runtime.router.items("hob").items)).toEqual([]);
-    } finally { hob.close(); }
-  });
+it("转交其中一件：只传交接说明，自己的待办原样留着，这一轮接着安排别的", async () => {
+  const { hob } = setup();
+  try {
+    await toolOf(hob, "update_todos").execute("t", { items: items(["整理单据", "doing"], ["联系仓库", "todo"]) });
+    const result = await toolOf(hob, "message_assistant").execute("t", { assistantId: "ops", note: "继续整理单据。" });
+    expect(textOf(result)).toBe("已转交给「服务器」，由它负责到底，结果会自动回到这里。");
+    expect(result).not.toHaveProperty("terminate");
+    expect(hob.runtime.router.summary(hob.runtime.store.assistant("hob")!).todos).toEqual([{ text: "整理单据", status: "doing" }, { text: "联系仓库", status: "todo" }]);
+    expect(hob.runtime.store.delegations()[0]!.text).toBe("继续整理单据。");
+  } finally { hob.close(); }
 });
 
 describe("好几轮没更新的待办", () => {
@@ -546,7 +523,7 @@ describe("一轮结束时过时了就收", () => {
       hob.faux.setResponses([0, 1, 2, 3].map(() => fauxAssistantMessage("", { stopReason: "error", errorMessage: "上游 502" })));
       await hob.runtime.router.send("hob", { text: "在吗" });
       // 留了那行说明，就说明这一轮已经收尾了
-      await waitFor(() => hob.runtime.router.items("hob").items.some((item) => item.kind === "note" && item.text.includes("未能回复")));
+      await waitFor(() => hob.runtime.router.items("hob").items.some((item) => item.kind === "note" && item.text.includes("暂不可用")));
       expect(todosOf(hob)).toEqual(items(["盘一下日志", "done"], ["改成按天切", "doing"]));
       hob.faux.setResponses([text("弄好了")]);
       await hob.runtime.router.send("hob", { text: "再试一次" });

@@ -7,16 +7,18 @@ import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WebSocketServer, WebSocket } from "ws";
+import { REQUIRED_DESKTOP_VERSION } from "../../shared/desktop-version.ts";
 import { holding } from "../src/bounds.ts";
 import { closeDb } from "../src/db.ts";
 import { CleanupService } from "../src/cleanup.ts";
 import { DesktopService, relay, type DesktopRequestInit } from "../src/desktop.ts";
 import { guardGuestRequests } from "../src/network-proxy.ts";
 import { answerDns } from "../src/sandbox/desktop-dns.ts";
-import { desktopEgressRules, desktopRules, openScreens, ownDoors, proveRules } from "../src/sandbox/desktop-docker.ts";
+import { desktopEgressRules, desktopImage, desktopRules, desktopRuntime, openScreens, ownDoors, proveRules } from "../src/sandbox/desktop-docker.ts";
 import { DesktopLink, desktopBytes, endDesktop, listDesktops } from "../src/sandbox/desktop-link.ts";
+import { ask } from "../src/sandbox/container.ts";
 import { Desktops, type DesktopContainer } from "../src/sandbox/desktops.ts";
-import { SandboxService } from "../src/sandbox/service.ts";
+import { SandboxService, type DockerHost } from "../src/sandbox/service.ts";
 import { SettingsStore } from "../src/settings.ts";
 import { createUserContext, runInUserContext } from "../src/user-context.ts";
 
@@ -32,9 +34,41 @@ vi.mock("node:dns/promises", async (original) => ({
 const limits = vi.hoisted(() => new Map<string, { desktop?: boolean }>());
 vi.mock("../src/quota.ts", async (original) => ({ ...await original<typeof import("../src/quota.ts")>(), limitsOf: (home: string) => limits.get(home) ?? {} }));
 
+/** 测 desktopRuntime 的镜像选择与按镜像记录下载状态时用的假 Docker 接口 */
+const dockerMock = vi.hoisted(() => ({
+  present: new Set<string>(),
+  pulls: [] as { image: string; resolve: (text: string) => void; reject: (error: Error) => void }[],
+  createdImages: [] as string[],
+}));
+vi.mock("../src/sandbox/service.ts", async (original) => ({
+  ...await original<typeof import("../src/sandbox/service.ts")>(),
+  docker: async (method: string, path: string, body?: unknown) => {
+    const inspect = /^\/images\/(.+)\/json$/.exec(path);
+    if (method === "GET" && inspect) {
+      if (dockerMock.present.has(inspect[1]!)) return { Id: inspect[1] };
+      throw Object.assign(new Error("No such image"), { status: 404 });
+    }
+    if (method === "POST" && path === "/containers/create") {
+      dockerMock.createdImages.push((body as { Image: string }).Image);
+      throw new Error("stop-after-create");
+    }
+    throw new Error(`unexpected docker call: ${method} ${path}`);
+  },
+  dockerText: async (method: string, path: string) => {
+    const match = /^\/images\/create\?fromImage=(.+)$/.exec(path);
+    if (method === "POST" && match) {
+      const image = decodeURIComponent(match[1]!);
+      return await new Promise<string>((resolve, reject) => {
+        dockerMock.pulls.push({ image, resolve, reject });
+      });
+    }
+    throw new Error(`unexpected dockerText call: ${method} ${path}`);
+  },
+}));
+
 /** 一个假桌面：答得出自己是谁的，屏幕几块由测试定 */
-interface Fake { home: string; token: string; timezone?: string; lang?: string; server: Server; screens: number; stopped?: "atOnce" | "gently" }
-let root: string, data: string, service: SandboxService, fakes: Fake[], ready: boolean, startDelay: number, written: (home: string) => number;
+interface Fake { home: string; token: string; timezone?: string; lang?: string; version?: string; server: Server; screens: number; stopped?: "atOnce" | "gently" }
+let root: string, data: string, service: SandboxService, fakes: Fake[], prepared: (string | undefined)[], ready: boolean, startDelay: number, written: (home: string) => number;
 /** 不是 0 就回这么多 MB */
 let huge = 0;
 const services: DesktopService[] = [];
@@ -48,7 +82,7 @@ async function serve(options: { max?: number; idleMs?: number; yieldMs?: number;
     desktops: new Desktops({
       max, memoryMb: 1024, ...times, ...(problem ? { checking: Promise.resolve(problem) } : {}),
       runtime: {
-        prepare: async () => ready,
+        prepare: async (version) => { prepared.push(version); return ready; },
         start: async (home, { token, ...place }) => {
           await new Promise((done) => setTimeout(done, startDelay));
           const fake: Fake = { home, token, ...place, screens: 0, server: createServer((req, res) => {
@@ -90,7 +124,10 @@ beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "hob-desktops-")));
   data = join(root, "data");
   mkdirSync(data);
-  fakes = []; ready = true; startDelay = 0; written = () => 0;
+  fakes = []; prepared = []; ready = true; startDelay = 0; written = () => 0;
+  dockerMock.present.clear();
+  dockerMock.pulls.length = 0;
+  dockerMock.createdImages.length = 0;
 });
 afterEach(async () => {
   for (const item of services.splice(0)) item.close();
@@ -379,4 +416,106 @@ it("没有假地址时用 resolve4 答域名：没有 A 记录答空，没这个
   expect(await told("empty.example")).toEqual([0, 0]);
   expect(await told("nowhere.example")).toEqual([3, 0]);
   expect(await told("broken.example")).toEqual([2, 0]);
+});
+
+it("按请求带的版本开桌面：只认 x.y.z，没带或格式不对用默认，写死了镜像时不看版本", async () => {
+  expect(desktopImage("ghcr.io/hob-bot/hob-desktop:2.0.5", false, "2.1.0")).toBe("ghcr.io/hob-bot/hob-desktop:2.1.0");
+  expect(desktopImage("ghcr.io/hob-bot/hob-desktop:2.0.5", false, undefined)).toBe("ghcr.io/hob-bot/hob-desktop:2.0.5");
+  expect(desktopImage("ghcr.io/hob-bot/hob-desktop:2.0.5", false, "latest")).toBe("ghcr.io/hob-bot/hob-desktop:2.0.5");
+  expect(desktopImage("ghcr.io/hob-bot/hob-desktop:2.0.5", false, "2.1.0-beta")).toBe("ghcr.io/hob-bot/hob-desktop:2.0.5");
+  expect(desktopImage("custom.example/desktop:pinned", true, "2.1.0")).toBe("custom.example/desktop:pinned");
+
+  await serve({ max: 3 });
+  const lin = await user("lin");
+  await lin.ask();
+  expect(prepared).toEqual([REQUIRED_DESKTOP_VERSION]);
+  expect(fakes[0]!.version).toBe(REQUIRED_DESKTOP_VERSION);
+
+  // 桌面已经开着时，另一进程带着新版本来连，不强行换容器
+  const nextLink = new DesktopLink(lin.home, service.socketPath, () => ({ timezone: "UTC" }), "2.9.0");
+  await nextLink.listen();
+  try {
+    await nextLink.wake();
+    expect(fakes).toHaveLength(1);
+    expect(fakes[0]!.version).toBe(REQUIRED_DESKTOP_VERSION);
+    // 停掉后再开，就会用新版本
+    await nextLink.stop();
+    await nextLink.wake();
+    expect(fakes).toHaveLength(2);
+    expect(fakes[1]!.version).toBe("2.9.0");
+    expect(prepared.at(-1)).toBe("2.9.0");
+  } finally { nextLink.close(); }
+
+  // 不带版本或带非法版本（不能带进任意镜像名），都当没说
+  const zhou = await user("zhou");
+  const token = "a".repeat(32);
+  for (const extra of [{}, { version: "latest" }, { version: "evil/image:1.0.0" }, { version: "2.1.0-rc1" }]) {
+    const { socket } = await ask(service.socketPath, { action: "desktop-open", home: zhou.home, token, ...extra });
+    socket.destroy();
+    await endDesktop(service.socketPath, zhou.home, false);
+  }
+  expect(fakes.slice(2).map(({ version }) => version)).toEqual([undefined, undefined, undefined, undefined]);
+});
+
+it("镜像下载和失败状态按镜像各记各的，且写死 HOB_DESKTOP_IMAGE 时忽略请求版本", async () => {
+  await serve();
+  const host: DockerHost = {
+    image: "hob:test", networks: ["hob-net"], address: "172.20.0.2",
+    onHost: (path) => path, published: async () => new Set(), labels: { "hob.sandbox": "test" },
+  };
+  const runtime = desktopRuntime(host, {
+    image: "ghcr.io/hob-bot/hob-desktop:2.0.5", runDir: join(root, "run-docker"),
+    limits: { memoryMb: 1024, cpus: 1, pids: 512 }, timezone: "UTC", urls: [],
+  });
+  const imgOld = "ghcr.io/hob-bot/hob-desktop:2.0.5";
+  const imgNew = "ghcr.io/hob-bot/hob-desktop:2.1.0";
+  const imgOther = "ghcr.io/hob-bot/hob-desktop:2.2.0";
+  dockerMock.present.add(imgOld);
+
+  // 2.1.0 缺镜像开始下载，期间再问不重复下；已有的 2.0.5 照常可用
+  expect(await runtime.prepare("2.1.0")).toBe(false);
+  expect(await runtime.prepare("2.1.0")).toBe(false);
+  expect(await runtime.prepare("2.0.5")).toBe(true);
+  expect(await runtime.prepare(undefined)).toBe(true);
+  expect(dockerMock.pulls.map(({ image }) => image)).toEqual([imgNew]);
+
+  // 2.2.0 同时开始下载，互不影响
+  expect(await runtime.prepare("2.2.0")).toBe(false);
+  expect(dockerMock.pulls.map(({ image }) => image)).toEqual([imgNew, imgOther]);
+
+  // 2.1.0 失败只影响 2.1.0；报完一次错后再次请求重新下载
+  dockerMock.pulls[0]!.resolve('{"error":"manifest unknown"}\n');
+  await new Promise((done) => setTimeout(done, 10));
+  expect(await runtime.prepare("2.0.5")).toBe(true);
+  expect(await runtime.prepare("2.2.0")).toBe(false);
+  await expect(runtime.prepare("2.1.0")).rejects.toThrow("manifest unknown");
+  expect(await runtime.prepare("2.1.0")).toBe(false);
+  expect(dockerMock.pulls.map(({ image }) => image)).toEqual([imgNew, imgOther, imgNew]);
+
+  // 2.2.0 下好了就能开
+  dockerMock.present.add(imgOther);
+  dockerMock.pulls[1]!.resolve('{"status":"Downloaded"}\n');
+  await new Promise((done) => setTimeout(done, 10));
+  expect(await runtime.prepare("2.2.0")).toBe(true);
+
+  dockerMock.pulls[2]!.resolve('{"status":"Downloaded"}\n');
+  await new Promise((done) => setTimeout(done, 10));
+
+  // start 按版本选镜像；fixedImage 为 true 时忽略版本
+  await expect(runtime.start(join(data, "users", "a"), { token: "t".repeat(32), version: "2.1.0" })).rejects.toThrow("stop-after-create");
+  await expect(runtime.start(join(data, "users", "a"), { token: "t".repeat(32) })).rejects.toThrow("stop-after-create");
+  await expect(runtime.start(join(data, "users", "a"), { token: "t".repeat(32), version: "bad" })).rejects.toThrow("stop-after-create");
+
+  const fixed = desktopRuntime(host, {
+    image: "registry.example/custom-desktop:dev", fixedImage: true, runDir: join(root, "run-docker-fixed"),
+    limits: { memoryMb: 1024, cpus: 1, pids: 512 }, timezone: "UTC", urls: [],
+  });
+  await expect(fixed.start(join(data, "users", "a"), { token: "t".repeat(32), version: "2.1.0" })).rejects.toThrow("stop-after-create");
+
+  expect(dockerMock.createdImages).toEqual([
+    "ghcr.io/hob-bot/hob-desktop:2.1.0",
+    "ghcr.io/hob-bot/hob-desktop:2.0.5",
+    "ghcr.io/hob-bot/hob-desktop:2.0.5",
+    "registry.example/custom-desktop:dev",
+  ]);
 });

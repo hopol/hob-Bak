@@ -169,6 +169,46 @@ describe("VirtualList 消息列表虚拟化不变量", () => {
     }
   }, TIMEOUT);
 
+  it("往上滚历史消息：滚多少动多少，不因为估算高度和拼接分页错位，也不停在顶上等加载", async () => {
+    const page = await newDesktopPage();
+    try {
+      await page.evaluate(() => {
+        const fetchNow = window.fetch;
+        window.fetch = async (input, init) => {
+          await new Promise((r) => setTimeout(r, 200));
+          return fetchNow(input, init);
+        };
+      });
+      await page.mouse.move(720, 400);
+      const tops = () => page.evaluate(() => new Promise<{ at: Record<string, number>; atTop: boolean }>((done) => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const el = document.querySelector(".msgs")!;
+        const box = el.getBoundingClientRect();
+        const at: Record<string, number> = {};
+        for (const node of el.querySelectorAll<HTMLElement>("[data-item-id]")) {
+          const r = node.getBoundingClientRect();
+          if (r.bottom > box.top && r.top < box.bottom) at[node.dataset.itemId!] = r.top;
+        }
+        done({ at, atTop: el.scrollTop <= 0 });
+      }))));
+      const before = await page.evaluate(() => window.__virt!.getItemsCount());
+      await page.evaluate(() => { document.querySelector(".msgs")!.scrollTop = 6000; });
+      let last = await tops();
+      const off: number[] = [];
+      for (let i = 0; i < 60; i++) {
+        await page.mouse.wheel(0, -200);
+        const now = await tops();
+        const same = Object.keys(now.at).find((id) => id in last.at)!;
+        off.push(Math.abs(now.at[same]! - last.at[same]! - 200));
+        expect(now.atTop).toBe(false);
+        last = now;
+      }
+      expect(Math.max(...off)).toBeLessThan(2);
+      expect(await page.evaluate(() => window.__virt!.getItemsCount())).toBeGreaterThan(before);
+    } finally {
+      await page.context().close();
+    }
+  }, TIMEOUT);
+
   it("手机端虚拟滚动下的左滑回复与长按弹窗menu正常工作", async () => {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, locale: "zh-CN" });
     const page = await ctx.newPage();

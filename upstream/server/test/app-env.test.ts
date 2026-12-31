@@ -281,6 +281,7 @@ describe("app-env security gates and forbidden keys", () => {
     const builtRun = buildAppProcessEnv(runtime, rec, { mode: "run", dataDir, port: 43210, toolsToken: "real-tok" });
     expect(builtRun.env.PORT).toBe("43210");
     expect(builtRun.env.HOB_APP_DATA).toBe(dataDir);
+    expect(builtRun.env.HOB_WORK_DIR).toBe(join(hob.home, "assistants", "hob", "work"));
     expect(builtRun.env.HOB_TOOLS_TOKEN).toBe("real-tok");
     expect(builtRun.env.NODE_OPTIONS).toContain("script-tools-preload.mjs");
     expect(builtRun.env.NODE_OPTIONS).not.toContain("/evil");
@@ -871,7 +872,7 @@ describe("market updates missingConfig, custom env preservation, obsolete secret
         appId: rec.id,
         sourceId: "official",
         sourceName: "Hob 官方",
-        sourceUrl: "https://github.com/FFatTiger/hob-plugins",
+        sourceUrl: "https://github.com/hob-bot/hob-plugins",
       },
     });
 

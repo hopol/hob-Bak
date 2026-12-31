@@ -11,6 +11,12 @@ export const RADIUS = 14;
 const GRADIENT = "linear-gradient(158deg, #f5f3ef 0%, #eeebe5 48%, #e3e0d9 100%)";
 const SHADOW = "0 24px 60px rgba(32, 27, 20, 0.16), 0 3px 12px rgba(32, 27, 20, 0.05)";
 
+/** 让画面里的钟点落在上午十点多：挑一个此刻正好是十点的时区，不动浏览器的时钟。 */
+export const MORNING = (() => {
+  const offset = ((10 - new Date().getUTCHours() + 36) % 24) - 12;
+  return offset ? `Etc/GMT${offset > 0 ? "-" : "+"}${Math.abs(offset)}` : "UTC"; // 名字里的正负号和习惯相反
+})();
+
 /** 舞台的底色和窗口样式；录制脚本和截图脚本都用它。 */
 export const stageCss = () => `
   html { background: #f0efeb; }

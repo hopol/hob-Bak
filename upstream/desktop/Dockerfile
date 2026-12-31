@@ -19,6 +19,9 @@ RUN printf '%s\n' 'path-include /usr/share/locale/zh_CN/*' 'path-include /usr/sh
 # localedef 要写 /usr/lib/locale，这个目录归 hob（容器里只有这一个普通用户），才能非 root 生成。
 # tint2 + hsetroot = dock 和壁纸；lxterminal/pcmanfm/mousepad/ristretto/galculator = dock 上的预装软件
 # adwaita-icon-theme 提供 dock 和程序用的图标（统一的图标主题）
+# libegl1 + libegl-mesa0：没有显卡时 Chrome 的 WebGL 经它走 Mesa llvmpipe（少了 libegl1 这个入口库就加载不了）
+# mesa-vulkan-drivers：透传 /dev/dri 时为 Chrome 的 WebGL/WebGPU（Dawn/Vulkan）提供用户态驱动与 ICD
+# （Debian 12 bookworm amd64/arm64 均提供；约增加 36 MB amd64 / 26 MB arm64 磁盘占用）
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg tini tzdata locales \
@@ -30,6 +33,7 @@ RUN apt-get update \
     pipewire pipewire-pulse \
     lxterminal pcmanfm mousepad ristretto galculator \
     adwaita-icon-theme \
+    libegl1 libegl-mesa0 mesa-vulkan-drivers \
     fonts-liberation fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
   && case "$TARGETARCH" in amd64|arm64) \
        curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg; \

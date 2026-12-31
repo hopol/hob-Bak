@@ -89,6 +89,7 @@ export interface AccountsOptions {
 const DAY = 86_400;
 const SESSION_DAYS = 30;
 const APP_CODE_MS = 60_000;
+const CLI_CODE_MS = 10 * 60_000;
 const ID_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
 
 const randomText = (length: number) => Array.from({ length }, () => ID_ALPHABET[randomInt(ID_ALPHABET.length)]).join("");
@@ -101,7 +102,11 @@ export function cookieOf(headers: Headers, name: string): string | undefined {
   return undefined;
 }
 
-const withoutTokens = <T extends object>(account: T): T => ({ ...account, ...Object.fromEntries(["accessToken", "refreshToken", "idToken"].filter((key) => key in account).map((key) => [key, null])) });
+/** 苹果的 refresh token 挪到 webGrant 里留着，注销时撤销授权要用；其余的都不留。 */
+const withoutTokens = <T extends object>(account: T, provider: unknown): T => ({
+  ...account, ...Object.fromEntries(["accessToken", "refreshToken", "idToken"].filter((key) => key in account).map((key) => [key, null])),
+  ...(provider === "apple" && "refreshToken" in account && account.refreshToken ? { webGrant: account.refreshToken } : {}),
+});
 
 function openDatabase(file: string | undefined): DatabaseSync {
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -116,6 +121,7 @@ function openDatabase(file: string | undefined): DatabaseSync {
 export class AccountsUnavailable extends Error {}
 
 export class Accounts {
+  readonly publicUrl: string;
   readonly secure: boolean;
   readonly sessionCookie: string;
   readonly kv: SharedKv;
@@ -130,6 +136,7 @@ export class Accounts {
     cookieName: string,
     kv: SharedKv,
   ) {
+    this.publicUrl = options.publicUrl;
     this.secure = options.publicUrl.startsWith("https:");
     this.sessionCookie = cookieName;
     this.kv = kv;
@@ -164,7 +171,13 @@ export class Accounts {
         sendOnSignUp: true,
         sendOnSignIn: true,
         autoSignInAfterVerification: true,
-        ...(options.mail ? { sendVerificationEmail: async ({ user, url }) => options.mail!.verifyEmail(user.email, url) } : {}),
+        ...(options.mail ? { sendVerificationEmail: async ({ user, url }) => {
+          // 没验证就登录会补发一封：刚发过的不再发，注册完顺手点了登录的人不会收到两封
+          const key = `verify-mail:${user.email}`;
+          if (await kv.increment(key, 60) > 1) return;
+          try { await options.mail!.verifyEmail(user.email, url); }
+          catch (error) { await kv.delete(key); throw error; }
+        } } : {}),
       },
       user: {
         additionalFields: {
@@ -190,6 +203,9 @@ export class Accounts {
         additionalFields: {
           email: { type: "string", required: false },
           usedAt: { type: "date", required: false, input: false },
+          // 苹果的 refresh token，只能拿来撤销授权（providers.ts）：网页登录得到的、App 登录得到的
+          webGrant: { type: "string", required: false, input: false, returned: false },
+          appGrant: { type: "string", required: false, input: false, returned: false },
         },
       },
       socialProviders: options.providers?.social ?? {},
@@ -216,12 +232,12 @@ export class Accounts {
             },
           },
         },
-        // 只用第三方认人，不替用户调它们的接口：令牌不留在库里
+        // 只用第三方认人，不替用户调它们的接口：令牌不留在库里，苹果的除外（withoutTokens）
         account: { create: { before: async (account) => {
           // 同一家里换了个人、用着同一个邮箱（离职的人的邮箱给了新人）：不能并进原来那个人的账号
           if (await accounts.hasProvider(account.userId, account.providerId)) throw new APIError("FORBIDDEN", { code: "account_not_linked", message: "another person of this provider is linked" });
-          return { data: withoutTokens(account) };
-        } }, update: { before: async (account) => ({ data: withoutTokens(account) }) } },
+          return { data: withoutTokens(account, account.providerId) };
+        } }, update: { before: async (account, context) => ({ data: withoutTokens(account, account.providerId ?? context?.params?.id) }) } },
         session: {
           create: {
             before: async (session) => {
@@ -435,8 +451,25 @@ export class Accounts {
     });
   }
 
+  /** App 上用苹果登录时一起给的 authorizationCode：换成 refresh token 记在那个人名下。换不成只记日志，登录照常。 */
+  async keepAppleGrant(code: string): Promise<void> {
+    try {
+      const grant = await this.options.providers?.apple?.exchange(code);
+      if (grant) await (await this.store()).updateMany({ model: "account", where: [{ field: "providerId", value: "apple" }, { field: "accountId", value: grant.sub }], update: { appGrant: grant.token } });
+    } catch (error) { console.error("没能记下苹果的登录授权，注销账号时将无法撤销：", error); }
+  }
+
+  /** 先取出来，等账号或绑定删掉以后再叫它去撤销。以前登录的没留下 refresh token，跳过；苹果没回应只记日志。 */
+  private async appleRevoker(userId: string): Promise<() => void> {
+    const apple = this.options.providers?.apple;
+    const rows = apple ? await (await this.store()).findMany<Row>({ model: "account", where: [{ field: "userId", value: userId }, { field: "providerId", value: "apple" }] }) : [];
+    return () => { for (const { webGrant: web, appGrant: app } of rows) void apple!.revoke({ web, app }).catch((error: unknown) => console.error(`没能撤销 ${userId} 的苹果登录授权：`, error)); };
+  }
+
   async unlink(userId: string, providerId: string): Promise<void> {
+    const revoke = providerId === "apple" ? await this.appleRevoker(userId) : undefined;
     await (await this.store()).deleteMany({ model: "account", where: [{ field: "userId", value: userId }, { field: "providerId", value: providerId }] });
+    revoke?.();
   }
 
   /** 关掉密码登录以后，以前设过的也当没有：改密码的入口不出现，注销时也不问 */
@@ -447,8 +480,10 @@ export class Accounts {
   /** 删掉账号本身；数据目录由网关收拾。 */
   async remove(id: string): Promise<void> {
     if (id === OWNER_ID) throw new Error("不能删除服务所有者");
+    const revoke = await this.appleRevoker(id);
     await this.endSessions(id);
     await this.ctx.internalAdapter.deleteUser(id);
+    revoke();
   }
 
   // ---------- 设备 ----------
@@ -459,7 +494,7 @@ export class Accounts {
 
   async devices(userId: string, currentSession: string): Promise<DeviceView[]> {
     return (await this.sessions(userId)).filter((row) => !row.parentId).map((row) => ({
-      id: row.id, kind: row.kind === "ios" ? "ios" : "web", name: row.deviceName || row.userAgent || "", current: row.id === currentSession,
+      id: row.id, kind: row.kind === "ios" ? "ios" : row.kind === "cli" ? "cli" : "web", name: row.deviceName || row.userAgent || "", current: row.id === currentSession,
       createdAt: new Date(row.createdAt).toISOString(), lastSeenAt: new Date(row.updatedAt).toISOString(),
     }));
   }
@@ -483,24 +518,33 @@ export class Accounts {
     return { token: `${session.token}.${await makeSignature(session.token, this.ctx.secret)}`, sessionId: session.id, expiresAt: new Date(session.expiresAt) };
   }
 
-  /** 网页登录好的人点了「登录 App」：给一个一次性的码，App 拿它和自己的 verifier 来换令牌。 */
-  async createAppCode(userId: string, challenge: string): Promise<string> {
+  /** 网页登录好的人点了「继续」：给一个一次性的码，App 或命令行拿它和自己的 verifier 来换令牌。 */
+  async createAppCode(userId: string, challenge: string, kind: "ios" | "cli" = "ios", ttl = kind === "cli" ? CLI_CODE_MS : APP_CODE_MS): Promise<string> {
     const code = randomBytes(32).toString("base64url");
-    await this.ctx.internalAdapter.createVerificationValue({ identifier: `app-code:${sha256(code)}`, value: JSON.stringify({ userId, challenge }), expiresAt: new Date(Date.now() + APP_CODE_MS) });
+    await this.ctx.internalAdapter.createVerificationValue({
+      identifier: `app-code:${sha256(code)}`,
+      value: JSON.stringify({ userId, challenge, ...(kind === "cli" ? { kind } : {}) }),
+      expiresAt: new Date(Date.now() + ttl),
+    });
     return code;
   }
 
   async exchangeAppCode(code: string, verifier: string, device: Device): Promise<AppLogin | undefined> {
     const stored = await this.ctx.internalAdapter.consumeVerificationValue(`app-code:${sha256(code)}`);
     if (!stored || new Date(stored.expiresAt).getTime() < Date.now()) return undefined;
-    const { userId, challenge } = JSON.parse(stored.value) as { userId: string; challenge: string };
+    const { userId, challenge, kind } = JSON.parse(stored.value) as { userId: string; challenge: string; kind?: "ios" | "cli" };
     if (createHash("sha256").update(verifier).digest("base64url") !== challenge) return undefined;
-    return this.appLogin(userId, device);
+    return this.appLogin(userId, device, kind === "cli" ? "cli" : "ios");
   }
 
-  async appLogin(userId: string, device: Device): Promise<AppLogin | undefined> {
+  async appLogin(userId: string, device: Device, kind: "ios" | "cli" = "ios"): Promise<AppLogin | undefined> {
     const account = await this.get(userId);
     if (!account || account.disabled) return undefined;
+    if (kind === "cli") {
+      const label = (device.name?.trim() || "").slice(0, 100);
+      const opened = await this.openSession(userId, { kind: "cli", deviceName: label || "命令行", userAgent: device.appVersion ? `Hob CLI ${device.appVersion.slice(0, 20)}` : "Hob CLI" });
+      return { ...opened, account };
+    }
     const label = [device.name, device.model].filter(Boolean).join(" · ").slice(0, 100);
     const opened = await this.openSession(userId, { kind: "ios", deviceName: label || "iPhone", userAgent: device.appVersion ? `Hob iOS ${device.appVersion.slice(0, 20)}` : "Hob iOS" });
     return { ...opened, account };

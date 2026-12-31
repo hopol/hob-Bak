@@ -265,9 +265,13 @@ describe("425 卡片作答完整性 · 浏览器端", () => {
         await waitFor(() => env.hob.runtime.store.card(sameCard!.id)?.values?.city === "南京");
 
         const cityA = cardA2.locator('input[placeholder="输入城市"]');
-        await cityA.fill("上海");
-        // 填完马上按：Playwright 的 click 要等可点、滚动，机器忙时会超过 250ms 的存值防抖，「上海」先存上去就不是同一字段的冲突了
-        await cardA2.getByRole("button", { name: "定下来" }).evaluate((button: HTMLButtonElement) => button.click());
+        // 填和按在页面里一口气做完：分成两步时，机器忙会超过 250ms 的存值防抖，「上海」先存上去就不是同一字段的冲突了
+        const submitA = await cardA2.getByRole("button", { name: "定下来" }).elementHandle();
+        await cityA.evaluate((input: HTMLInputElement, button) => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "上海");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          (button as HTMLButtonElement).click();
+        }, submitA);
         await cardA2.locator(".hc-fail-submit").waitFor();
         expect(await cityA.inputValue()).toBe("南京");
         expect(env.hob.runtime.store.card(sameCard!.id)?.values?.city).toBe("南京");

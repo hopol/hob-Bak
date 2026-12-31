@@ -4,14 +4,14 @@ import type { Me } from "../../shared/accounts.ts";
 import type { DesktopView } from "../../shared/types.ts";
 import type { IconName } from "./icons.tsx";
 import { canHost, hasAccount } from "./account.ts";
-import { hostedPage } from "./hosted.tsx";
-import type { SettingsSection } from "./route.ts";
+import { hostedPages } from "./hosted.tsx";
+import type { BuiltinSettingsSection, SettingsSection } from "./route.ts";
 
-export const SECTION_GROUPS: { id: "basics" | "capabilities" | "workspace" | "usage"; items: SettingsSection[] }[] = [
+export const SECTION_GROUPS: { id: "basics" | "capabilities" | "workspace" | "usage"; items: BuiltinSettingsSection[] }[] = [
   { id: "basics", items: ["account", "multi-user", "general", "appearance", "rules", "passwords", "channels", "remote-access", "push"] },
   { id: "capabilities", items: ["providers", "models", "memory", "image", "knowledge", "search"] },
   { id: "workspace", items: ["skills", "desktop", "computers", "apps", "work", "webhooks", "storage"] },
-  { id: "usage", items: ["usage", "background", "support", "about"] },
+  { id: "usage", items: ["usage", "background", "about"] },
 ];
 
 export function sectionGroupLabel(id: (typeof SECTION_GROUPS)[number]["id"]): string {
@@ -24,6 +24,8 @@ export function sectionGroupLabel(id: (typeof SECTION_GROUPS)[number]["id"]): st
 }
 
 export function sectionLabel(id: SettingsSection): string {
+  const extra = hostedPages.find((page) => page.id === id);
+  if (extra) return extra.label();
   switch (id) {
     case "account": return t("账号");
     case "multi-user": return t("多用户");
@@ -49,12 +51,14 @@ export function sectionLabel(id: SettingsSection): string {
     case "usage": return t("消耗");
     case "background": return t("后台功能");
     case "push": return t("通知");
-    case "support": return hostedPage?.label() ?? "";
     case "about": return t("关于");
+    default: return "";
   }
 }
 
 export function sectionIcon(id: SettingsSection): IconName {
+  const extra = hostedPages.find((page) => page.id === id);
+  if (extra) return extra.icon;
   switch (id) {
     case "account": return "user";
     case "multi-user": return "users";
@@ -80,8 +84,8 @@ export function sectionIcon(id: SettingsSection): IconName {
     case "storage": return "storage";
     case "usage": return "chart";
     case "background": return "spark";
-    case "support": return hostedPage?.icon ?? "mail";
     case "about": return "info";
+    default: return "gear";
   }
 }
 
@@ -90,13 +94,15 @@ export function sectionIcon(id: SettingsSection): IconName {
  * 再带上常用的英文词，中文界面里搜 English 也能找到（和 PR 的做法一致）。
  */
 function sectionKeywords(id: SettingsSection): string {
+  const extra = hostedPages.find((page) => page.id === id);
+  if (extra) return extra.search();
   switch (id) {
     case "account":
-      return [t("账号"), t("名字"), t("登录密码"), t("第三方登录"), t("绑定"), t("已登录的设备"), t("退出登录"), t("注销账号"), "Apple Google GitHub account password connect link devices sign out delete"].join(" ");
+      return [t("账号"), t("名字"), t("登录密码"), t("第三方登录"), t("绑定"), t("已登录的设备"), t("手机登录"), t("退出登录"), t("注销账号"), "Apple Google GitHub account password connect link devices phone qr sign out delete"].join(" ");
     case "multi-user":
       return [t("多用户"), t("用户"), t("开放注册"), t("共用"), "users members sign up register share oidc"].join(" ");
     case "general":
-      return [t("时区"), t("网络代理"), t("不走代理的地址"), t("个人信息"), t("称呼"), t("语言"), t("其他"), t("登录密码"), "timezone proxy password"].join(" ");
+      return [t("时区"), t("网络代理"), t("不走代理的地址"), t("个人信息"), t("称呼"), t("语言"), t("其他"), t("登录密码"), t("手机登录"), "timezone proxy password phone qr"].join(" ");
     case "appearance":
       return [t("主题"), t("配色"), t("界面样式"), t("圆角"), t("平铺"), t("界面语言"), t("头像"), t("形象"), t("画风"), t("原画风"), "theme palette color layout rounded flat language avatar cast style"].join(" ");
     case "rules":
@@ -112,7 +118,7 @@ function sectionKeywords(id: SettingsSection): string {
     case "providers":
       return [t("已配置的服务商"), t("添加服务商"), t("内置服务商"), t("兼容接口"), t("Claude 订阅（经本机 Claude Code）"), t("从本机导入"), "provider api key claude openai anthropic"].join(" ");
     case "models":
-      return [t("默认模型"), t("任务的思考档"), t("后台功能"), t("辅助"), t("动态"), t("整理"), t("可用模型"), t("添加模型"), t("用途说明"), t("思考强度"), t("对话模型"), t("默认任务模型"), "model roster thinking background assist feed upkeep"].join(" ");
+      return [t("默认模型"), t("任务的思考档"), t("后台功能"), t("轻量处理"), t("内容生成"), t("整理"), t("可用模型"), t("添加模型"), t("用途说明"), t("思考强度"), t("对话模型"), t("默认任务模型"), "model roster thinking background assist feed upkeep"].join(" ");
     case "memory":
       return [t("本地记忆"), t("提供者"), t("部署方式"), t("服务地址"), t("Token"), t("API Key"), t("设备授权"), t("导入本地记忆"), t("本机配置"), "memory kioku lore device auth"].join(" ");
     case "image":
@@ -144,34 +150,40 @@ function sectionKeywords(id: SettingsSection): string {
     case "usage":
       return [t("消耗"), t("请求"), t("输入 token"), t("输出 token"), t("花费"), t("单价"), t("缓存命中"), "usage token cost"].join(" ");
     case "background":
-      return [t("后台功能"), t("动态"), t("主动联系"), t("推荐提问"), t("首页推荐"), t("沉淀技能"), t("话题自动起名"), t("头像标志物"), t("记忆"), "background features feed proactive follow-up"].join(" ");
-    case "support":
-      return hostedPage?.search() ?? "";
+      return [t("后台功能"), t("动态"), t("主动联系"), t("推荐提问"), t("灵感"), t("沉淀技能"), t("话题自动起名"), t("头像标志物"), t("记忆"), "background features feed proactive follow-up"].join(" ");
     case "about":
       return [t("关于"), t("Hob 版本"), t("数据目录"), t("有新版本 {version}"), "GitHub about version"].join(" ");
+    default:
+      return "";
   }
 }
 
 export type SettingsNavItem = { id: SettingsSection; label: string; icon: IconName; keywords: string };
 export type SettingsNavGroup = { id: string; label: string; items: SettingsNavItem[] };
 
-/** 账号只在多用户时有；多用户那一页只有主人有；support 是托管服务多出来的那一页（hosted.tsx）；应用从哪个地址提供归服务器的管理员；云桌面，别的用户开通了才显示。 */
+/** 账号只在多用户时有；多用户那一页只有主人有；hostedPages 是托管服务多出来的页面（hosted.tsx）；应用从哪个地址提供归服务器的管理员；云桌面，别的用户开通了才显示。 */
 /** 图像生成、知识库、联网搜索：不能用自己的 Key、服务方也没提供的，没有东西可看（服务器算好了放在 me.can 里）。 */
 
 export function sectionGroups(me?: Me | null, desktop?: DesktopView | null): SettingsNavGroup[] {
-  const shown = (id: SettingsSection) => (
+  const shown = (id: BuiltinSettingsSection) => (
     id === "image" || id === "knowledge" || id === "search" ? me?.can?.[id] !== false
       : id === "account" ? hasAccount(me)
       : id === "multi-user" ? me?.can?.multiUser === true
       : id === "remote-access" ? !hasAccount(me)
-      : id === "support" ? hostedPage?.shown(me) === true
       : canHost(me) || (id === "desktop" ? desktop?.managed?.allowed === true : id !== "apps")
   );
-  return SECTION_GROUPS.map((group) => ({
-    id: group.id,
-    label: sectionGroupLabel(group.id),
-    items: group.items.filter(shown).map((id) => ({ id, label: id === "storage" && !canHost(me) ? t("存储") : sectionLabel(id), icon: sectionIcon(id), keywords: sectionKeywords(id) })),
-  }));
+  const visibleExtra = hostedPages.filter((page) => page.shown(me)).map((page) => page.id);
+  return SECTION_GROUPS.map((group) => {
+    const base: SettingsSection[] = group.items.filter(shown);
+    const ids = group.id === "usage" && visibleExtra.length
+      ? [...base.filter((id) => id !== "about"), ...visibleExtra, ...base.filter((id) => id === "about")]
+      : base;
+    return {
+      id: group.id,
+      label: sectionGroupLabel(group.id),
+      items: ids.map((id) => ({ id, label: id === "storage" && !canHost(me) ? t("存储") : sectionLabel(id), icon: sectionIcon(id), keywords: sectionKeywords(id) })),
+    };
+  });
 }
 
 /** 分区名或分区里任一标题命中就留下这一项；组名命中时整组都留下。 */
@@ -202,14 +214,14 @@ export function settingsEscapeAction(state: { query: string; hasSub: boolean; na
 }
 
 /** 仅可在启动配置/环境里修改、纯只读展示或暂需界面直接操作的分区，主助手不能直接改。 */
-const READONLY_ASSISTANT_SECTIONS: ReadonlySet<SettingsSection> = new Set(["account", "multi-user", "passwords", "channels", "computers", "apps", "support", "about"]);
+const READONLY_ASSISTANT_SECTIONS: ReadonlySet<SettingsSection> = new Set(["account", "multi-user", "passwords", "channels", "computers", "apps", "about"]);
 
 /** 填自己的服务地址和 Key 的几页：账号不能用自己的 Key 时只读。 */
 export const isOwnKeySection = (section: SettingsSection | null | undefined): boolean => section === "providers" || section === "image" || section === "knowledge" || section === "search";
 
-/** 主助手能否在对话里协助调整该设置分区（除 account、multi-user、channels、computers、apps、support、about 外的分区均可）。 */
+/** 主助手能否在对话里协助调整该设置分区（除只读和托管页面外的分区均可）。 */
 export function isAssistantAdjustableSection(section: SettingsSection | null | undefined): section is SettingsSection {
-  return Boolean(section && !READONLY_ASSISTANT_SECTIONS.has(section));
+  return Boolean(section && !READONLY_ASSISTANT_SECTIONS.has(section) && !hostedPages.some((page) => page.id === section));
 }
 
 /** 从设置页跳转至主助手一对一主对话时的预填引导语。 */

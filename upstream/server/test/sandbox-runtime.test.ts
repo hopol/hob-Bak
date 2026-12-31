@@ -12,6 +12,7 @@ import { ensureWorkDir } from "../src/sandbox/workspace.ts";
 import { WebSearch } from "../src/search.ts";
 import { saveSkillTool } from "../src/save-skill.ts";
 import { startLocalSandbox, type LocalSandbox } from "./fixtures/local-sandbox.ts";
+import { answerCard } from "../src/actions.ts";
 import { call, makeHob, text, waitFor, type TestHob } from "./helpers.ts";
 
 let local: LocalSandbox;
@@ -104,6 +105,24 @@ describe("服务器模式下的 Hob", () => {
     } finally { delete process.env.SANDBOX_TEST_SECRET; }
     expect(lstatSync(work).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(hob.home, "workspace", "assistants~hob~work", "菜单.md"), "utf8")).toBe("春笋\n");
+  });
+
+  it("取用的密钥放进沙箱，命令读得到，带出来的值抹掉；过了一天删掉", async () => {
+    const value = "tok_abcdef123456", { secretUse, store } = hob.runtime;
+    const asked = await secretUse.request("hob", undefined, { name: "部署令牌", reason: "发布网站", once: true });
+    hob.faux.setResponses([text("收到。")]);
+    await answerCard(hob.runtime, (asked as { waiting: string }).waiting, { action: { kind: "confirm" }, form_value: { secret: value } } as never);
+    await hob.runtime.router.waitIdle("hob");
+    expect(store.cards().at(-1)).toMatchObject({ status: "done" });
+    const path = secretUse["files"]()[0]!.path;
+    expect(path).toMatch(/^\/tmp\/hob-secrets\//);
+    const sent = await turn(call("bash", { command: `wc -c < ${path}; cat ${path}` }), text("好了。"));
+    expect(sent[1]).toContain(String(value.length));
+    expect(sent[1]).toContain("值已隐去");
+    expect(sent[1]).not.toContain(value);
+    await secretUse.sweep(Date.now() + 25 * 3600_000);
+    expect(secretUse["files"]()).toEqual([]);
+    expect((await turn(call("bash", { command: `ls ${path} 2>&1` }), text("好了。")))[1]).toContain("No such file");
   });
 
   it("沙箱里的时间跟着用户设的时区走，改了马上生效", async () => {

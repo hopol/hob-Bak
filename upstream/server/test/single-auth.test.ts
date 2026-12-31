@@ -1,7 +1,8 @@
 // 单机的登录：和多用户同一套接口形状；输错太多次要等；改密码后别的设备都要重新登录。
 import { createServer } from "node:http";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import type { AppLoginQr } from "../../shared/accounts.ts";
 import { clientAddress } from "../src/auth/attempt-limit.ts";
 import { createEventsUpgrade } from "../src/events-ws.ts";
 import { createApp } from "../src/http.ts";
@@ -27,7 +28,9 @@ beforeEach(() => {
 afterEach(() => hob.close());
 
 it("不用登录就能问是哪种登录；App 用密码换令牌，令牌和 Cookie 一样用，内嵌网页另要一个 Cookie", async () => {
-  expect((await ask("/api/auth/info")).body).toMatchObject({ mode: "single", password: true, signUp: "closed", providers: [] });
+  const info = (await ask("/api/auth/info")).body;
+  expect(info).toMatchObject({ mode: "single", password: true, signUp: "closed", providers: [] });
+  expect(info.cliLogin).toBeUndefined();
   expect((await ask("/api/me")).status).toBe(401);
   expect(await ask("/api/auth/app/password", { body: { password: "nope" } })).toMatchObject({ status: 401, body: { code: "auth.wrong_password" } });
   const { body } = await ask("/api/auth/app/password", { body: { password: "test", device: { name: "Test phone" } } });
@@ -35,6 +38,32 @@ it("不用登录就能问是哪种登录；App 用密码换令牌，令牌和 Co
   expect((await ask("/api/auth/web-session", { body: {} })).status).toBe(401);
   const web = (await ask("/api/auth/web-session", { bearer: body.token, body: {} })).body;
   expect((await ask("/api/me", { cookie: `${web.name}=${web.value}` })).status).toBe(200);
+});
+
+it("扫码登录：登录过的才拿得到码；一个码换一次令牌，过期、改了密码都作废；码里的地址能换", async () => {
+  expect((await ask("/api/auth/app/qr", { body: {} })).status).toBe(401);
+  const { cookie } = await ask("/api/login", { body: { password: "test" } });
+  hob.runtime.channels.store.setUrl("publicUrl", "https://hob.example.com");
+  const show = async (address?: string) => (await ask("/api/auth/app/qr", { cookie, body: { address } })).body as AppLoginQr;
+  const first = await show(), link = new URL(first.url), take = (url: string) => ask("/api/auth/app/token", { body: { code: new URL(url).searchParams.get("code"), device: {} } });
+  expect([link.protocol, link.host, link.searchParams.get("server")]).toEqual(["hob:", "login", first.address]);
+  expect(first.qrSvg).toContain("<svg");
+  const other = first.addresses!.find(({ url }) => url !== first.address)!.url;
+  expect(new URL((await show(other)).url).searchParams.get("server")).toBe(other);
+  expect((await ask("/api/auth/app/qr", { cookie, body: { address: "https://evil.example.net" } })).status).toBe(400);
+
+  const { status, body } = await take(first.url);
+  expect(status).toBe(200);
+  expect((await ask("/api/me", { bearer: body.token })).status).toBe(200);
+  expect(await take(first.url)).toMatchObject({ status: 400, body: { code: "auth.link_expired" } });
+
+  const late = await show(), now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now + 4 * 60_000);
+  expect((await take(late.url)).status).toBe(400);
+  vi.restoreAllMocks();
+  const old = await show();
+  await ask("/api/password", { cookie, body: { old: "test", new: "test2" } });
+  expect((await take(old.url)).status).toBe(400);
 });
 
 it("同一个地址错十次就要等，对的密码也不收；别的地址不受影响", async () => {

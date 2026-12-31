@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { keepConnected, loginEnv, type ConnectOptions } from "../src/computers/agent.ts";
+import { keepConnected, loginEnv, loginEnvBase, type ConnectOptions } from "../src/computers/agent.ts";
 import { ComputerHub, MAX_MESSAGE, type ComputerLink } from "../src/computers/hub.ts";
 import { MAX_FRAME } from "../src/sandbox/wire.ts";
 import type { SandboxChild } from "../src/sandbox/index.ts";
@@ -93,6 +93,17 @@ describe("在用户的电脑上执行", () => {
     await new Promise((done) => setTimeout(done, 200));
     long.kill("SIGTERM");
     expect(await over).toMatchObject({ code: null, signal: "SIGTERM" });
+    // 命令打开的程序还开着：命令照样算结束，那个程序不受影响，断开也不杀它
+    const opened = Date.now(), left = await output(sh(link, "sleep 30 & echo $!"));
+    expect(Date.now() - opened).toBeLessThan(5000);
+    const pid = Number(left.out.toString());
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    process.kill(pid);
+    // 结束以后还在往外写的，叫停照样停
+    const noisy = sh(link, "while true; do echo 响; sleep 0.02; done & echo 好了"), stopped = output(noisy);
+    await new Promise((done) => noisy.once("exit", done));
+    noisy.kill("SIGKILL");
+    expect((await stopped).code).toBe(0);
     await expect(output(sh(link, "true", { cwd: join(root, "没有") }))).rejects.toThrow("电脑上没有这个文件夹");
     expect((await output(sh(link, "pwd", { cwd: join(root, "新建", "两层"), mkdir: true }))).out.toString()).toBe(`${join(root, "新建", "两层")}\n`);
     await expect(output(link.spawn("no-such-program", [], { cwd: root, env: {} }))).rejects.toThrow("ENOENT");
@@ -368,6 +379,17 @@ describe("断线、重启和移除", () => {
     startAgent(hob.port);
     expect((await output(sh(await online(hob.hub), "echo 好"))).out.toString()).toBe("好\n");
   }, 30_000);
+});
+
+it("登录 shell 启动前还原本机 pi 目录，不把 Hob 的引擎目录传给编程助手", () => {
+  const original = { HOB_LOCAL_PI_DIR: "/custom/pi", PI_CODING_AGENT_DIR: "/hob/engine" };
+  const env = loginEnvBase(original);
+  expect(env.PI_CODING_AGENT_DIR).toBe("/custom/pi");
+  expect(env).not.toHaveProperty("HOB_LOCAL_PI_DIR");
+  expect(original.PI_CODING_AGENT_DIR).toBe("/hob/engine");
+  // 独立的 hob connect 没有 boot 保存的目录，不改这台电脑的设置。
+  expect(loginEnvBase({ PI_CODING_AGENT_DIR: "/remote/pi" }).PI_CODING_AGENT_DIR).toBe("/remote/pi");
+  expect(loginEnvBase({})).not.toHaveProperty("PI_CODING_AGENT_DIR");
 });
 
 it("取登录 shell 的环境：不带 Hob 自己的变量", async () => {

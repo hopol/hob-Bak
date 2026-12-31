@@ -327,7 +327,7 @@ describe("巡查", () => {
     }
   });
 
-  it("安静时段攒着；结束后的第一拍判断、不起每日一轮；下一拍才轮到每日一轮", async () => {
+  it("安静时段攒着；结束后第一拍只巡查，过一段才判断，下一拍轮到每日一轮", async () => {
     const start = new Date("2026-12-03T12:00:00Z");
     const fetchMock = vi.fn(async () => feedResponse(rss([{ title: "旧", link: "https://example.test/a", guid: "a" }])));
     vi.stubGlobal("fetch", fetchMock);
@@ -349,15 +349,23 @@ describe("巡查", () => {
       expect(round).not.toHaveBeenCalled();
       expect(hob.runtime.feed.pendingCandidates(night)).toHaveLength(1);
 
+      hob.runtime.feed.random = () => 0.5;
       const firstBeat = new Date("2026-12-04T00:07:00Z"); // 上海 08:07，安静结束后的第一拍
       await hob.runtime.feed.look(firstBeat);
-      expect(judge).toHaveBeenCalledTimes(1);
+      expect(judge).not.toHaveBeenCalled();
       expect(round).not.toHaveBeenCalled();
       expect(hob.runtime.feed.pendingCandidates(firstBeat)).toHaveLength(1);
 
       const secondBeat = new Date("2026-12-04T00:22:00Z"); // 上海 08:22
       await hob.runtime.feed.look(secondBeat);
       expect(round).toHaveBeenCalledTimes(1);
+      expect(judge).not.toHaveBeenCalled();
+      // 这一天定的是 70 分钟：换一个随机数（重启也一样）不改
+      hob.runtime.feed.random = () => 0;
+      await hob.runtime.feed.look(new Date("2026-12-04T01:07:00Z"));
+      expect(judge).not.toHaveBeenCalled();
+      await hob.runtime.feed.look(new Date("2026-12-04T01:10:00Z"));
+      expect(judge).toHaveBeenCalledTimes(1);
     } finally {
       hob.close();
     }
@@ -548,6 +556,34 @@ describe("发的时间", () => {
   });
 });
 
+describe("巡查的时刻", () => {
+  it("每一拍晚 0～13 分钟；重启照原来的时刻；关掉就不排", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
+    const hob = makeHob({}, { memory: "off" });
+    try {
+      const look = vi.spyOn(hob.runtime.feed, "look").mockResolvedValue(undefined);
+      hob.runtime.feed.random = () => 0.5;
+      hob.runtime.feed.start();
+      expect(hob.runtime.feed.nextRunAt()?.toISOString()).toBe("2026-12-03T12:13:30.000Z");
+      hob.runtime.feed.stop();
+      hob.runtime.feed.random = () => 0;
+      hob.runtime.feed.start();
+      expect(hob.runtime.feed.nextRunAt()?.toISOString()).toBe("2026-12-03T12:13:30.000Z");
+      await vi.advanceTimersByTimeAsync(14 * 60_000);
+      expect(look).toHaveBeenCalledTimes(1);
+      expect(hob.runtime.feed.nextRunAt()?.toISOString()).toBe("2026-12-03T12:22:00.000Z");
+      withFeed(hob, { enabled: false });
+      hob.runtime.feed.reload();
+      expect(hob.runtime.feed.nextRunAt()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(look).toHaveBeenCalledTimes(1);
+    } finally {
+      hob.close();
+    }
+  });
+});
+
 describe("判断会话的事实", () => {
   it("带上这一批、为什么盯它、今天别的助手的动态和最近 24 小时主动联系说过的话", async () => {
     const hob = makeHob({}, { memory: "off" });
@@ -609,6 +645,13 @@ describe("判断会话的事实", () => {
       expect(judge).toContain("这一轮不是在对话，用户不在。你替用户盯着几件他在意的事");
       expect(judge).toContain("你是「Hob」，职责：主助手。");
       expect(judge).not.toContain("除了发动态，你还要维护一份关注清单。");
+      // 动态、判断、灵感共用这段资料：英文界面写英文，用户自己填了语言就照他填的
+      const english = () => hob.runtime.feed.profilePrompt(assistant).join("\n").includes("用户读英文");
+      expect(english()).toBe(false);
+      hob.runtime.settings.patch(hob.runtime.settings.get().revision, { general: { locale: "en" } });
+      expect(english()).toBe(true);
+      hob.runtime.settings.patch(hob.runtime.settings.get().revision, { general: { aboutYou: { name: "", language: "中文", notes: "" } } });
+      expect(english()).toBe(false);
     } finally {
       hob.close();
     }

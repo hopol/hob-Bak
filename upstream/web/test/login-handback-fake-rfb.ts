@@ -24,7 +24,8 @@ export default class FakeRFB extends EventTarget {
   private closed = false;
   private record: FakeRfbRecord;
 
-  constructor(_target: HTMLElement, url: string) {
+  constructor(_target: HTMLElement, channel: WebSocket) {
+    const url = channel.url;
     super();
     const parsed = new URL(url, window.location.href);
     const screen = parsed.searchParams.get("screen") ?? "hob";

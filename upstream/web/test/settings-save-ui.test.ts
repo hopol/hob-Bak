@@ -26,14 +26,14 @@ describe("设置控件保存期间", () => {
     try {
       await page.goto(`${server.url}/test/settings-save-fixture.html`);
       const followUp = page.getByRole("button", { name: "推荐提问", exact: true });
-      const home = page.getByRole("button", { name: "首页推荐", exact: true });
+      const ideas = page.getByRole("button", { name: "灵感", exact: true });
       await followUp.waitFor();
       const initial = await followUp.getAttribute("aria-pressed");
       await followUp.click();
       expect(await followUp.getAttribute("aria-pressed")).not.toBe(initial);
-      expect(await home.isEnabled()).toBe(true);
-      await home.click();
-      expect(await home.getAttribute("aria-pressed")).toBe("false");
+      expect(await ideas.isEnabled()).toBe(true);
+      await ideas.click();
+      expect(await ideas.getAttribute("aria-pressed")).toBe("false");
       await followUp.click();
       expect(await followUp.getAttribute("aria-pressed")).toBe(initial);
       expect(await callCount(page)).toBe(1);
@@ -42,12 +42,25 @@ describe("设置控件保存期间", () => {
       await page.waitForFunction(() => (window as any).settingsTest.calls.length === 2);
       const calls = await page.evaluate(() => (window as any).settingsTest.calls);
       expect(calls[0].patch).toEqual({ general: { background: { followUp: false } } });
-      expect(calls[1].patch).toEqual({ general: { background: { homeSuggestions: false } } });
+      expect(calls[1].patch).toEqual({ general: { background: { ideas: false } } });
       expect(calls[1].revision).toBe(calls[0].revision + 1);
       expect(await followUp.getAttribute("aria-pressed")).toBe(initial);
-      expect(await home.getAttribute("aria-pressed")).toBe("false");
+      expect(await ideas.getAttribute("aria-pressed")).toBe("false");
       await release(page);
       await page.waitForFunction(() => (window as any).settingsTest.calls.length === 3);
+      await release(page);
+    } finally { await page.close(); }
+  }, 90_000);
+
+  it("灵感开关只写自己这一项", async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
+    try {
+      await page.goto(`${server.url}/test/settings-save-fixture.html`);
+      const ideas = page.getByRole("button", { name: "灵感", exact: true });
+      await ideas.waitFor();
+      await ideas.click();
+      expect(await ideas.getAttribute("aria-pressed")).toBe("false");
+      expect(await page.evaluate(() => (window as any).settingsTest.calls.at(-1).patch)).toEqual({ general: { background: { ideas: false } } });
       await release(page);
     } finally { await page.close(); }
   }, 90_000);

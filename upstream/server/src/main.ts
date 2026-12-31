@@ -5,9 +5,11 @@ import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { engineDir, loadConfig, resolveHome, type HobConfig } from "./config.ts";
 import { openHosted } from "./hosted.ts";
+import type { Hosted } from "./gateway.ts";
 import { attachRemote, closeRemote } from "./db-remote.ts";
 import { createApp, crossOrigin } from "./http.ts";
 import { watchWebRelease } from "./web-release.ts";
+import { syncBuiltinApps } from "./builtin-apps.ts";
 import { appsResponse } from "./apps-serve.ts";
 import { applyPendingRestore, checkHobRunning, claimHobLock, formatHobRunningStartupError } from "./backup-restore.ts";
 import { prepareHome } from "./layout.ts";
@@ -33,6 +35,8 @@ export interface StartOptions {
   closeGraceMs?: number;
   /** 多用户要有沙箱才能打开：返回原因就是还不行。 */
   sandboxProblem?: () => Promise<string | undefined>;
+  /** 测试注入另一种实现 */
+  hosted?: Hosted;
 }
 
 export interface HobServer {
@@ -154,7 +158,7 @@ async function startMultiUser(home: string, config: HobConfig, port: number, opt
     }
   })());
   try {
-    const hosted = openHosted();
+    const { hosted } = options;
     const opened = gateway = await openGateway({
       home, config, webDir, port, shutdownSignal: stopping.signal,
       sandboxProblem: options.sandboxProblem ?? sandboxProblem,
@@ -162,7 +166,7 @@ async function startMultiUser(home: string, config: HobConfig, port: number, opt
       ...(options.createPi ? { createPi: options.createPi } : {}),
       ...(hosted ? { hosted } : {}),
     });
-    opened.owner.update.start();
+    if (!hosted?.follower) opened.owner.update.start();
     stopWebWatch = watchWebRelease(webDir, { onChange: (version) => opened.broadcast({ type: "web-update", version }) });
     server = serve({ fetch: (request, env) => opened.fetch(request, env.incoming.socket.remoteAddress), port, hostname: config.host });
     server.on("upgrade", opened.upgrade);
@@ -191,11 +195,14 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
     throw new Error(formatHobRunningStartupError(home, running));
   }
   guardHostPrograms(home);
+  const hosted = options.hosted ?? openHosted();
   let stopServing: (() => void) | undefined;
-  await attachRemote(home, "owner", () => {
-    console.error("这份数据已经被另一个 Hob 打开，这个进程停止服务。");
-    stopServing?.();
-  });
+  if (!hosted?.follower) {
+    await attachRemote(home, "owner", () => {
+      console.error("这份数据已经被另一个 Hob 打开，这个进程停止服务。");
+      stopServing?.();
+    });
+  }
   // 待恢复内容必须在加载任何数据之前套用（boot.ts 调过时这里为幂等）
   applyPendingRestore(home);
   // 从 boot.ts 进来时已经迁过（幂等）；直接从 main 起的路径也补上
@@ -207,7 +214,7 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
   const config = loadConfig(home, env);
   const port = options.port ?? Number(env.HOB_PORT ?? config.port);
   if (config.multiUser) {
-    const server = await startMultiUser(home, config, port, { ...options, ...(legacyModels ? { legacyModels } : {}) });
+    const server = await startMultiUser(home, config, port, { ...options, ...(hosted ? { hosted } : {}), ...(legacyModels ? { legacyModels } : {}) });
     stopServing = () => void server.close().finally(() => process.exit(1));
     return server;
   }
@@ -285,7 +292,7 @@ export async function startHob(options: StartOptions = {}): Promise<HobServer> {
         console.error(runtime.apps.listenError);
       });
     }
-    void runtime.apps.resume();
+    void runtime.apps.resume().then(() => syncBuiltinApps(runtime));
     runtime.tailscale.start();
 
     return {

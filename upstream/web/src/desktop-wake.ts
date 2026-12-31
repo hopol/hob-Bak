@@ -4,7 +4,7 @@ interface ScreenState {
   active: boolean;
   /** 上一次看到它时，用户正开着这个会话（电脑端、右栏没被别的页盖住） */
   watched: boolean;
-  /** 这一次占用是我们自动展开的，用户还没自己收起：释放后由我们收回 */
+  /** 是我们自动展开的，用户还没自己收起：停用一阵后由我们收回 */
   autoExpanded: boolean;
 }
 
@@ -15,6 +15,8 @@ interface ScreenState {
 export class DesktopWakeTracker {
   private readonly states = new Map<string, ScreenState>();
   private lastSessionKey = "";
+  /** 自动展开后被用户收起的会话：不再自动展开，直到用户自己展开过 */
+  private readonly declined = new Set<string>();
   /** 当前 sessionKey 是否已在 eligible 状态下观察过至少一次快照：用于识别会话运行中新建且直接活跃的临时屏 */
   private sessionWatched = false;
   /** 本次 observe 触发新唤醒的屏幕 ID，便于右栏切到该屏 */
@@ -55,6 +57,10 @@ export class DesktopWakeTracker {
     const ids = new Set([...this.states.keys(), ...screens.map((screen) => screen.id), ...watched]);
     const anyWatchedActive = active.some((id) => watched.includes(id) && screens.some((screen) => screen.id === id && screen.running));
     let action: "expand" | "restore" | undefined;
+    const open = nowWide && !collapsed;
+    const auto = [...this.states.values()].some((state) => state.autoExpanded);
+    if (eligible && auto && !open) this.declined.add(sessionKey);
+    else if (open && !auto) this.declined.delete(sessionKey);
     for (const id of ids) {
       // 列表里没有这块屏幕，或没有被当前会话使用：不算本会话活跃
       const screenExists = screens.some((screen) => screen.id === id);
@@ -64,18 +70,20 @@ export class DesktopWakeTracker {
       const previous = this.states.get(id);
       const next: ScreenState = { active: isActive, watched: watching, autoExpanded: false };
       if (previous?.active && isActive) {
-        // 自动展开以后用户自己收起了：这一次占用不再管它
-        next.autoExpanded = previous.autoExpanded && !(watching && (collapsed || !nowWide));
+        next.autoExpanded = previous.autoExpanded && !(watching && !open);
       } else if (isActive && ((previous && !previous.active && previous.watched) || (!previous && wasSessionWatched))) {
         if (watching) {
           this.lastWokenScreen = id;
-          if (collapsed || !nowWide) {
+          // 停了又接着用，还没收回：仍算我们展开的
+          if (open) next.autoExpanded = Boolean(previous?.autoExpanded);
+          else if (!this.declined.has(sessionKey)) {
             next.autoExpanded = true;
             action = "expand";
           }
         }
-      } else if (previous?.active && !isActive && previous.autoExpanded && nowWide && !anyWatchedActive) {
-        action = "restore";
+      } else if (!isActive && previous?.autoExpanded && nowWide) {
+        next.autoExpanded = true;
+        if (previous.active && !anyWatchedActive) action = "restore";
       }
       if (!isActive && !inWatched && !screenExists) {
         this.states.delete(id);

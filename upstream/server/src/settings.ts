@@ -7,6 +7,7 @@ import type {
   MemoryConfig,
   MemoryProvider,
   ModelPick,
+  ModelRetrySettings,
   ModelSettings,
   ProviderSettings,
   RemoteAccessMode,
@@ -71,8 +72,9 @@ import type { Locale } from "../../shared/i18n.ts";
 
 const FILE = "system/settings.json";
 const THEMES: Theme[] = ["system", "light", "dark"];
-const DEFAULT_CONVERSATION_THINKING: ThinkingLevel = "low";
-const DEFAULT_WORK_THINKING: ThinkingLevel = "high";
+const DEFAULT_CONVERSATION_THINKING: ThinkingLevel = "high";
+const DEFAULT_WORK_THINKING: ThinkingLevel = "medium";
+export const DEFAULT_MODEL_RETRY: Required<ModelRetrySettings> = { maxRetries: 5, maxAgentDelayMs: 30_000, extraErrors: [] };
 
 /** config.json 里搬过来的旧模型设置。 */
 export interface LegacyModels {
@@ -104,7 +106,7 @@ export function readLegacyModels(home: string): LegacyModels | undefined {
 
 /**
  * 一个模型都没配时的名单：只从 config.json 搬来的旧设置里取，没有就是空的（没有服务商时名单就是空的）。
- * 两个角色都用它，思考档沿用旧的默认（对话 low、任务执行 high）。
+ * 两个角色都用它；没写思考档的，对话用 high、任务执行用 medium。
  */
 export function seedModels(legacy?: LegacyModels): ModelSettings {
   const conversation = legacy?.conversation || legacy?.work || "";
@@ -120,6 +122,7 @@ export function seedModels(legacy?: LegacyModels): ModelSettings {
       ref: work,
       thinking: isThinkingLevel(legacy?.workThinking) ? legacy!.workThinking! : DEFAULT_WORK_THINKING,
     },
+    retry: { ...DEFAULT_MODEL_RETRY },
   };
 }
 
@@ -131,7 +134,7 @@ export function defaultSettings(timezone = systemTimezone(), models: ModelSettin
   return {
     general: { theme: "system", timezone, avatarBackground: true, avatarSeries: DEFAULT_AVATAR_SERIES, proxy: "", noProxy: DEFAULT_NO_PROXY, aboutYou: { name: "", language: "", notes: "" }, proactive: { ...DEFAULT_PROACTIVE }, feed: { ...DEFAULT_FEED }, background: { ...DEFAULT_BACKGROUND } },
     providers: [],
-    models,
+    models: { ...models, retry: normalizeModelRetry(models.retry, DEFAULT_MODEL_RETRY) },
     image: { source: "off" },
     search: defaultSearch(),
     desktop: { url: "", enabled: false },
@@ -169,6 +172,28 @@ export function validScores(value: unknown): value is ModelScores {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const scores = value as Record<string, unknown>;
   return ["smart", "cost", "speed"].every((key) => typeof scores[key] === "number" && Number.isInteger(scores[key]) && (scores[key] as number) >= 0 && (scores[key] as number) <= 100);
+}
+
+function normalizeExtraErrors(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const value of raw) {
+    if (typeof value !== "string") continue;
+    const clean = [...value.trim()].slice(0, 100).join("");
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function normalizeModelRetry(raw: unknown, fallback: Required<ModelRetrySettings>): Required<ModelRetrySettings> {
+  const input = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const maxRetries = [0, 3, 5, 10, 20].includes(Number(input.maxRetries)) ? Number(input.maxRetries) as Required<ModelRetrySettings>["maxRetries"] : fallback.maxRetries;
+  const maxAgentDelayMs = [10_000, 30_000, 60_000, 300_000].includes(Number(input.maxAgentDelayMs)) ? Number(input.maxAgentDelayMs) as Required<ModelRetrySettings>["maxAgentDelayMs"] : fallback.maxAgentDelayMs;
+  return { maxRetries, maxAgentDelayMs, extraErrors: normalizeExtraErrors(input.extraErrors ?? fallback.extraErrors) };
 }
 
 /** 名单：去掉空的和重复的；角色必须在名单里，不在就退到角色的默认值。 */
@@ -234,10 +259,16 @@ function normalizeModels(raw: unknown, base: ModelSettings): ModelSettings {
   }
   const suggest = background.assist;
   const thinking = input.thinking === undefined ? undefined : normalizeThinking(input.thinking);
+  const retryFallback: Required<ModelRetrySettings> = {
+    maxRetries: base.retry?.maxRetries ?? DEFAULT_MODEL_RETRY.maxRetries,
+    maxAgentDelayMs: base.retry?.maxAgentDelayMs ?? DEFAULT_MODEL_RETRY.maxAgentDelayMs,
+    extraErrors: base.retry?.extraErrors ?? DEFAULT_MODEL_RETRY.extraErrors,
+  };
   return {
     roster,
     conversation,
     work,
+    retry: normalizeModelRetry(input.retry, retryFallback),
     ...(suggest !== undefined ? { suggest } : {}),
     ...(Object.keys(background).length ? { background } : {}),
     ...(input.thinkingChoice === "auto" || input.thinkingChoice === "fixed" ? { thinkingChoice: input.thinkingChoice } : {}),
@@ -312,7 +343,7 @@ function normalizeBackground(raw: unknown, base: BackgroundSettings): Background
   const input = (raw ?? {}) as Partial<BackgroundSettings>;
   return {
     followUp: typeof input.followUp === "boolean" ? input.followUp : base.followUp,
-    homeSuggestions: typeof input.homeSuggestions === "boolean" ? input.homeSuggestions : base.homeSuggestions,
+    ideas: typeof input.ideas === "boolean" ? input.ideas : base.ideas,
     sedimentHint: typeof input.sedimentHint === "boolean" ? input.sedimentHint : base.sedimentHint,
     topicName: typeof input.topicName === "boolean" ? input.topicName : base.topicName,
     lookEmblem: typeof input.lookEmblem === "boolean" ? input.lookEmblem : base.lookEmblem,
@@ -389,6 +420,7 @@ function normalize(raw: unknown, base: Settings): Settings {
         url: typeof input.desktop?.url === "string" ? input.desktop.url : (base.desktop?.url ?? ""),
         enabled: typeof input.desktop?.enabled === "boolean" ? input.desktop.enabled : (base.desktop?.enabled ?? false),
         ...(input.desktop?.off ?? base.desktop?.off ? { off: true } : {}),
+        ...(typeof input.desktop?.browserPath === "string" && input.desktop.browserPath ? { browserPath: input.desktop.browserPath } : {}),
         ...(proxyPresets.length ? { proxyPresets } : {}),
         ...(defaultProxyPresetId ? { defaultProxyPresetId } : {}),
       };
@@ -453,7 +485,7 @@ function legacySeed(home: string): SettingsPatch {
 
 /**
  * 旧数据把「推荐提问」关掉记成 models.suggest = null。现在开关在 general.background，模型只记用哪个：
- * 遇到 null 就删掉（跟随对话模型），并把三个当时跟着它一起停的功能记成关。迁过要立刻落盘。
+ * 遇到 null 就删掉（跟随对话模型），并把当时跟着它一起停的话题起名也记成关。迁过要立刻落盘。
  */
 function takeLegacySuggestOff(raw: unknown): boolean {
   const settings = raw as { general?: { background?: Record<string, unknown> }; models?: { suggest?: unknown } } | undefined;
@@ -461,7 +493,7 @@ function takeLegacySuggestOff(raw: unknown): boolean {
   delete settings.models.suggest;
   settings.general = {
     ...(settings.general ?? {}),
-    background: { ...(settings.general?.background ?? {}), followUp: false, homeSuggestions: false, topicName: false },
+    background: { ...(settings.general?.background ?? {}), followUp: false, topicName: false },
   };
   return true;
 }
@@ -502,7 +534,7 @@ export class SettingsStore {
     const stored = db.read<Partial<SettingsFile> & { memory?: { provider?: unknown } }>(FILE, {});
     if (this.memoryRegistry.isProvider(stored.memory?.provider)) this.memoryProvider = stored.memory.provider;
     // 旧版的「推荐提问模型：关闭」是一个 null：现在开关和模型分开，
-    // 迁移成「推荐提问关」，首页推荐和话题起名当时也跟着它没跑，一并记成关。
+    // 迁移成「推荐提问关」，话题起名当时也跟着它没跑，一并记成关。
     const migratedSuggestOff = takeLegacySuggestOff(stored.settings);
     const legacyLocale = !stored.settings?.general?.locale
       && (db.has("system/seeded.json") || db.has("rules.json"));
@@ -658,6 +690,19 @@ export class SettingsStore {
     if (models.compaction !== undefined && models.compaction !== "smart" && models.compaction !== "basic") {
       throw new Error("压缩方式无效：可选值为 smart（智能压缩）或 basic（基础压缩）。");
     }
+    if (models.retry !== undefined) {
+      const retry = models.retry as Record<string, unknown>;
+      if (retry.maxRetries !== undefined && ![0, 3, 5, 10, 20].includes(Number(retry.maxRetries))) throw new Error("重试次数只能是 0、3、5、10 或 20 次。");
+      if (retry.maxAgentDelayMs !== undefined && ![10_000, 30_000, 60_000, 300_000].includes(Number(retry.maxAgentDelayMs))) throw new Error("单次最长等待只能是 10 秒、30 秒、1 分钟或 5 分钟。");
+      if (retry.extraErrors !== undefined) {
+        if (!Array.isArray(retry.extraErrors)) throw new Error("额外重试的错误必须是数组，最多 20 条，每条最多 100 个字符。");
+        if (retry.extraErrors.length > 20) throw new Error("额外重试的错误最多填写 20 条。");
+        for (const error of retry.extraErrors) {
+          if (typeof error !== "string") throw new Error("额外重试的错误必须是文字，最多 20 条，每条最多 100 个字符。");
+          if ([...error].length > 100) throw new Error("额外重试的错误每条最多 100 个字符。");
+        }
+      }
+    }
     if (Array.isArray(models.roster)) {
       for (const entry of models.roster) {
         if (entry?.scores !== undefined && !validScores(entry.scores)) throw new Error("模型分数须为 0–100 的整数。");
@@ -689,6 +734,7 @@ export class SettingsStore {
           background: nextBackground ?? {},
           thinkingChoice: models.thinkingChoice ?? current.models.thinkingChoice,
           compaction: models.compaction ?? current.models.compaction,
+          retry: models.retry ?? current.models.retry,
           ...((models.thinking ?? current.models.thinking) ? { thinking: models.thinking ?? current.models.thinking } : {}),
           sharedSeen: models.sharedSeen ?? current.models.sharedSeen,
         },
@@ -750,7 +796,7 @@ export class SettingsStore {
     return this.commit({ revision: this.file.revision + 1, settings: { ...this.own, claude: { ...claude, executable: claude.executable.trim() } } });
   }
 
-  setDesktop(revision: number, desktop: { url: string; enabled: boolean; off?: boolean; proxyPresets?: DesktopProxyPreset[]; defaultProxyPresetId?: string | null }): SettingsFile | undefined {
+  setDesktop(revision: number, desktop: { url: string; enabled: boolean; off?: boolean; browserPath?: string; proxyPresets?: DesktopProxyPreset[]; defaultProxyPresetId?: string | null }): SettingsFile | undefined {
     if (revision !== this.file.revision) return undefined;
     const prev = this.own.desktop ?? { url: "", enabled: false };
     const nextPresets = desktop.proxyPresets !== undefined
@@ -760,6 +806,7 @@ export class SettingsStore {
       url: desktop.url,
       enabled: desktop.enabled,
       ...(desktop.off ? { off: true } : {}),
+      ...(desktop.browserPath ?? prev.browserPath ? { browserPath: desktop.browserPath ?? prev.browserPath } : {}),
       ...(nextPresets.length ? { proxyPresets: nextPresets } : {}),
       ...(desktop.defaultProxyPresetId === null
         ? {}
@@ -777,12 +824,8 @@ export class SettingsStore {
     if (revision !== this.file.revision) return undefined;
     const normalized = normalizeDesktopProxyPresets(presets);
     const prev = this.own.desktop ?? { url: "", enabled: false };
-    const nextDesktop: NonNullable<Settings["desktop"]> = {
-      url: prev.url,
-      enabled: prev.enabled,
-      ...(normalized.length ? { proxyPresets: normalized } : {}),
-      ...(prev.defaultProxyPresetId ? { defaultProxyPresetId: prev.defaultProxyPresetId } : {}),
-    };
+    const { proxyPresets: _, ...rest } = prev;
+    const nextDesktop: NonNullable<Settings["desktop"]> = { ...rest, ...(normalized.length ? { proxyPresets: normalized } : {}) };
     return this.commit({ revision: this.file.revision + 1, settings: { ...this.own, desktop: nextDesktop } });
   }
 
@@ -796,16 +839,12 @@ export class SettingsStore {
       ? existing.map((item) => (item.id === preset.id ? preset : item))
       : [...existing, preset];
     const normalized = normalizeDesktopProxyPresets(nextPresets);
+    const { proxyPresets: _, ...rest } = prev;
     return this.commit({
       revision: this.file.revision + 1,
       settings: {
         ...this.own,
-        desktop: {
-          url: prev.url,
-          enabled: prev.enabled,
-          ...(normalized.length ? { proxyPresets: normalized } : {}),
-          ...(prev.defaultProxyPresetId ? { defaultProxyPresetId: prev.defaultProxyPresetId } : {}),
-        },
+        desktop: { ...rest, ...(normalized.length ? { proxyPresets: normalized } : {}) },
       },
     });
   }
@@ -816,16 +855,12 @@ export class SettingsStore {
     const existing = normalizeStoredDesktopProxyPresets(prev.proxyPresets);
     if (!existing.some((item) => item.id === id)) return false;
     const remaining = existing.filter((item) => item.id !== id);
+    const { proxyPresets: _, ...rest } = prev;
     this.commit({
       revision: this.file.revision + 1,
       settings: {
         ...this.own,
-        desktop: {
-          url: prev.url,
-          enabled: prev.enabled,
-          ...(remaining.length ? { proxyPresets: remaining } : {}),
-          ...(prev.defaultProxyPresetId ? { defaultProxyPresetId: prev.defaultProxyPresetId } : {}),
-        },
+        desktop: { ...rest, ...(remaining.length ? { proxyPresets: remaining } : {}) },
       },
     });
     return true;

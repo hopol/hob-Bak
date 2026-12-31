@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 发版时由 release.yml 先跑一遍
+  workflow_call:
 
 permissions:
   contents: read
@@ -42,6 +44,26 @@ jobs:
           # 避免启动时后台克隆官方插件源与测试临时目录的清理竞争。
           HOB_PLUGIN_OFFICIAL_URL: http://127.0.0.1:1/index.json
 
+  # 本机浏览器：三个系统上都真的开一次浏览器，走一遍观看、输入、登录和文件
+  local-browser:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      # 真的点、真的打字，共用的机器慢起来会漏掉一两步；真坏了三次都过不去
+      - run: for i in 1 2 3; do node desktop/test/browser-mode-check.mjs --strict && exit 0; done; exit 1
+        shell: bash
+      - run: npx vitest run server/test/local-browser.test.ts
+
   # 镜像打得出来，服务器版的装、升级、退回、恢复都走得通
   server:
     runs-on: ubuntu-latest
@@ -63,7 +85,7 @@ jobs:
         with:
           context: desktop
           load: true
-          tags: ghcr.io/ffattiger/hob-desktop:${{ steps.desktop.outputs.version }}
+          tags: ghcr.io/hob-bot/hob-desktop:${{ steps.desktop.outputs.version }}
           cache-from: type=gha,scope=desktop
           cache-to: type=gha,mode=max,scope=desktop
       - run: scripts/rehearse-server.sh hob:ci

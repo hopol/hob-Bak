@@ -57,6 +57,13 @@ function compiledPosix(run) {
   return archiveEntries(run("localedef", ["--list-archive"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
 }
 
+/** 浏览器模式：不在自己的容器里，不生成 locale，只告诉浏览器用什么语言。 */
+export function browserLocale(raw = DEFAULT_LANG) {
+  const { tag, lang, region } = parseLang(raw);
+  const posix = region ? `${lang}_${region}` : lang;
+  return { tag, posix, LANG: `${posix}.UTF-8`, LANGUAGE: `${posix}:${lang}`, acceptLanguage: tag === lang ? tag : `${tag},${lang}` };
+}
+
 /**
  * 解析 DESKTOP_LANG 并保证对应 locale 已生成。
  * 返回值：LANG / LANGUAGE 给所有子进程用，tag 给浏览器 --lang，acceptLanguage 给 --accept-lang。

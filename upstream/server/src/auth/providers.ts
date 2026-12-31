@@ -13,6 +13,16 @@ export interface LoginProviders {
   plugins: BetterAuthPlugin[];
   /** 主人自己管的那几家：里面的人都是他加的，从它登录回来建号，注册关着也行 */
   trusted: Set<string>;
+  /** 开了苹果登录才有：注销账号时撤销它的授权（App Store 审核指南 5.1.1(v)） */
+  apple?: AppleGrants;
+}
+
+/** 苹果给的 refresh token，网页和 App 各有各的，只用来撤销授权 */
+export interface AppleGrant { web?: string | null; app?: string | null }
+export interface AppleGrants {
+  /** 用 App 登录时拿到的 authorizationCode 换；没有配 HOB_OAUTH_APPLE_APP_ID 的回 undefined */
+  exchange: (code: string) => Promise<{ sub: string; token: string } | undefined>;
+  revoke: (grant: AppleGrant) => Promise<void>;
 }
 
 /** 会说明邮箱验证过没有的几家：主人靠它们认回自己的账号，绑到已有账号上也要验证过。微信不给邮箱，飞书的没确认过。 */
@@ -29,6 +39,32 @@ function appleSecret({ teamId, keyId, clientId, key }: { teamId: string; keyId: 
   const now = Math.floor(Date.now() / 1000);
   const body = `${part({ alg: "ES256", kid: keyId })}.${part({ iss: teamId, iat: now, exp: now + 3600, aud: "https://appleid.apple.com", sub: clientId })}`;
   return `${body}.${sign("sha256", Buffer.from(body), { key: createPrivateKey(key), dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
+}
+
+/** clients：网页用的 Services ID，App 用的包名。哪个换来的令牌就得用哪个去撤销 */
+function appleGrants(clients: Record<keyof AppleGrant, string | undefined>, secret: (clientId: string) => string): AppleGrants {
+  const post = async (path: "token" | "revoke", clientId: string, form: Record<string, string>): Promise<Response> => {
+    const response = await fetch(`https://appleid.apple.com/auth/${path}`, { method: "POST", body: new URLSearchParams({ client_id: clientId, client_secret: secret(clientId), ...form }), redirect: "error", signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) throw new Error(`苹果的 /auth/${path} 回了 ${response.status}：${(await response.text()).slice(0, 200)}`);
+    return response;
+  };
+  return {
+    exchange: async (code) => {
+      if (!clients.app) return undefined;
+      const body = await (await post("token", clients.app, { grant_type: "authorization_code", code })).json() as { refresh_token?: string; id_token?: string };
+      if (!body.refresh_token || !body.id_token) throw new Error("苹果没有给 refresh token");
+      // 直接从苹果取来的，不用再验签
+      return { sub: (JSON.parse(Buffer.from(body.id_token.split(".")[1] ?? "", "base64url").toString("utf8")) as { sub: string }).sub, token: body.refresh_token };
+    },
+    revoke: async (grant) => {
+      const done = await Promise.allSettled((["web", "app"] as const).map(async (kind) => {
+        const token = grant[kind], clientId = clients[kind];
+        if (token && clientId) await post("revoke", clientId, { token, token_type_hint: "refresh_token" });
+      }));
+      const failed = done.find((one) => one.status === "rejected");
+      if (failed) throw failed.reason;
+    },
+  };
 }
 
 async function feishuJson(url: string, init: RequestInit): Promise<Record<string, any>> {
@@ -62,13 +98,14 @@ function feishu(clientId: string, clientSecret: string): GenericOAuthConfig {
 }
 
 /** 记下那一家账号的邮箱，绑了几个时分得清是哪一个。ponytail: 单点登录的插件不走这里，只显示名字 */
-const getAccountFields = (_: unknown, { email }: { email?: string | null }) => ({ email });
+const getAccountFields = (_: unknown, { email }: { email?: string | null }): { email?: string } => (email && !isPlaceholderEmail(email) ? { email } : {});
 
 export function loginProviders(env: NodeJS.ProcessEnv = process.env): LoginProviders {
   const views: LoginProviders["views"] = [];
   const social: LoginProviders["social"] = {};
   const generic: GenericOAuthConfig[] = [];
   const trusted: LoginProviders["trusted"] = new Set();
+  let grants: AppleGrants | undefined;
   /** 一家要填的几项：都没填就是不开；只填了一部分多半是漏了，启动时就说清楚，不要等有人点了才发现。 */
   const read = <K extends string>(name: string, keys: readonly K[]): Record<K, string> | undefined => {
     const values = Object.fromEntries(keys.map((key) => [key, env[`HOB_OAUTH_${name}_${key}`]?.trim() ?? ""])) as Record<K, string>;
@@ -81,11 +118,14 @@ export function loginProviders(env: NodeJS.ProcessEnv = process.env): LoginProvi
   const apple = read("APPLE", ["ID", "TEAM_ID", "KEY_ID", "PRIVATE_KEY"]);
   if (apple) {
     const key = apple.PRIVATE_KEY.replace(/\\n/g, "\n");
-    const secret = () => appleSecret({ teamId: apple.TEAM_ID, keyId: apple.KEY_ID, clientId: apple.ID, key });
+    const secret = (clientId = apple.ID) => appleSecret({ teamId: apple.TEAM_ID, keyId: apple.KEY_ID, clientId, key });
     try { secret(); } catch { throw new Error("HOB_OAUTH_APPLE_PRIVATE_KEY 不是有效的私钥：请填写从 Apple 下载的 .p8 文件的完整内容，换行可写成 \\n。"); }
     const app = env.HOB_OAUTH_APPLE_APP_ID?.trim();
-    social.apple = { clientId: apple.ID, get clientSecret() { return secret(); }, audience: [apple.ID, ...(app ? [app] : [])], getAccountFields };
+    social.apple = { clientId: apple.ID, get clientSecret() { return secret(); }, audience: [apple.ID, ...(app ? [app] : [])], getAccountFields,
+      // 用手机号注册的 Apple 账户可能没有邮箱，苹果给的身份里就没有这一项
+      mapProfileToUser: (profile) => (profile.email ? {} : { email: placeholderEmail(profile.sub, "apple"), emailVerified: false }) };
     views.push({ id: "apple", name: "Apple", kind: "apple", ...(app ? { app } : {}) });
+    grants = appleGrants({ web: apple.ID, app }, secret);
   }
   const google = read("GOOGLE", ["ID", "SECRET"]);
   if (google) {
@@ -122,5 +162,5 @@ export function loginProviders(env: NodeJS.ProcessEnv = process.env): LoginProvi
     });
     views.push({ id: "oidc", name, kind: "oidc" });
   }
-  return { views, social, plugins: generic.length ? [genericOAuth({ config: generic })] : [], trusted };
+  return { views, social, plugins: generic.length ? [genericOAuth({ config: generic })] : [], trusted, ...(grants ? { apple: grants } : {}) };
 }

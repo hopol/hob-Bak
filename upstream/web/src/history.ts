@@ -25,12 +25,13 @@ import {
   type State,
 } from "./store.ts";
 import { routeHash } from "./route.ts";
+import { listsTopics } from "./topics.ts";
 import { isNarrow } from "./theme.ts";
 
 type Layer = "plugins" | "pluginDetail" | "stars" | "apps" | "app" | "feed" | "feedWatch" | "chat" | "topics" | "sheet" | "knowledge" | "settings" | "section" | "sub" | "panelPage" | "textReader" | "viewer";
 
 function pushChatLayers(s: State, out: Layer[], sheet = s.sheet, panelStack = s.panelStack ?? []) {
-  if ((s.gsel || (s.sel && s.assistants?.some((a) => a.id === s.sel && Boolean(a.topics)))) && s.mobile !== "list") out.push("topics");
+  if ((s.gsel || (s.assistants && listsTopics(s))) && s.mobile !== "list") out.push("topics");
   if (s.mobile === "chat" && (s.sel || s.gsel)) out.push("chat");
   if (sheet) out.push("sheet");
   for (const _page of panelStack) out.push("panelPage");
@@ -184,8 +185,10 @@ export function startHistory(narrow: () => boolean = isNarrow) {
         return;
       }
       if (next !== lastDesktopUrl) {
+        // 应用页一进来就接着开上次那个应用：不另记一条，不然后退到「#/apps」又自动打开，退不出去
+        const settle = lastDesktopUrl.endsWith("#/apps") && next.includes("#/apps/");
         lastDesktopUrl = next;
-        history.pushState({ hobDepth: 0 }, "", next);
+        history[settle ? "replaceState" : "pushState"]({ hobDepth: 0 }, "", next);
       }
       return;
     }

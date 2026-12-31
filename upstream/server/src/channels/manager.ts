@@ -8,9 +8,11 @@ import { newId } from "../ids.ts";
 import { groupNodeOf, nodeKey, nodeOf, parseNodeKey, resolveChannel, sameNode, type OwnerNode } from "../ownership.ts";
 import type { HobRuntime } from "../runtime.ts";
 import { runInUserContext } from "../user-context.ts";
-import { bindChannelLine, channelBadgeForNode, createChannelOwnershipStore, supportsTopics, unbindArchivedAssistant, unbindArchivedGroup, type BindChannelResult } from "./binding.ts";
+import { bindChannelLine, channelBadgeForNode, createChannelOwnershipStore, nodeTitle, supportsTopics, unbindArchivedAssistant, unbindArchivedGroup, type BindChannelResult } from "./binding.ts";
 import { BUILTIN_PLATFORMS } from "./builtin.ts";
-import { commandsFor } from "./commands.ts";
+import { cardButtons, cardPlan, cardView, short } from "./card-chat.ts";
+import { findCard } from "./cards.ts";
+import { commandsFor, commandText } from "./commands.ts";
 import { replyDrafts } from "./content.ts";
 import { ChannelInbox } from "./inbox.ts";
 import { ChannelLogins } from "./login.ts";
@@ -20,7 +22,8 @@ import { ChannelOutbox } from "./outbox.ts";
 import { channelDeclaration, pluginChannel } from "./plugin.ts";
 import { qrSvg } from "./qr.ts";
 import { ChannelStore, type ChannelLine, type Destination } from "./store.ts";
-import type { ChannelButton, ChannelCapabilities, ChannelConnection, ChannelPlatform, ChannelStatus, ChannelWebhookRequest, ChannelWebhookResponse, ChatRef } from "./types.ts";
+import { TempFileStore } from "./temp-files.ts";
+import type { ChannelButton, ChannelCapabilities, ChannelConnection, ChannelFile, ChannelForm, ChannelPlatform, ChannelStatus, ChannelWebhookRequest, ChannelWebhookResponse, ChatRef } from "./types.ts";
 
 /** 平台把消息推到这里：前缀加线路 id，后面的路径原样交给平台。不看登录，由平台自己验签。 */
 export const CHANNEL_HOOK_PATH = "/api/channels/hook/";
@@ -61,6 +64,7 @@ export class ChannelManager {
   readonly mirror = new ChannelMirror(this);
   readonly logins = new ChannelLogins(this);
   readonly now: () => number;
+  readonly tempFiles: TempFileStore;
   private readonly builtin: readonly ChannelPlatform[];
   private readonly lives = new Map<string, ChannelLive>();
   /** 每条线路收、发各排一个队，按先后一件一件来 */
@@ -80,6 +84,7 @@ export class ChannelManager {
     this.store = new ChannelStore(runtime.home);
     this.builtin = options.platforms ?? BUILTIN_PLATFORMS;
     this.now = options.now ?? Date.now;
+    this.tempFiles = new TempFileStore(this.now);
   }
 
   nowIso(): string {
@@ -147,6 +152,7 @@ export class ChannelManager {
     this.outbox.stop();
     for (const timer of this.downTimers.values()) clearTimeout(timer);
     this.downTimers.clear();
+    this.tempFiles.clear();
     await this.logins.stop();
     await Promise.all([...this.lives.keys()].map((id) => this.stopLine(id)));
     this.markOpened();
@@ -176,7 +182,9 @@ export class ChannelManager {
         secrets: line.secrets,
         state: this.store.state(lineId),
         get webhookUrl() { return manager.webhookUrl(lineId); },
+        hostFile: (file) => manager.hostFile(lineId, file),
         saveState(patch) { Object.assign(this.state, patch); inside(() => manager.store.patchState(lineId, patch))(); },
+        form: (messageId, token) => runInUserContext(this.runtime.context, () => this.formOf(live, messageId, token)),
         inbound: inside((event) => {
           const size = JSON.stringify(event).length + 500;
           if (queued + size > MAX_QUEUED) return this.tooMany(live);
@@ -192,10 +200,19 @@ export class ChannelManager {
     }
   }
 
+  private formOf({ line, caps }: ChannelLive, messageId: string, token: string): ChannelForm | undefined {
+    const post = this.store.postByMessage(line.id, messageId), id = token.replace(/\.[^.]*(\.\d+)?$/, "");
+    const card = post?.parts.some((part) => part.card === id) ? findCard(this, post, id) : undefined, view = card && cardView(card);
+    if (!card || !view || cardPlan(card, view, caps, Boolean(this.baseUrl())) !== "native") return undefined;
+    const button = cardButtons(card, view, "native", caps).flat().find((item) => item.token === token);
+    return button?.form && { title: view.title || button.label, submit: button.label, fields: button.form };
+  }
+
   private async stopLine(lineId: string): Promise<void> {
     const live = this.lives.get(lineId);
     this.lives.delete(lineId);
     this.readyChats.delete(lineId);
+    this.tempFiles.clearLine(lineId);
     await live?.conn?.stop().catch((error) => console.error(`渠道 ${lineId} 停止失败：${this.reason(lineId, error)}`));
   }
 
@@ -308,6 +325,11 @@ export class ChannelManager {
   webhookUrl(lineId: string): string | undefined {
     const base = this.openUrl();
     return base && `${base}${CHANNEL_HOOK_PATH}${lineId}`;
+  }
+
+  hostFile(lineId: string, file: ChannelFile): string | undefined {
+    const base = this.webhookUrl(lineId);
+    return base && `${base}/_file/${this.tempFiles.put(lineId, file)}`;
   }
 
   /** 聊天里点开单张卡的网址。 */
@@ -512,17 +534,71 @@ export class ChannelManager {
     return value ? this.store.line(value) : undefined;
   }
 
+  /** 所有已配对且未停用的线路。 */
+  usableLines(): ChannelLine[] {
+    return this.store.lines().filter((line) => !line.disabled && Boolean(line.owner));
+  }
+
+  /** 指定线路是否可用（存在、未停用、已配对）。 */
+  usableLine(lineId: string): ChannelLine | undefined {
+    const line = this.store.line(lineId);
+    return line && !line.disabled && line.owner ? line : undefined;
+  }
+
+  /** 这条线路的回话时限（小时）；没有限制就没有。 */
+  replyHoursOf(line: ChannelLine): number | undefined {
+    return this.live(line.id)?.caps.replyHours ?? this.platform(line.platform)?.capabilities.replyHours;
+  }
+
+  /** 给模型和提示文字用的线路称呼。 */
+  lineDisplayName(line: ChannelLine): string {
+    const platform = this.platform(line.platform)?.name ?? line.platform;
+    const label = line.name?.trim() || line.botName?.trim();
+    return label && label !== platform ? `${platform}（${label}）` : platform;
+  }
+
+  /** 写进工具说明和报错的线路描述：不含会变的在线状态，保住提示词缓存。 */
+  lineOptionText(line: ChannelLine): string {
+    const platform = this.platform(line.platform)?.name ?? line.platform;
+    const named = line.name?.trim() ? `「${line.name.trim()}」` : line.botName?.trim() && line.botName.trim() !== platform ? `（${line.botName.trim()}）` : "";
+    const bound = line.node ? `，接着「${nodeTitle(line.node, this.runtime.store)}」` : "，未接对话";
+    const hours = this.replyHoursOf(line);
+    const windowNote = hours ? `（用户最近 ${hours} 小时在那边说过话才发得到）` : "";
+    return `- ${line.id}：${platform}${named}${bound}${windowNote}`;
+  }
+
+  /** 借用别人线路时，对外展示的发送方名字。 */
+  borrowedSenderName(node: OwnerNode, speakerId?: string): string {
+    const { store } = this.runtime;
+    if (node.kind === "assistant") return store.assistant(node.assistantId)?.name ?? node.assistantId;
+    if (node.kind === "assistantTopic") {
+      const assistant = store.assistant(node.assistantId)?.name ?? node.assistantId;
+      const topic = store.assistantTopic(node.assistantId, node.topicId)?.name;
+      return topic ? `${assistant} · ${topic}` : assistant;
+    }
+    const group = store.group(groupIdOf(node)!);
+    const parent = group?.parentId ? store.group(group.parentId) : undefined;
+    const groupLabel = parent ? `${parent.name} · ${group!.name}` : group?.name ?? groupIdOf(node)!;
+    const member = speakerId && speakerId !== "user" && speakerId !== "system" ? store.assistant(speakerId)?.name ?? speakerId : undefined;
+    return member ? `${groupLabel} · ${member}` : groupLabel;
+  }
+
   // ---------- 回复发去哪 ----------
 
   /** 用户在网页上说话了：接下来的回复留在网页上。 */
   onWeb(node: OwnerNode): void {
-    if (!this.lineOf(node)) return;
+    if (!this.lineOf(node) && !this.store.destination(node)?.borrowed) return;
     this.store.setDestination(node, { to: "web" }, this.nowIso());
     this.outbox.setTyping(node, false);
   }
 
   /** 模型读到的这条用户消息从哪来，这一轮就回哪去：排在后面的下一条不影响它。 */
   destinationOf(node: OwnerNode, via?: string): Destination | undefined {
+    const last = this.store.destination(node);
+    if (last?.borrowed) {
+      const line = this.store.line(last.to);
+      return via && line && via === line.platform ? last : { to: "web" };
+    }
     const line = this.lineOf(node);
     return line && (via === line.platform ? this.lastSpoke(node, line.id) : { to: "web" });
   }
@@ -546,25 +622,76 @@ export class ChannelManager {
   }
 
   /** 这个对话现在的回复该发到哪条线路；该留在网页上就没有。 */
-  outboundLine(node: OwnerNode, destination = this.store.destination(node)?.to): ChannelLine | undefined {
+  outboundLine(node: OwnerNode, destination: Destination | undefined = this.store.destination(node)): ChannelLine | undefined {
+    if (destination?.borrowed) {
+      const line = this.store.line(destination.to);
+      return line && !line.disabled && line.owner ? line : undefined;
+    }
     const line = this.lineOf(node);
-    return line && !line.disabled && line.owner && (destination ?? line.id) === line.id ? line : undefined;
+    return line && !line.disabled && line.owner && (destination?.to ?? line.id) === line.id ? line : undefined;
+  }
+
+  /** 指定线路当前能不能替网页推送接住消息：在线、没关窗、没有卡着报错的。 */
+  takesPushForLine(lineId: string, node?: OwnerNode): boolean {
+    const line = this.usableLine(lineId);
+    const key = node ? nodeKey(node) : undefined;
+    return Boolean(line && this.live(line.id)?.status.state === "online" && !this.outbox.closed.has(line.id) && !this.store.waiting(line.id).some((post) => (!key || post.node === key) && post.todo!.error));
   }
 
   /** 网页推送要不要让路：回复会发到聊天软件，而且那边连着、没有发不出去的。 */
   takesPush(target: string): boolean {
     const node = this.store.hasLines() ? nodeOfTarget(this.runtime, target) : undefined, line = node && this.outboundLine(node);
-    return Boolean(line && this.live(line.id)?.status.state === "online" && !this.outbox.closed.has(line.id) && !this.store.waiting(line.id).some((post) => post.node === nodeKey(node) && post.todo!.error));
+    return Boolean(line && this.takesPushForLine(line.id, node));
   }
 
   /** 给模型看的一句事实：用户在哪跟它说话。在网页上就没有这句。 */
-  contextLine(node: OwnerNode, via?: string): string | undefined {
-    const line = this.store.hasLines() ? this.outboundLine(node) : undefined;
+  contextLine(node: OwnerNode, via?: string, override?: Destination): string | undefined {
+    if (!this.store.hasLines()) return undefined;
+    const dest = override ?? this.store.destination(node);
+    const line = this.outboundLine(node, dest);
     if (!line) return undefined;
-    const name = this.platform(line.platform)?.name ?? line.platform, home = line.node && line.chats?.[nodeKey(line.node)];
-    const away = via === line.platform ? this.lastSpoke(node, line.id) : undefined;
-    const where = `${name} 的${away?.chat ? (away.private ? "私聊" : "群") : this.store.thread(line.id, node) ? "话题" : home && home !== line.owner!.chatId ? "群" : "私聊"}`;
+    const borrowed = Boolean(dest?.borrowed) || this.lineOf(node)?.id !== line.id;
+    const name = this.platform(line.platform)?.name ?? line.platform, home = !borrowed && line.node && line.chats?.[nodeKey(line.node)];
+    const away = via === line.platform ? (override ?? this.lastSpoke(node, line.id)) : undefined;
+    const where = `${name} 的${away?.chat ? (away.private ? "私聊" : "群") : !borrowed && this.store.thread(line.id, node) ? "话题" : home && home !== line.owner!.chatId ? "群" : "私聊"}`;
     return `${via === line.platform ? `用户在 ${where}里发来这条，你的回复会发到那里` : `你的回复会发到用户的 ${where}里`}。回复里的卡片在那里照样能用：走势图、饼图、表格这些只看的，Hob 会画成图片发过去，不用另外做图片文件；要点、要填的，用户在那里作答。`;
+  }
+
+  /** 用户在这个聊天直接说话时，把上次说话之后别的对话借这条线路发过的内容写成事实（最多 5 条）。 */
+  borrowedContextLine(node: OwnerNode, via?: string): string | undefined {
+    if (!via || !this.store.hasLines()) return undefined;
+    const line = this.lineOf(node);
+    if (!line || line.platform !== via) return undefined;
+    const posts = this.store.postsOfLine(line.id);
+    if (!posts.length) return undefined;
+    const sameChat = (a: ChatRef | undefined, b: ChatRef | undefined) => a?.chatId === b?.chatId && a?.threadId === b?.threadId;
+    const dest = this.store.destination(node);
+    const home = line.node && line.chats?.[nodeKey(line.node)];
+    const fallbackChat: ChatRef | undefined = dest?.chat ?? (home ? { chatId: home } : line.owner ? { chatId: line.owner.chatId } : undefined);
+    // 最新那条 from="user" 就是正在处理的这条消息；往前找到上一条 user 消息为止
+    let cur = -1;
+    for (let i = posts.length - 1; i >= 0; i -= 1) {
+      const post = posts[i]!;
+      if (post.from === "user" && (!fallbackChat || sameChat(post.chat, fallbackChat))) { cur = i; break; }
+    }
+    if (cur < 0) return undefined;
+    const chat = posts[cur]!.chat ?? fallbackChat;
+    if (!chat) return undefined;
+    const selfKey = nodeKey(node);
+    const items: string[] = [];
+    for (let i = cur - 1; i >= 0 && items.length < 5; i -= 1) {
+      const post = posts[i]!;
+      if (!sameChat(post.chat, chat)) continue;
+      if (post.from === "user") break;
+      if (!post.borrowed || post.node === selfKey || !post.parts.length || !post.said?.trim()) continue;
+      const fromNode = parseNodeKey(post.node);
+      if (!fromNode) continue;
+      const who = this.borrowedSenderName(fromNode, post.speaker);
+      items.push(`- 「${who}」：${short(post.said.trim(), 120)}`);
+    }
+    if (!items.length) return undefined;
+    items.reverse();
+    return `用户上次在这个聊天说话之后，别的对话借这条线路发过：\n${items.join("\n")}`;
   }
 
   // ---------- 发到哪个聊天 ----------
@@ -591,8 +718,12 @@ export class ChannelManager {
   }
 
   async chatOf(line: ChannelLine, node: OwnerNode): Promise<ChatRef | undefined> {
-    const live = this.live(line.id), chatId = live && await this.rootChat(live);
-    if (!live || !chatId) return undefined;
+    const live = this.live(line.id);
+    if (!live || !line.owner) return undefined;
+    // 没接这条线路的对话：一律发到主人的私聊，不发到别的群
+    if (this.lineOf(node)?.id !== line.id) return { chatId: line.owner.chatId };
+    const chatId = await this.rootChat(live);
+    if (!chatId) return undefined;
     const threadId = live.caps.threads && isTopic(node) && !sameNode(line.node, node) ? await this.mirror.threadOf(live, node) : undefined;
     return { chatId, ...(threadId ? { threadId } : {}) };
   }
@@ -613,7 +744,7 @@ export class ChannelManager {
   async say(lineId: string, chat: ChatRef, text: string, buttons?: ChannelButton[][]): Promise<string[]> {
     const live = this.live(lineId), ids: string[] = [];
     if (!live) return ids;
-    const drafts = await replyDrafts(text, (index, card) => ({ id: String(index), card }), { caps: live.caps });
+    const drafts = await replyDrafts(commandText(text, live.caps), (index, card) => ({ id: String(index), card }), { caps: live.caps });
     for (const [index, { card: _none, ...draft }] of drafts.entries()) {
       ids.push((await live.conn.send({ chat, ...draft, ...(buttons && index === drafts.length - 1 ? { buttons } : {}) })).id);
     }

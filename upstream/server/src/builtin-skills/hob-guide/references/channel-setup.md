@@ -25,6 +25,32 @@
 - 也能把它拉进群里：点它的名、回复它，或者发命令，它才理，而且只理你。
 - 连不上 `api.telegram.org` 的网络要在「设置 → 通用设置」里填代理。多人共用的服务器上，这个代理只管主人自己的线路，其他人的要服务器能直接连上 Telegram。
 
+### Discord
+
+1. 打开 Discord 开发者后台，点 **New Application** 建一个应用。
+2. 进 **Bot** 页面，点 **Reset Token** 复制机器人令牌；要在服务器频道里用，把同一页的 **Message Content Intent** 也打开并保存（只用私聊可以不开）。
+3. 把令牌填到 Hob 里。测试或保存后，界面会给出仅含所需权限的邀请链接，打开它把机器人加进自己所在的服务器（Discord 要求至少有一个共同服务器才能给机器人发私信）。
+4. 在 Discord 里私聊机器人，发送 Hob 显示的配对码。
+
+- 接的助手或群开了话题时，Discord 私聊不支持话题串（默认留在私聊，用 `/topics` 换）；如果在线路配置里填了服务器文字频道的「话题频道编号」，Hob 会把话题同步成该频道里的 Thread（新建、改名、归档、重开都跟着变）。
+- 在别的服务器频道里，点名 `@机器人`、回复它的消息或发斜杠命令，它才理，而且只理你。
+- 卡片里的表单点按钮后会弹出 Discord 弹窗填写；按钮、选单、图片和文件、表情回应、正在输入和全局斜杠命令都支持；回复通过改消息边写边显示。
+- 连不上 Discord 的网络要在「设置 → 通用设置」里填代理。
+
+### Slack
+
+走 Socket Mode 长连接，无需公网地址。
+
+1. 点添加页里的「一键创建 Slack 应用」链接，选好工作区按提示创建（所需权限、事件、斜杠命令和 Socket Mode 已在应用清单里预填好）。
+2. 在 **Basic Information → App-Level Tokens** 生成一个带 `connections:write` 权限的 **App-Level Token**（`xapp-` 开头）。
+3. 在 **OAuth & Permissions** 点 **Install to Workspace** 安装到工作区，复制 **Bot User OAuth Token**（`xoxb-` 开头）。
+4. 把两个令牌填到 Hob 里保存；在 Slack 侧栏 Apps 中打开机器人，私聊发送配对码。
+
+- 私聊和频道里都支持用话题串对应 Hob 话题；频道里 `@机器人` 它才理，而且只理你。
+- 表格用 Slack 原生表格块显示，卡片表单点按钮后弹出 Slack 弹窗（支持输入、单选、多选、开关、日期和时间），回复在话题串里支持流式边写边显示。
+- 斜杠命令在应用清单里预置为 `/hob-help`、`/hob-status`、`/hob-model` 等（避免与 Slack 内置命令冲突）。Slack 不允许在话题串里发斜杠命令，要在外面的输入框里发；在话题串里用按钮和选单。
+- 连不上 Slack 的网络要在「设置 → 通用设置」里填代理。
+
 ### 飞书
 
 国内版和国际版（Lark）都行。
@@ -43,6 +69,46 @@
 - 按钮、下拉、日期这些就在飞书的卡片里填，填完一起交。
 - 也能把它拉进别的群：点它的名它才理，而且只理你。
 - 机器人的名字和头像在开放平台里改，Hob 改不了；群的名字会跟着接的助手、群变。
+
+### WhatsApp
+
+走官方 WhatsApp Business Cloud API，需要公网 HTTPS 回调地址（不使用非官方扫码库）。
+
+1. 在 [Meta for Developers](https://developers.facebook.com/apps) 创建或选择应用，添加 **WhatsApp** 产品，并在 **API Setup** 复制 **Phone number ID**。
+2. 在 **Business Settings → Users → System Users** 创建 System User，授予 WhatsApp 资产权限并生成长期 **System User access token**；在 Meta 后台该应用的 **App settings → Basic** 复制 **App Secret**。
+3. 把三项填入 Hob 保存。没有公网 HTTPS 地址时，先在「设置 → 渠道」填写「Hob 的网址」。
+4. 复制线路页显示的 Callback URL 和 Webhook 验证令牌，在 Meta 的 **WhatsApp → Configuration → Webhook** 中填写并订阅 `messages`。
+5. 在 WhatsApp 中向该号码发送 Hob 显示的配对码。
+
+- 支持私聊文字、图片、文件、贴纸、语音、按钮与列表选单、已读回执、正在输入和表情回应；不支持编辑已发消息、群聊和原生输入框。
+- 回复按钮最多 3 个且标题最多 20 字；超出时自动切换为最多 10 行的列表选单。
+- 对方超过 24 小时未发消息时，WhatsApp 只允许发送已审核的模板；Hob 会保留消息并等对方下次发消息后再发。
+
+### LINE
+
+走官方 LINE Messaging API，需要公网 HTTPS 回调地址。
+
+1. 在 [LINE Developers Console](https://developers.line.biz/console/) 创建 Provider 和 Messaging API channel。
+2. 在 **Basic settings** 复制 **Channel secret**；在 **Messaging API → Channel access token** 点击 Issue 复制长期 **Channel access token**。
+3. 把两项填入 Hob 并保存。没有公网 HTTPS 地址时，先在「设置 → 渠道」填写「Hob 的网址」。
+4. Hob 会自动登记 Webhook URL 并测试连通性；请在 LINE Developers Console 确认 **Use webhook** 已开启。
+5. 在 LINE 中向该机器人发送 Hob 显示的配对码。
+
+- 支持私聊和群聊（群里点名、回复消息或发 `/` 命令才会响应）、纯文字、按钮模板与 Flex 选单（最多 12 个按钮）、发送 PNG/JPEG 图片（通过 Hob 短期签名地址，10 分钟过期）和接收附件。
+- `replyToken` 只能用一次且约一分钟有效：50 秒内首条消息优先走免费的 reply，超期或同一轮后续消息直接走 push；月度额度用尽时会如实提示。
+
+### Messenger
+
+走官方 Messenger Platform Send API，需要公网 HTTPS 回调地址。
+
+1. 在 [Meta for Developers](https://developers.facebook.com/apps) 创建或选择应用，添加 **Messenger** 产品，并将 Page 连接到应用。
+2. 在 **Messenger → Settings** 为该 Page 生成 **Page access token**；在 Meta 后台该应用的 **App settings → Basic** 复制 **App Secret**。
+3. 把两项填入 Hob 并保存。没有公网 HTTPS 地址时，先在「设置 → 渠道」填写「Hob 的网址」。
+4. 复制线路页显示的 Callback URL 和验证令牌，在 Meta 的 **Webhooks** 中为该 Page 填写并订阅 `messages` 和 `messaging_postbacks`。
+5. 在 Messenger 中向该 Page 发送 Hob 显示的配对码。
+
+- 支持私聊纯文字、图片和文件收发（发送单文件最多 25 MB）、按钮模板（最多 3 个）、Quick Replies（最多 13 个）和正在输入；不支持编辑已发消息、群聊、表情回应和原生输入框。
+- 超过 Messenger 24 小时会话窗口时，Hob 会保留消息并等对方再次发消息后再发。
 
 ### 微信
 

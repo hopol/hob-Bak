@@ -89,7 +89,7 @@ describe("428 手机上的登录批准卡和多图展开按钮", () => {
         expect(await info.innerText()).not.toContain("动态口令");
         const entry = page.locator(`${scroller} .qfill`).filter({ hasText: "wiki.example.org" }).first();
         expect(await entry.innerText()).toContain("查看收藏");
-        expect(await entry.innerText()).toContain("自动提交");
+        expect(await entry.innerText()).toContain("登录成功后自动保存");
         expect(await info.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
       } finally {
         await context.close();
@@ -182,7 +182,7 @@ describe("428 手机上的登录批准卡和多图展开按钮", () => {
         // 只有一个账号时不显示候选列表和序号
         expect(metrics.singleAccountOptions).toBe(0);
 
-        // 手机待答四颗按钮：主按钮占第 1 行，不允许/这次允许并排第 2 行，我自己登录在第 3 行（不出现 3+1），按钮 36–38px 高
+        // 手机待答四颗按钮：主按钮占第 1 行，不允许/这次允许并排第 2 行，去网页上登录在第 3 行（不出现 3+1），按钮 36–38px 高
         if (size.width < 768) {
           const rows = new Map<number, typeof metrics.pendingButtons>();
           for (const btn of metrics.pendingButtons) {
@@ -193,7 +193,7 @@ describe("428 手机上的登录批准卡和多图展开按钮", () => {
           const orderedRows = [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([, list]) => list);
           expect(orderedRows.map((row) => row.length)).toEqual([1, 2, 1]);
           expect(orderedRows[0]![0]!.text).toBe("这个网站以后都允许");
-          expect(orderedRows[2]![0]!.text).toBe("我自己登录");
+          expect(orderedRows[2]![0]!.text).toBe("去网页上登录");
           expect(Math.abs(orderedRows[1]![0]!.width - orderedRows[1]![1]!.width)).toBeLessThanOrEqual(2);
           for (const btn of metrics.pendingButtons) {
             expect(btn.height).toBeGreaterThanOrEqual(36);
@@ -344,7 +344,7 @@ describe("428 手机上的登录批准卡和多图展开按钮", () => {
         // 独立登录待答：标注独立登录，无「以后都允许」，「这次允许」为主按钮；手机 36–38px、桌面利落高度
         expect(isoPending.text).toContain("项目演示后台");
         expect(isoPending.text).toContain("独立登录");
-        expect(isoPending.buttons.map((b) => b.text)).toEqual(["我自己登录", "不允许", "这次允许"]);
+        expect(isoPending.buttons.map((b) => b.text)).toEqual(["去网页上登录", "不允许", "这次允许"]);
         expect(isoPending.buttons.find((b) => b.text === "这次允许")?.primary).toBe(true);
         for (const btn of isoPending.buttons) {
           if (size.width < 768) {
@@ -359,7 +359,7 @@ describe("428 手机上的登录批准卡和多图展开按钮", () => {
         // 共享登录待答：标注共享登录，保留「这个网站以后都允许」为主按钮；手机 36–38px、桌面单行紧凑
         expect(sharedPending.text).toContain("临时 · 文档站核查");
         expect(sharedPending.text).toContain("共享登录");
-        expect(sharedPending.buttons.map((b) => b.text)).toEqual(["我自己登录", "不允许", "这次允许", "这个网站以后都允许"]);
+        expect(sharedPending.buttons.map((b) => b.text)).toEqual(["去网页上登录", "不允许", "这次允许", "这个网站以后都允许"]);
         expect(sharedPending.buttons.find((b) => b.text === "这个网站以后都允许")?.primary).toBe(true);
         for (const btn of sharedPending.buttons) {
           if (size.width < 768) {
@@ -386,20 +386,20 @@ describe("428 手机上的登录批准卡和多图展开按钮", () => {
           const isoRows = groupRows(isoPending.buttons);
           expect(isoRows.map((row) => row.length)).toEqual([2, 1]);
           expect(isoRows[0]!.map((b) => b.text)).toEqual(["不允许", "这次允许"]);
-          expect(isoRows[1]![0]!.text).toBe("我自己登录");
+          expect(isoRows[1]![0]!.text).toBe("去网页上登录");
           expect(Math.abs(isoRows[0]![0]!.width - isoRows[0]![1]!.width)).toBeLessThanOrEqual(2);
 
           const sharedRows = groupRows(sharedPending.buttons);
           expect(sharedRows.map((row) => row.length)).toEqual([1, 2, 1]);
           expect(sharedRows[0]![0]!.text).toBe("这个网站以后都允许");
           expect(sharedRows[1]!.map((b) => b.text)).toEqual(["不允许", "这次允许"]);
-          expect(sharedRows[2]![0]!.text).toBe("我自己登录");
+          expect(sharedRows[2]![0]!.text).toBe("去网页上登录");
           expect(Math.abs(sharedRows[1]![0]!.width - sharedRows[1]![1]!.width)).toBeLessThanOrEqual(2);
         } else {
-          // 桌面端单行排布，「我自己登录」靠左
+          // 桌面端单行排布，「去网页上登录」靠左
           const tops = sharedPending.buttons.map((b) => b.top);
           expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(2);
-          expect(sharedPending.buttons[0]!.text).toBe("我自己登录");
+          expect(sharedPending.buttons[0]!.text).toBe("去网页上登录");
           expect(sharedPending.buttons[0]!.left + 40).toBeLessThan(sharedPending.buttons[1]!.left);
         }
 

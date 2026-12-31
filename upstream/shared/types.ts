@@ -352,6 +352,8 @@ export interface PluginView {
   config: Record<string, Record<string, unknown>>;
   profiles?: PluginProfileView[];
   missing: string[];
+  /** 密码库（自带的、Bitwarden 等）：同时只用一个，启用它会停用另外的 */
+  vault?: boolean;
   credentialRoles?: PluginCredentialRole[];
   /** 这个凭据插件的 list / secret / save 都声明了 passkeys: true：能存取通行密钥 */
   supportsPasskeys?: boolean;
@@ -371,6 +373,8 @@ export interface PluginView {
 }
 export interface PluginAvatarSeriesView { id: string; name: string; errors: string[] }
 export interface PluginsView { plugins: PluginView[]; migrationErrors: string[]; providerHost?: ProviderHostStatusView }
+/** 社区投稿的条目由谁提供；官方的没有这一项 */
+export interface CommunityView { publisher: string; verified?: boolean; contact?: string }
 export interface PluginSourceView { id: string; name: string; subtitle?: string; url: string; updatedAt?: string; error?: string; refreshing?: boolean; git?: boolean; official?: boolean }
 export type AppConfigValue = string | number | boolean | (string | number | boolean)[];
 export interface AppConfigFieldView {
@@ -461,6 +465,7 @@ export interface CatalogAppItem {
   installedAssistants: string[];
   /** 目录与清单的防 TOCTOU 快照摘要（与 install_market_app 确认卡复用同一快照函数） */
   snapshot?: string;
+  community?: CommunityView;
   error?: string;
 }
 /** 上传的应用 zip 暂存预览（POST /api/plugins/upload 认出应用时返回）：确认前只解压和校验，不运行任何东西。 */
@@ -475,7 +480,8 @@ export interface AppUploadPreview {
   manifest: AppManifestView;
 }
 export interface PluginCatalogView {
-  plugins: { id: string; version: string; manifest: Record<string, unknown>; installed: boolean; hasProviders?: boolean; source?: string; sourceName?: string; sourceSubtitle?: string; error?: string }[];
+  /** lean：列表里的瘦身版，manifest 只有列表要用的几样；全的取 GET /api/plugins/catalog/:id */
+  plugins: { id: string; lean?: true; version: string; manifest: Record<string, unknown>; installed: boolean; hasProviders?: boolean; vault?: boolean; source?: string; sourceName?: string; sourceSubtitle?: string; community?: CommunityView; error?: string }[];
   apps?: CatalogAppItem[];
   sources?: PluginSourceView[];
 }
@@ -500,7 +506,9 @@ export interface PasswordView extends PluginLoginView {
   /** 在「最近删除」里：什么时候删的；满 30 天真的删掉 */
   deletedAt?: Iso;
 }
-export interface PasswordsView { logins: PasswordView[]; deleted: PasswordView[]; folders: string[] }
+/** 用别家账号登录过的网站，没有密码。hosts 是网站，第一个给界面看；via 是哪一家（主机名）；username 没认出来就没有。 */
+export interface SignIn { id: string; hosts: string[]; via: string; username?: string; at: Iso }
+export interface PasswordsView { logins: PasswordView[]; deleted: PasswordView[]; folders: string[]; signIns?: SignIn[] }
 /** 打开一条时才取。history 是换下来的旧密码，新的在前。通行密钥的私钥不给界面。 */
 export interface PasswordSecret { username: string; password: string; totp?: string; notes?: string; history: { password: string; replacedAt: Iso }[] }
 /** 当前的两步验证码，到 expiresAt 为止有效；period 是一轮多少秒 */
@@ -535,6 +543,8 @@ export interface LoginAutoEntry {
   host: string;
   username: string;
   at: Iso;
+  /** 有它就不是网站登录：这个助手可以直接取用这条密钥，host 是密钥的名字，username 是助手的名字 */
+  assistantId?: string;
 }
 
 export type Iso = string; // ISO 8601 时间
@@ -589,17 +599,28 @@ export type BackgroundModelCategory = "assist" | "feed" | "upkeep";
 /** 对话压缩方式：smart 为 Hob 自己的一套（提前触发、先瘦身、自建摘要）；basic 与引擎原生行为一致。 */
 export type CompactionMode = "smart" | "basic";
 
-/** 各后台分类单独选的模型：未设或 ref 为空则跟随默认模型（辅助跟随对话模型，动态跟随任务执行模型，整理跟随当前会话模型）。 */
+/** 各后台分类单独选的模型：未设或 ref 为空则跟随默认模型（都跟随任务执行模型）。 */
 export type BackgroundModelSettings = Partial<Record<BackgroundModelCategory, ModelPick>>;
+
+export interface ModelRetrySettings {
+  /** 最多重试次数；未设置时使用 Hob 默认值。 */
+  maxRetries?: 0 | 3 | 5 | 10 | 20;
+  /** 单次等待上限（毫秒）；未设置时使用 Hob 默认值。 */
+  maxAgentDelayMs?: 10_000 | 30_000 | 60_000 | 300_000;
+  /** 引擎未识别、但用户希望重试的错误码或关键词。 */
+  extraErrors?: string[];
+}
 
 /** 设置 → 模型。 */
 export interface ModelSettings {
   roster: RosterEntry[]; // Hob 能用的模型
   conversation: ModelPick; // 对话（助手本身）
   work: ModelPick; // 任务执行（分派任务不指定就用它）
+  /** 模型服务暂时出错时的重试预算；旧设置没有时使用默认值。 */
+  retry?: ModelRetrySettings;
   /** 旧版推荐提问模型字段：并入 background.assist，保留兼容旧设置文件 */
   suggest?: ModelPick;
-  /** 各后台分类单独选的模型：未设时辅助跟随对话模型，动态跟随任务执行模型，整理跟随当前会话模型 */
+  /** 各后台分类单独选的模型：未设时都跟随任务执行模型 */
   background?: BackgroundModelSettings;
   thinkingChoice?: "auto" | "fixed"; // 缺省 auto：助手按任务选择；fixed：使用模型默认档
   /** 压缩方式：缺省（旧设置文件没有这个字段）按智能压缩；每次判断要不要压缩时现读，切换对已打开的会话生效。 */
@@ -760,7 +781,7 @@ export interface ProvidersView {
   providers: ProviderView[];
   /** 来自插件的模型服务商（不在 settings.providers 中编辑） */
   pluginProviders?: PluginProviderSummary[];
-  /** 服务方提供的那一家，普通用户才有：只读，没有地址和 Key，模型在 models["hob-shared"]，一个都没有就是暂不可用 */
+  /** 服务方提供的那一家，给着模型的普通用户才有：只读，没有地址和 Key，模型在 models["hob-shared"]，一个都没有就是暂不可用 */
   given?: { name: string };
   builtin: { id: string; name: string; supportsApiKey?: boolean; supportsOAuth?: boolean }[];
   settings: SettingsFile;
@@ -1057,6 +1078,7 @@ export type RouterActivity = {
 };
 
 export interface AssistantSummary extends Assistant {
+  lean?: true; // 首屏里的瘦身版：没带 dutyLong 和 instructions（不等于没填），全的在助手档案里
   last?: { text: string; at: Iso }; // 对话最后一条（列表第二行）
   unread: number; // 未读条数（>0 时大头像右上角橙点）
   readAt?: Iso; // 上次看这个助手的时间：之前结束的任务不再挂完成/受阻标记
@@ -1274,6 +1296,7 @@ export interface RoutineTick {
 }
 
 export interface Routine {
+  lean?: true; // 列表里的瘦身版：instruction 和检查脚本是空的，runs 只有最近一次；全的取 GET /api/routines/:id
   id: string;
   assistantId: string; // 谁来做
   groupId?: string; // 结果发到的群或话题
@@ -1282,6 +1305,7 @@ export interface Routine {
   instruction: string; // 要做什么
   instructionBy?: string; // 「要做的事」是谁写的："user" 是用户自己写的；助手写的存助手 id；旧数据没有
   schedules: string[]; // cron 表达式（如 "0 9 * * *"）或具体时间（如 "2026-11-08T09:00"）；可多个（"再加一个"）
+  channel?: string; // 指定的聊天线路 id；不填则跟随对话
   active: boolean;
   pausedBy?: "topicClosed"; // 因话题关闭而暂停；重新打开时只恢复这种，用户自己暂停的不动
   createdAt: Iso;
@@ -1381,6 +1405,8 @@ export interface JobTranscript {
   steps: JobStep[];
   /** 任务会话当前用掉的上下文窗口比例（0–100 整数）；任务没在跑或拿不到用量时不带 */
   contextPercent?: number;
+  /** 任务会话当前正在等待模型重试的短状态 */
+  retrying?: string;
   /** 任务会话正在压缩上下文 */
   compacting?: boolean;
 }
@@ -1441,6 +1467,7 @@ export interface JobAppPublish {
 
 export interface Job {
   origin?: "proactive";
+  lean?: true; // 列表里的瘦身版：instruction 是空的，summary 只有开头，activity 只有最后几行；全的在任务过程接口里
   id: string; // "t-" + 4 位以上
   assistantId: string;
   assistantName?: string; // 建任务时的助手名：助手归档后，任务详情里照样显示
@@ -1448,6 +1475,8 @@ export interface Job {
   instruction: string;
   status: JobStatus;
   statusReason?: string; // stuck/failed 的原因
+  /** 当前正在等待模型重试的短状态；请求开始或任务结束后清除，不作为失败原因。 */
+  retrying?: string;
   createdAt: Iso;
   startedAt?: Iso;
   endedAt?: Iso;
@@ -1461,6 +1490,9 @@ export interface Job {
   files?: string[]; // 产出文件（绝对路径）
   cwd?: string; // 工作目录（缺省为 HOB_HOME/jobs/<id>/work）
   model?: string; // 这个任务用的模型（"provider/id"）
+  // 交给电脑上的编程助手做的：是哪一个、在哪台电脑（名字）、它那边的会话编号；没有就是助手自己做。
+  // model、thinking 只在用户指定了的时候有：model 是它认的写法，modelName 是给人看的名字
+  agent?: { id: string; name: string; computer?: string; session?: string; model?: string; modelName?: string; thinking?: string };
   thinking?: ThinkingLevel; // 这个任务的思考档
   modelReason?: string; // 换了模型的原因，如「需要看图，换成了 X」
   inputs?: string[]; // 交给任务的附件（绝对路径）
@@ -1503,7 +1535,7 @@ export interface JobRound {
 }
 
 export interface ApprovalOption {
-  key: "A" | "B" | "C";
+  key: "A" | "B" | "C" | "D";
   label: string; // 如 "以后同类内容直接发布，无需确认"
   always?: boolean; // 选中后写一条 allow 规则
 }
@@ -1754,7 +1786,7 @@ export interface FillLoginApproval {
   queryCompleteness?: CredentialQueryCompleteness;
   /** 同名候选按用户名分组视图（不合并不同库的条目） */
   groups?: FillLoginCandidateGroup[];
-  /** self：用户在卡上点了「我自己登录」，卡换成「自己登录」卡的样子，等用户登完 */
+  /** self：用户在卡上点了「去网页上登录」，卡换成「自己登录」卡的样子，等用户登完 */
   state?: "pending" | "filled" | "rejected" | "mismatch" | "failed" | "self";
   result?: string;
 }
@@ -1774,35 +1806,15 @@ export interface LoginEntryApproval {
   scope?: LoginApprovalScope;
   /** 出卡时采集的脱敏目标页签、文档、表单与账号上下文（用于提交后执行核对，绝不含地址参数或凭据）。 */
   target?: LoginTargetBinding;
-  /** self：用户在卡上点了「我自己登录」 */
+  /** self：用户在卡上点了「去网页上登录」 */
   state?: "pending" | "filled" | "rejected" | "failed" | "self";
+  /** false：等登录成功再存；true：登录成功，已经存好。云桌面镜像旧、看不出登录成没成的，先存再填，没有这一项 */
+  saved?: boolean;
   /** 保存失败时只在当前卡片上显示一次，重试成功后清掉；不包含密码。 */
   error?: string;
   /** 录入卡存好后是否只填了用户名，下一步再调用 login 填密码 */
   twoStep?: boolean;
   result?: string; // 收起后那一行：填写失败的原因
-}
-
-/** 用户自己登录时 Hob 在页面里抓到的登录：只有主机名、用户名和能存的提供者，密码只在服务端内存里。 */
-export interface LoginCapture {
-  host: string;
-  username: string;
-  providers: LoginEntryProvider[];
-  /** 密码管理器里已经有这个主机、这个用户名的条目：按钮是「更新密码」，不给就是新存一条 */
-  existing?: { provider: string; providerName: string; id: string; name: string; uris: string[] };
-  state?: "pending" | "saved" | "failed" | "dismissed";
-  provider?: string;
-  providerName?: string;
-  /** 保存失败的原因（不含密码），可以重试 */
-  error?: string;
-  result?: string;
-}
-/** 卡上这一块的操作：存进密码管理器（可改用户名、备注、提供者）或不用。密码不在请求里。 */
-export interface LoginCaptureAnswer {
-  action: "save" | "dismiss";
-  username?: string;
-  notes?: string;
-  provider?: string;
 }
 
 export interface AppReleaseFileEntry {
@@ -1904,6 +1916,8 @@ export interface BrowserHandoffApproval {
   screenId?: string;
   /** 可选：来源于无候选 HTTP 认证交接时，用户点「完成」前核实该网址已离开 401 */
   verifyHttpAuthUrl?: string;
+  /** 可选：点击「在浏览器打开」打开 url 并断开 CDP 后，尝试零 CDP 干净重载目标页面 */
+  reload?: boolean;
 }
 
 export interface Approval {
@@ -1927,9 +1941,10 @@ export interface Approval {
   groupId?: string; // 在群里提的问题：卡片进群的时间线
   topicId?: string; // 在助手话题里提的问题：答案回话题
   ruleText?: string; // always 选项要写进规则的文字，如 "发布公众号"
-  login?: { site: string; reason: string; screenId?: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval; capture?: LoginCapture; flow?: LoginFlowState }; // login 工具的交接信息：自己登录卡、批准卡、录入卡、新密码批准卡、抓到的登录，或单次登录流程状态
+  login?: { site: string; reason: string; screenId?: string; fillLogin?: FillLoginApproval; entry?: LoginEntryApproval; fillNewPassword?: FillNewPasswordApproval; flow?: LoginFlowState }; // login 工具的交接信息：自己登录卡、批准卡、录入卡、新密码批准卡，或单次登录流程状态
   app?: { id: string; access?: AppAccess }; // 谁能打开的确认卡：选 A 才把这个应用改成 access（没写就是公开）
   appRelease?: AppReleaseApproval; // 发布应用确认卡：选 A 核对哈希导出并继续推送，选 B 取消
+  agentAsk?: true; // 电脑上的编程助手发起的批准卡：只能由用户答复，助手不能代答
   desktopScreenDelete?: DesktopScreenDeleteApproval; // 删除长期云桌面屏幕确认卡：选 A 确认删除，选 B 保留
   browserUi?: BrowserNativeUiApproval; // 浏览器原生界面批准卡（FedCM / 权限 / HTTP 认证）
   browserHandoff?: BrowserHandoffApproval; // 通用「在浏览器打开」交接卡（过验证、选账号、点允许、确认付款页、原生弹窗自处理等）
@@ -1969,7 +1984,7 @@ export type Item = (
   | { kind: "job"; id: string; at: Iso; jobId: string; round?: number } // 第几轮（续做一次 +1），缺省是第 0 轮
   | { kind: "delegation"; id: string; at: Iso; delegationId: string }
   | { kind: "draft"; id: string; at: Iso; draftId: string }
-  | { kind: "image"; id: string; at: Iso; prompt: string; size?: string; startedAt: Iso; status: "pending" | "done" | "failed"; path?: string; error?: string }
+  | { kind: "image"; id: string; at: Iso; prompt: string; size?: string; startedAt: Iso; status: "pending" | "done" | "failed"; path?: string; error?: string } // size：先是要的尺寸，画好后是图的实际尺寸
   | { kind: "file"; id: string; at: Iso; path: string; name: string; meta?: string } // meta 如 "3200 字 · 4 张图"
   | { kind: "topic"; id: string; at: Iso; topicId: string } // 综合时间线里的话题卡：开了话题、立事项开的话题
   | { kind: "card"; id: string; at: Iso; cardId: string } // 通用卡片，卡片正文由服务端按引用提供
@@ -1979,6 +1994,8 @@ export type Item = (
   lead?: true;
   /** 从 IM 渠道发来的用户消息，或已发到 IM 渠道的条目（存平台 id，如 "telegram"）。 */
   via?: string;
+  /** 主动发往指定线路时记下线路 id（如 send_to_channel），区分于从平台收到的条目，供 outbox 定向发出。 */
+  viaLine?: string;
 };
 
 export type ConversationRef = { kind: "assistant" | "group" | "topic" | "feed"; id: string };
@@ -2008,6 +2025,31 @@ export interface FeedPost {
   starred?: boolean;
   /** 用户还没看过；划进画面一半算看过 */
   unread?: boolean;
+  /** 只有「替你做了」有：助手在对话里告诉用户的那条消息，点进去回到那里。旧的没有，正文只有标题 */
+  itemId?: string;
+  /** 只有「替你做了」有：同一轮里发给用户的文件 */
+  files?: { path: string; name: string; meta?: string }[];
+}
+
+/**
+ * 灵感：助手想到、觉得用户会喜欢、但要他点头才开始的一件事。摆在那里让他挑，不点就什么都不发生。
+ * 不分类型：Hob 做得到的都算，可能是聊一场，也可能开一个任务，点了以后由助手自己判断。
+ */
+export interface Idea {
+  id: string;
+  /** 谁提的，也是点了以后去和谁说 */
+  assistantId: string;
+  /** 助手对用户说的一句话 */
+  text: string;
+  /** 按钮上的字，跟着这件事走 */
+  action: string;
+  /** 点下去等于用户说的那句话 */
+  say: string;
+  /** 从哪想到的；没有就不写 */
+  why?: string;
+  at: Iso;
+  /** 有时效的：过了就撤下 */
+  until?: Iso;
 }
 
 /** 关注清单里一项盯的是什么：GitHub 仓库、RSS、会更新的网页，或者搜索词。 */
@@ -2109,6 +2151,8 @@ export interface AppSummary {
   web?: { access: AppAccess };
   place?: Place;
   autostart: boolean;
+  /** 设成常用的时间：界面把常用的放在一点就能打开的地方，按这个时间先后排。没设过时没有 */
+  pinnedAt?: Iso;
   itemId?: string;
   last?: AppLogLine;
   /** 对外地址（带网页的）；算不出来时没有，原因写在 unavailable 里 */
@@ -2403,8 +2447,8 @@ export interface FeedSettings {
 export interface BackgroundSettings {
   /** 推荐提问：每轮结束后输入框上方那几句 */
   followUp: boolean;
-  /** 首页推荐：首页输入框下面那排胶囊 */
-  homeSuggestions: boolean;
+  /** 灵感：每天最多整理一次，摆在首页和「灵感」页 */
+  ideas: boolean;
   /** 任务结束后在结果里提示助手回顾、沉淀技能 */
   sedimentHint: boolean;
   /** 话题没写标题时，用第一条消息自动起名 */
@@ -2525,8 +2569,8 @@ export interface UsageSettings {
 
 /**
  * 用量的来源：助手自己的对话、任务的会话，以及后台功能自己调模型的那几种。
- * 对话、任务、沉淀技能、定时任务、会话压缩和动态从会话文件统计；主动联系按轮次标记统计；
- * 推荐提问、首页推荐、话题起名、头像标志物、头像构思记在 system/background-usage.jsonl。
+ * 对话、任务、沉淀技能、定时任务、会话压缩、动态和灵感从会话文件统计；主动联系按轮次标记统计；
+ * 推荐提问、话题起名、头像标志物、头像构思记在 system/background-usage.jsonl。
  */
 export type UsageSource =
   | "chat"
@@ -2535,6 +2579,7 @@ export type UsageSource =
   | "routine"
   | "compaction"
   | "feed"
+  | "ideas"
   | "proactive"
   | "follow-up"
   | "home"
@@ -2626,7 +2671,7 @@ export interface Settings {
   search: SearchSettings;
   /** 云桌面令牌与出口代理凭据保存在 secrets.json，不包含在设置中。 */
   /** off：服务器给每个人开云桌面时，他自己关掉了 */
-  desktop?: { url: string; enabled: boolean; off?: boolean; proxyPresets?: DesktopProxyPreset[]; defaultProxyPresetId?: string };
+  desktop?: { url: string; enabled: boolean; off?: boolean; /** 本机浏览器用哪个，不填就自动找 */ browserPath?: string; proxyPresets?: DesktopProxyPreset[]; defaultProxyPresetId?: string };
   claude?: ClaudeCodeSettings;
   /** 停用的技能，键为来源和技能名。 */
   skills?: { disabled: string[] };
@@ -2726,6 +2771,8 @@ export interface DesktopView {
   deployed: boolean;
   /** 服务器给每个人开的云桌面，不用填地址和令牌。allowed 是管理员让不让他用；后面几项只有设置页那个接口给 */
   managed?: { allowed: boolean; open?: boolean; starting?: boolean; used?: number; max?: number; /** 上次为什么被停 */ reason?: string };
+  /** 没有部署云桌面，用运行 Hob 的这台电脑上的浏览器。browser 是找到的浏览器，没找到就没有；path 是用户自己填的路径 */
+  local?: { browser?: string; path?: string };
   tokenConfigured: boolean;
   /** 最近一次健康检查读到的 desktopd 版本；未连接或旧镜像缺字段时省略。 */
   version?: string;
@@ -2995,15 +3042,6 @@ export interface JobFilesView {
   directoryCount: number;
 }
 
-/** 首页推荐胶囊的一颗：说给哪个助手（点一下原样发给它的主对话）、说什么。 */
-export interface HomeSuggestion {
-  assistantId: string;
-  text: string;
-}
-
-/** 首页推荐最多几颗：和对话里的一轮推荐一样，多了挤不下一行，用户也看不完。 */
-export const HOME_SUGGESTIONS_MAX = 4;
-
 export interface Bootstrap {
   /** 已有线路时才加载对话面板里的渠道选择。 */
   hasChannels?: true;
@@ -3023,12 +3061,28 @@ export interface Bootstrap {
   avatars?: AvatarGenView;
   /** 自己做的头像（预设头像在前端代码里）：火苗下挑头像用 */
   faces?: Face[];
-  /** 从手上的事里想出来的首页推荐；后台生成，变了才重来 */
-  homeSuggestions?: HomeSuggestion[];
+  ideas?: Idea[];
   /** 当前静态网页版本指纹（dist/web 切换后供前端重连比对） */
   webVersion?: string;
   /** 动态未读数（侧栏/标签栏红点用，启动时不拉全量动态列表） */
   feedUnreadCount?: number;
+  /** 这份数据取到事件的哪里（`<epoch>.<seq>`）：连实时事件时带上，之后的变化从这里接着补 */
+  cursor?: string;
+}
+
+/**
+ * 实时连接带了 `since` 时收到的第一条：断开这段时间漏掉的事件，按先后排好。
+ * `replayed` 是 false 时补不全（隔太久、服务重启过、第一次连），要重新取快照。
+ */
+export interface EventSync {
+  type: "synced";
+  epoch: string;
+  /** 之后每条事件也带 `seq`；游标是 `<epoch>.<最后收到的 seq>` */
+  seq: number;
+  replayed: boolean;
+  events?: HobEvent[];
+  /** 这段时间过程有变化的任务：`job_step` 不补，打开着的任务页重新取 */
+  jobs?: string[];
 }
 
 export type HobEvent =
@@ -3057,16 +3111,17 @@ export type HobEvent =
   | { type: "group"; group: GroupSummary } // 新建或变化
   | { type: "group_removed"; id: string }
   | { type: "group-item"; groupId: string; item: GroupItem } // 新条目，或按 id 替换
-  | { type: "group-delta"; groupId: string; itemId: string; text: string } // 流式追加
+  | { type: "group-delta"; groupId: string; itemId: string; text: string; from?: number } // 流式追加，from 同 delta
   | { type: "group-activity"; groupId: string; speaker: string; activity: RouterActivity | null }
   | { type: "item"; assistantId: string; topicId?: string; item: Item } // 新条目，或按 id 替换
-  | { type: "delta"; assistantId: string; topicId?: string; itemId: string; text: string } // 流式追加到 assistant 条目
+  | { type: "delta"; assistantId: string; topicId?: string; itemId: string; text: string; from?: number } // 流式追加到 assistant 条目。from：这一段从正文的第几个字符（UTF-16）写起，和刚取到的半截正文对得上；重试时从头再写，from 回到 0
   | { type: "job"; job: Job }
   | { type: "delegation"; delegation: Delegation }
   | { type: "job_step"; jobId: string; step: JobStep } // 新的一步，或按 id 替换（输出流式更新、跑完补结果）
   | { type: "router-activity"; assistantId: string; topicId?: string; activity: RouterActivity | null }
+  | { type: "turn"; assistantId: string; topicId?: string; itemId?: string; jobId?: string; answer?: true } // 助手开始回应一件事：itemId 是读到的用户消息，jobId 是交回情况的任务，answer 是用户答了提问或点了卡片；都没有是别的事
   | { type: "activity"; jobId: string; line: ActivityLine; stats: Job["stats"] }
-  | { type: "job-context"; jobId: string; contextPercent?: number; compacting?: boolean } // 任务会话的上下文比例和压缩态：工具推进、压缩开始和结束时推
+  | { type: "job-context"; jobId: string; contextPercent?: number; compacting?: boolean; retrying?: string } // 任务会话的上下文、压缩和重试状态
   | { type: "approval"; approval: Approval }
   | { type: "app"; app: AppSummary } // 新建或变化（地址、状态、谁能打开）
   | { type: "app_removed"; id: string }
@@ -3087,16 +3142,24 @@ export type HobEvent =
   | { type: "plugin-providers"; pluginId?: string; providerId?: string; host?: ProviderHostStatusView; signIn?: PluginSignInSessionView } // 供应商插件宿主、账号、登录或模型有变化
   | { type: "avatar-gen"; run?: AvatarGenRun; generated?: GeneratedAvatarCharacter[]; series?: AvatarSeries[]; seriesErrors?: AvatarSeriesError[]; notice?: string } // 头像生成的过程有变化（run），本机生成的图增减（换整份 generated），登记表变了（series / seriesErrors / notice，换整份）
   | { type: "faces"; faces: Face[] } // 自己做的头像增减（换整份）
-  | { type: "home-suggestions"; items: HomeSuggestion[] } // 首页推荐重新生成（换整份）
+  | { type: "ideas"; items: Idea[] } // 灵感有增减（换整份，新的在前）
   | { type: "backup" } // 备份状态或待恢复状态变化
   | { type: "storage"; stats: StorageStats } // 存储空间占用或定期清理结果变化
   | { type: "settings"; settings: SettingsFile }; // 设置（含主题、语言、模型、各能力配置）变化
+
+/** 通过 ACP 等外部客户端发来消息时附带的客户端信息。 */
+export interface ClientContext {
+  name: string;
+  cwd?: string;
+  computer?: string;
+}
 
 /** POST /api/assistants/:id/messages 的请求体 */
 export interface SendMessageBody {
   text: string;
   quote?: { itemId: string; text: string };
   files?: string[]; // /api/uploads 返回的路径
+  client?: ClientContext;
   /** 服务端内部用：消息来源平台 id（HTTP 接口不接收此字段）。 */
   via?: string;
 }
@@ -3110,7 +3173,7 @@ export interface AnswerApprovalBody {
   text?: string;
   /** 多问题卡：每个问题的答案，和 questions 一一对应 */
   answers?: ApprovalAnswer[];
-  /** 登录卡：用户点了「我自己登录」，卡就地换成自己登录卡的样子，这一轮不回模型 */
+  /** 登录卡：用户点了「去网页上登录」，卡就地换成自己登录卡的样子，这一轮不回模型 */
   self?: boolean;
   /** 登录录入卡「保存并登录」：用户填的用户名、密码、备注和存到哪个提供者。密码只在这一次请求里经过 */
   username?: string;

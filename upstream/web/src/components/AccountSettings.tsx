@@ -10,6 +10,7 @@ import { signOut, updateMe, useApp } from "../store.ts";
 import { fmtWhen } from "../util.ts";
 import { DialogShell } from "./DialogShell.tsx";
 import { LoginLinks } from "./LoginLinks.tsx";
+import { PhoneSignIn } from "./PhoneSignIn.tsx";
 import { PasswordSection } from "./Settings.tsx";
 import { Group, PageHead } from "./SettingsParts.tsx";
 
@@ -38,7 +39,8 @@ export function AccountSection() {
   const [leaving, setLeaving] = useState(false);
   const [password, setPassword] = useState("");
   const run = async (work: () => Promise<void>) => { setError(null); try { await work(); } catch (e) { setError(messageOf(e)); } };
-  useEffect(() => { void run(async () => { setDevices(await accountApi.devices()); }); }, []);
+  const loadDevices = () => run(async () => { setDevices(await accountApi.devices()); });
+  useEffect(() => { void loadDevices(); }, []);
   const saveName = () => {
     const next = name.trim();
     if (!next || next === me?.name) { setName(me?.name ?? ""); return; }
@@ -63,12 +65,13 @@ export function AccountSection() {
         <div className="note">{t("修改密码后，其他设备需重新登录。")}</div>
       </Group>}
       <LoginLinks />
+      <PhoneSignIn onClose={() => void loadDevices()} />
       <Group>
         <div className="lbl">{t("已登录的设备")}</div>
         <div className="hob-group devices">
           {(devices ?? []).map((device) => (
             <div className="hob-row dev" key={device.id}>
-              <span className="hob-row-ic"><Icon name={device.kind === "ios" ? "phone" : "monitor"} size={16} /></span>
+              <span className="hob-row-ic"><Icon name={device.kind === "ios" ? "phone" : device.kind === "cli" ? "term" : "monitor"} size={16} /></span>
               <span className="n">{deviceLabel(device)}</span>
               <span className="tm">{device.current ? t("当前设备") : fmtWhen(device.lastSeenAt)}</span>
               <span className="sp" />

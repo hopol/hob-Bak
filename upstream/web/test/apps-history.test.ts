@@ -135,7 +135,6 @@ async function resetMode(narrow: boolean) {
     groups,
     apps: [...sampleApps],
     mtab: "home",
-    appsFilter: null,
     items: {
       hob: [{ kind: "app", id: "item-daka", at: "2026-01-01T00:00:00Z", appId: "daka" }],
       "planner@tp-move": [{ kind: "app", id: "item-pack", at: "2026-01-01T00:00:00Z", appId: "packlist" }],
@@ -215,20 +214,19 @@ describe("应用页返回路径全覆盖（真实 store + history）", () => {
     expect(loc.hash).toBe("#/chat/hob");
   });
 
-  it("应用列表 → 打开应用：手机底部应用标签与独立列表均保留筛选和滚动位置", async () => {
+  it("应用列表 → 打开应用：手机回到标签页并保留滚动位置；电脑上进应用页接着开应用只记一条历史", async () => {
     // 手机底部应用标签 -> 打开应用 -> 页面返回键 & 侧滑
     store.setMobileTab("apps");
-    store.setAppsFilter("hob");
     store.setAppsListScroll(240);
     store.openApp("daka");
     await flush();
     expect(store.getState()).toMatchObject({ page: "apps", openAppId: "daka", appFromTab: true });
     expect(hist.layers(store.getState(), true)).toEqual(["app"]);
 
-    // 页面返回键回到应用标签页，筛选与滚动不变，且不退多余历史
+    // 页面返回键回到应用标签页，滚动不变，且不退多余历史
     store.closeApp();
     await flush();
-    expect(store.getState()).toMatchObject({ page: "main", mtab: "apps", openAppId: null, appsFilter: "hob" });
+    expect(store.getState()).toMatchObject({ page: "main", mtab: "apps", openAppId: null });
     expect(store.getAppsListScroll()).toBe(240);
     expect(histIndex).toBe(0);
 
@@ -236,28 +234,27 @@ describe("应用页返回路径全覆盖（真实 store + history）", () => {
     store.openApp("daka");
     await flush();
     await swipeBack();
-    expect(store.getState()).toMatchObject({ page: "main", mtab: "apps", openAppId: null, appsFilter: "hob" });
+    expect(store.getState()).toMatchObject({ page: "main", mtab: "apps", openAppId: null });
     expect(store.getAppsListScroll()).toBe(240);
 
-    // 桌面端：列表筛选+滚动 -> 打开应用 -> 后退 / 返回键 -> 列表筛选和滚动不变，前进可回来
+    // 桌面端：应用页一进来就开着一个（组件里选的），换一个再记一条；一路后退能回到进来前的页
     await resetMode(false);
+    await store.select("hob");
+    await flush();
     store.openApps();
     await flush();
-    store.setAppsFilter("hob");
-    store.setAppsListScroll(180);
     store.openApp("daka");
     await flush();
     expect(loc.hash).toBe("#/apps/daka");
+    store.openApp("nas-panel");
+    await flush();
+    expect(loc.hash).toBe("#/apps/nas-panel");
     await swipeBack();
-    expect(store.getState()).toMatchObject({ page: "apps", openAppId: null, appsFilter: "hob" });
-    expect(store.getAppsListScroll()).toBe(180);
-    expect(loc.hash).toBe("#/apps");
+    expect(store.getState()).toMatchObject({ page: "apps", openAppId: "daka" });
+    await swipeBack();
+    expect(store.getState()).toMatchObject({ page: "main", sel: "hob", openAppId: null });
     await browserForward();
     expect(store.getState()).toMatchObject({ page: "apps", openAppId: "daka" });
-    expect(loc.hash).toBe("#/apps/daka");
-    store.closeApp();
-    await flush();
-    expect(store.getState()).toMatchObject({ page: "apps", openAppId: null, appsFilter: "hob" });
   });
 
   it("对话应用卡 / 右栏应用页签 / 话题 / 群：退回原会话且右栏照原样", async () => {

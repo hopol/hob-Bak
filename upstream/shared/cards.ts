@@ -208,6 +208,11 @@ export interface AppEnvCardSpec {
   frozenFields?: AppEnvFrozenField[];
 }
 
+/** 确认卡（confirm）里保存登录的那一件：密码不在卡片记录里，界面用 POST /api/cards/:id/password 取 */
+export const LOGIN_SAVE = "logins.save";
+/** 确认卡里请用户给助手一个密钥、或者允许助手用存着的那一件（secret-use.ts） */
+export const SECRET_USE = "secrets.use";
+
 export interface CardRecord extends CardState {
   id: string;
   owner: CardOwner;
@@ -276,4 +281,22 @@ export function inlineCardRecordsForPlainText(
     }
   }
   return canUseDigestMap && Object.keys(byDigest).length > 0 ? byDigest : positional;
+}
+
+/** 答案交给助手看的卡片。密钥、安装、配置、插件表单由程序直接处理，空着没法执行，不算。 */
+export const answeredByAssistant = (record: Pick<CardRecord, "owner" | "secret" | "appInstall" | "appEnv" | "setup" | "confirm">): boolean =>
+  record.owner.type === "assistant" && !record.secret && !record.appInstall && !record.appEnv && !record.setup && !record.confirm;
+
+/**
+ * 必填只当提醒：答案交给助手的卡片，没填的如实告诉它「没填」，要不要再问由它定，不拦用户提交。
+ * mark 给界面用：在标签后面留个星号，说明这一项最好填。
+ */
+export function optionalFields<T>(value: T, mark = false): T {
+  if (Array.isArray(value)) return value.map((item) => optionalFields(item, mark)) as T;
+  if (!value || typeof value !== "object") return value;
+  const next = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, optionalFields(inner, mark)])) as Record<string, unknown>;
+  if (next.required !== true || typeof next.name !== "string") return next as T;
+  delete next.required;
+  if (mark && typeof next.label === "string") next.label = `${next.label} *`;
+  return next as T;
 }

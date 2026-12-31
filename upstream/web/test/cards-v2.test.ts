@@ -212,11 +212,10 @@ describe("407 卡片样式与手机交互", () => {
       await page.waitForSelector(".hc-sheet", { state: "detached" });
       expect(await formCard.locator(".hc-field", { hasText: "配套器材" }).locator(".hc-select-button").textContent()).toContain("翻页激光笔");
 
-      // 不填必填项「分享主题」直接提交：看到报错和底部汇总提示
+      // 必填只标个星号：「分享主题」空着也能提交
+      expect(await formCard.locator(".hc-field", { hasText: "分享主题" }).textContent()).toContain("分享主题 *");
       await formCard.locator('button[type="submit"]').click();
-      await formCard.locator(".hc-error").first().waitFor();
-      expect(await formCard.locator(".hc-error").first().textContent()).toContain("这是必填项");
-      expect(await formCard.locator(".hc-error-summary").textContent()).toContain("需要检查");
+      await page.locator(".hc.hc-disabled", { hasText: "科普分享会场地预约" }).waitFor();
     } finally {
       await context.close();
     }

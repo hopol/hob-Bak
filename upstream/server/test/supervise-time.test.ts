@@ -12,9 +12,9 @@ describe("任务耗时督办", () => {
       const run = (value?: unknown) => tool.execute("id", { title: "测试", note: "执行测试任务", ...(value === undefined ? {} : { expect_minutes: value }) }, undefined, undefined, {} as never);
       for (const value of [0, 10081, 1.5, -1, "5"]) expect((await run(value)).content[0].text).toBe("expect_minutes 要在 1 到 10080 之间");
       expect(start).not.toHaveBeenCalled();
-      expect((await run(5)).content[0].text).toBe("任务「测试」（t-1）已开始，预计 5 分钟。");
+      expect((await run(5)).content[0].text).toBe("任务「测试」已开始，预计 5 分钟。\njobId：t-1");
       expect(start.mock.calls[0][1].expectMinutes).toBe(5);
-      expect((await run()).content[0].text).toBe("任务「测试」（t-1）已开始，预计 10 分钟（默认）。");
+      expect((await run()).content[0].text).toBe("任务「测试」已开始，预计 10 分钟（默认）。\njobId：t-1");
     } finally { hob.close(); }
   });
 

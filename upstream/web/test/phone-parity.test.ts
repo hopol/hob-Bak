@@ -166,27 +166,22 @@ describe("群信息在手机上进得去", () => {
   });
 });
 
-describe("应用页和收藏页的来源筛选", () => {
-  it("应用页顶上有一排来源胶囊，选了只列这一来源，选「全部」恢复", async () => {
-    await open("?mock=1&scene=readme-apps#/apps");
-    await page.waitForSelector(".apps-page .app-row");
-    const chips = page.locator(".page-filters .hob-chip");
-    expect(await chips.count()).toBeGreaterThan(2);
-    expect(await chips.first().textContent()).toBe("全部");
-    expect(await chips.first().evaluate((el) => getComputedStyle(el).borderRadius)).toBe("999px");
-    const all = await page.locator(".app-row").count();
-    const target = chips.nth(1);
-    const name = (await target.textContent())!;
-    await target.click();
-    await expect.poll(() => target.getAttribute("class")).toContain("on");
-    const filtered = await page.locator(".app-row").count();
-    expect(filtered).toBeLessThan(all);
-    // 每行都来自这个来源
-    const rows = await page.locator(".app-row").allInnerTexts();
-    expect(rows.length).toBe(filtered);
-    await chips.first().click();
-    await expect.poll(() => page.locator(".app-row").count()).toBe(all);
-    expect(name.length).toBeGreaterThan(0);
+describe("应用页的图标和收藏页的来源筛选", () => {
+  it("应用页铺成图标，点一下全屏打开应用，管理项在「详情」里", async () => {
+    await open("?mock=1&scene=s1&tab=apps");
+    await page.waitForSelector(".mapps .app-tile");
+    await tap(".mapps .app-tile >> nth=0");
+    await page.waitForSelector(".app-open .app-body.use iframe");
+    expect(await page.locator("iframe").count()).toBe(1);
+    expect(await page.locator(".app-side").count()).toBe(0);
+    await tap(".app-open-detail");
+    await page.waitForSelector(".app-side .app-facts");
+    // 返回先收起详情，再回到图标
+    await tap(".app-open-head .hob-icon-btn >> nth=0");
+    await expect.poll(() => page.locator(".app-side").count()).toBe(0);
+    await tap(".app-open-head .hob-icon-btn >> nth=0");
+    await page.waitForSelector(".mapps .app-tile");
+    expect(await page.locator(".app-open").count()).toBe(0);
   });
 
   it("收藏页顶上同样有一排，选了只剩这个对话的收藏", async () => {

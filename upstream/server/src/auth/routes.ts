@@ -3,6 +3,7 @@ import { Hono, type Context } from "hono";
 import { t } from "../../../shared/i18n.ts";
 import { staff } from "../../../shared/service.ts";
 import type { AppSession, AuthInfo, Can, Device, Me, SignUp } from "../../../shared/accounts.ts";
+import { appLoginQr, NO_VERIFIER, QR_CODE_MS } from "./app-qr.ts";
 import { smallBody } from "./attempt-limit.ts";
 import { admin } from "../quota.ts";
 import { CLIENT_IP_HEADER, cookieOf, OWNER_ID, type Account, type Accounts, type AppLogin, type Identity } from "./accounts.ts";
@@ -24,10 +25,15 @@ export interface AuthRoutesHost {
   extras?: AccountExtras;
 }
 
+/** 地址在不在表里；表里以 / 结尾的，下面的都算 */
+export const listsPath = (list: readonly string[] | undefined, path: string): boolean => Boolean(list?.some((one) => one.endsWith("/") ? path.startsWith(one) : path === one));
+
 /** 接别的实现时账号这里多出来的几处，见 gateway.ts 的 Hosted */
 export interface AccountExtras {
-  /** 多出来的地址。/api/auth/ 下面的不用登录，别的都要 */
+  /** 多出来的地址，写法见 listsPath。/api/auth/ 下面的不用登录，别的都要 */
   paths: string[];
+  /** 其中要收上传文件的，大小按上传的上限算 */
+  uploadPaths?: string[];
   routes: (app: Hono<AuthEnv>, accounts: Accounts) => void;
   /** 登录前（/api/auth/info）、登录后（/api/me）回答里多出来的几项；同名的盖掉原来的，can 是合在一起 */
   info: () => object;
@@ -63,7 +69,7 @@ function explain(code: string | undefined, status: number): { status: number; co
     case "INVALID_EMAIL": return { status: 400, code: "auth.invalid_email", error: t("邮箱格式不正确") };
     case "PASSWORD_TOO_SHORT": return { status: 400, code: "auth.weak_password", error: t("密码至少 8 位") };
     case "PASSWORD_TOO_LONG": return { status: 400, code: "auth.weak_password", error: t("密码最多 128 位") };
-    case "EMAIL_NOT_VERIFIED": return { status: 403, code: "auth.email_unverified", error: t("邮箱尚未验证。验证邮件已重新发送，请点击邮件中的链接完成验证。") };
+    case "EMAIL_NOT_VERIFIED": return { status: 403, code: "auth.email_unverified", error: t("邮箱尚未验证，请点击验证邮件中的链接完成验证。未收到时，请在两分钟后重新登录，验证邮件将再次发送。") };
     case "ACCOUNT_DISABLED": return { status: 403, code: "auth.disabled", error: t("账号已停用，请联系{admin}。", { admin: admin() }) };
     case "SIGN_UP_CLOSED": return { status: 403, code: "auth.sign_up_closed", error: t("未开放注册") };
     case "USER_ALREADY_EXISTS":
@@ -118,10 +124,10 @@ export function authRoutes(host: AuthRoutesHost): Hono<AuthEnv> {
 
   // ---------- 不用登录 ----------
 
-  app.use(smallBody);
+  app.use((c, next) => listsPath(extras?.uploadPaths, c.req.path) ? next() : smallBody(c, next));
 
   app.get("/api/auth/info", (c) => c.json({
-    mode: "multi", serverVersion: host.version, password: host.password !== false, signUp: host.signUp(), canResetPassword: host.mailReady && host.password !== false, providers: host.providers(),
+    mode: "multi", serverVersion: host.version, password: host.password !== false, signUp: host.signUp(), canResetPassword: host.mailReady && host.password !== false, cliLogin: true, providers: host.providers(),
     ...(host.listed ? { listed: true } : {}), ...extras?.info(),
   } satisfies AuthInfo));
 
@@ -145,6 +151,11 @@ export function authRoutes(host: AuthRoutesHost): Hono<AuthEnv> {
     return sent.ok ? c.json({ ok: true, verify: host.mailReady }) : sent.response;
   });
 
+  // 没收到验证邮件时再发一封；有没有这个邮箱、验证过没有，都回一样的话
+  app.post("/api/auth/resend", async (c) => {
+    return (await forward(c, "/send-verification-email", { email: text((await body<{ email: string }>(c)).email), callbackURL: "/" })).response;
+  });
+
   app.post("/api/auth/forgot", async (c) => {
     if (!host.mailReady) return fail(c, 400, "auth.no_mail", t("此服务器未配置邮件发送，请联系{admin}获取重设链接。", { admin: staff() }));
     // 有没有这个邮箱都回一样的话
@@ -157,10 +168,11 @@ export function authRoutes(host: AuthRoutesHost): Hono<AuthEnv> {
   });
 
   app.post("/api/auth/social", async (c) => {
-    const input = await body<{ provider: string; app: boolean; next: string }>(c);
+    const input = await body<{ provider: string; app: boolean | "app" | "cli"; next: string }>(c);
     const provider = text(input.provider, 60);
-    // 跳回来以后接着原来要做的：把登录交给 App，或回到要登录才能开的应用
-    const back = new URLSearchParams({ ...(input.app === true ? { "app-login": "1" } : {}), ...(input.next ? { next: text(input.next, 2000) } : {}) }).toString();
+    // 跳回来以后接着原来要做的：把登录交给 App 或命令行，或回到要登录才能开的应用
+    const appLogin = input.app === "cli" ? "cli" : (input.app === true || input.app === "app") ? "1" : undefined;
+    const back = new URLSearchParams({ ...(appLogin ? { "app-login": appLogin } : {}), ...(input.next ? { next: text(input.next, 2000) } : {}) }).toString();
     if (!host.providers().some((item) => item.id === provider)) return fail(c, 400, "auth.unknown_provider", t("未启用此登录方式"));
     const sent = await forward(c, "/sign-in/social", { provider, callbackURL: back ? `/?${back}` : "/", errorCallbackURL: `/?auth-error=1${back ? `&${back}` : ""}`, disableRedirect: true });
     return sent.ok ? c.json({ url: (await sent.result.json() as { url: string }).url }) : sent.response;
@@ -205,7 +217,7 @@ export function authRoutes(host: AuthRoutesHost): Hono<AuthEnv> {
 
   // iPhone 上的「通过 Apple 登录」：App 直接拿到苹果签的身份，不用打开网页
   app.post("/api/auth/app/apple", async (c) => {
-    const input = await body<{ identityToken: string; nonce: string; name: string; device: Device }>(c);
+    const input = await body<{ identityToken: string; nonce: string; name: string; /** 旧版 App 不给 */ authorizationCode: string; device: Device }>(c);
     if (!host.providers().some((item) => item.id === "apple")) return fail(c, 400, "auth.unknown_provider", t("未启用此登录方式"));
     const headers = new Headers(c.req.raw.headers);
     extras?.appSignIn?.(headers, input);
@@ -213,18 +225,21 @@ export function authRoutes(host: AuthRoutesHost): Hono<AuthEnv> {
     const sent = await forward(c, "/sign-in/social", { provider: "apple", idToken: { token: text(input.identityToken, 8000), nonce: text(input.nonce), ...(name ? { user: { name: { firstName: name } } } : {}) } }, headers);
     // 这里的令牌是苹果给的，不是「链接失效」
     if (sent.result.status === 401) return fail(c, 401, "auth.failed", t("操作未完成，请重试"));
+    // 不等苹果回应：登录不因为它变慢
+    if (sent.ok && input.authorizationCode) void accounts.keepAppleGrant(text(input.authorizationCode, 2000));
     return appSignIn(c, sent, input.device);
   });
 
-  // App 打开系统的登录窗口：记下它的 challenge，去网页登录；登录好以后网页调 approve，跳回 App
+  // App 或命令行打开登录页：记下 challenge，去网页登录；登录好以后网页调 approve，App 跳回 App，命令行原地显示代码
   app.get("/api/auth/app/start", (c) => {
+    const cli = c.req.query("client") === "cli";
     const challenge = c.req.query("challenge") ?? "";
     const state = c.req.query("state") ?? "";
     if (!CHALLENGE.test(challenge) || !/^[\w.~-]{1,200}$/.test(state)) return fail(c, 400, "auth.bad_request", t("登录请求不完整，请从 App 重新登录"));
-    const value = Buffer.from(JSON.stringify({ challenge, state, at: Date.now() })).toString("base64url");
+    const value = Buffer.from(JSON.stringify({ challenge, state, at: Date.now(), ...(cli ? { client: "cli" } : {}) })).toString("base64url");
     c.header("set-cookie", `${APP_LOGIN_COOKIE}=${value}; Path=/api/auth; HttpOnly; SameSite=Lax; Max-Age=900${accounts.secure ? "; Secure" : ""}`);
     const provider = c.req.query("provider");
-    return c.redirect(`/?app-login=1${provider ? `&provider=${encodeURIComponent(provider)}` : ""}`);
+    return c.redirect(`/?app-login=${cli ? "cli" : "1"}${provider ? `&provider=${encodeURIComponent(provider)}` : ""}`);
   });
 
   app.post("/api/auth/app/token", async (c) => {
@@ -236,7 +251,7 @@ export function authRoutes(host: AuthRoutesHost): Hono<AuthEnv> {
   // ---------- 要登录 ----------
 
   app.use("*", async (c, next) => {
-    if (c.req.path.startsWith("/api/auth/") && extras?.paths.includes(c.req.path)) return next();
+    if (c.req.path.startsWith("/api/auth/") && listsPath(extras?.paths, c.req.path)) return next();
     const identity = await accounts.identify(c.req.raw.headers);
     if (!identity) return fail(c, 401, "auth.required", t("未登录"));
     for (const cookie of identity.setCookies) c.header("set-cookie", cookie, { append: true });
@@ -330,18 +345,21 @@ export function authRoutes(host: AuthRoutesHost): Hono<AuthEnv> {
 
   app.post("/api/auth/web-session", async (c) => c.json(await accounts.webSession(c.get("me").account.id, c.get("me").sessionId), 200, { "cache-control": "no-store" }));
 
+  app.post("/api/auth/app/qr", async (c) => c.json(appLoginQr(accounts.publicUrl, await accounts.createAppCode(c.get("me").account.id, NO_VERIFIER, "ios", QR_CODE_MS)), 200, { "cache-control": "no-store" }));
+
   app.post("/api/auth/app/approve", async (c) => {
     const { account, sessionId } = c.get("me");
     const raw = cookieOf(c.req.raw.headers, APP_LOGIN_COOKIE);
-    let pending: { challenge: string; state: string; at: number } | undefined;
+    let pending: { challenge: string; state: string; at: number; client?: string } | undefined;
     try { pending = raw ? JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) : undefined; } catch { /* 坏了当没有 */ }
-    if (!pending || !CHALLENGE.test(pending.challenge) || Date.now() - pending.at > 15 * 60_000) return fail(c, 400, "auth.link_expired", t("登录已过期，请从 App 重新登录"));
-    const code = await accounts.createAppCode(account.id, pending.challenge);
+    const cli = pending?.client === "cli";
+    if (!pending || !CHALLENGE.test(pending.challenge) || Date.now() - pending.at > 15 * 60_000) return fail(c, 400, "auth.link_expired", cli ? t("登录已过期，请重新登录") : t("登录已过期，请从 App 重新登录"));
+    const code = await accounts.createAppCode(account.id, pending.challenge, cli ? "cli" : "ios");
     c.header("set-cookie", `${APP_LOGIN_COOKIE}=; Path=/api/auth; Max-Age=0`, { append: true });
-    // 为了这次登录 App 才开的网页会话，用完就收；原来就登录着的不动
+    // 为了这次登录才开的网页会话，用完就收；原来就登录着的不动
     const current = (await accounts.devices(account.id, sessionId)).find((device) => device.current);
     if (current && Date.parse(current.createdAt) > pending.at) await accounts.endSessions(account.id, sessionId);
-    return c.json({ redirect: `hob://auth?code=${code}&state=${encodeURIComponent(pending.state)}` });
+    return c.json(cli ? { code } : { redirect: `hob://auth?code=${code}&state=${encodeURIComponent(pending.state)}` }, 200, { "cache-control": "no-store" });
   });
 
   app.all("*", (c) => fail(c, 404, "not_found", t("接口不存在")));

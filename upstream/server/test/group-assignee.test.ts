@@ -78,7 +78,7 @@ describe("群里派任务可以指定成员", () => {
       hob.faux.setResponses([call("report", { outcome: "done", result: "清掉了 3 GB" }), text("好了，交结果了。"), text("运维清掉了 3 GB。")]);
       const result = await runTool(hob, "hob", topic.id, "start_job", { title: "查磁盘", assistantId: "ops" });
       const job = hob.runtime.store.jobs().find((item) => item.title === "查磁盘")!;
-      expect(result.content[0].text).toBe(`已派给「运维」：查磁盘（${job.id}）。用的模型：hob-faux/faux-2 · 思考档 off（运维在这里的模型）。结果会回到这里。`);
+      expect(result.content[0].text).toBe(`已派给「运维」：查磁盘。用的模型：hob-faux/faux-2 · 思考档 off（运维在这里的模型）。结果会回到这里。\njobId：${job.id}`);
 
       expect(job).toMatchObject({ assistantId: "ops", assistantName: "运维", startedBy: "hob", groupId: topic.id });
       // 用它的默认任务模型，不是派活的人那一套

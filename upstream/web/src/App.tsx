@@ -1,9 +1,10 @@
-import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Component, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { getAvatarSeries } from "../../shared/avatar-series.ts";
 import { t } from "../../shared/i18n.ts";
 import { AssistantMenu } from "./components/AssistantMenu.tsx";
 import { Chat, ChatPage } from "./components/Chat.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
+import { Desktop } from "./components/Desktop.tsx";
 import { DropFiles } from "./components/DropFiles.tsx";
 import { FilePreviewOverlay } from "./components/FilePreview.tsx";
 import { NewGroupDialog } from "./components/GroupCreate.tsx";
@@ -21,7 +22,7 @@ import { Rail, Sidebar } from "./components/Sidebar.tsx";
 import { AssistantSidebar, GroupSidebar, MobileAssistantTopics, MobileTopics } from "./components/Topics.tsx";
 import { Home } from "./components/Home.tsx";
 import { FeedPage, FeedWatchPage } from "./components/HomeBoard.tsx";
-import { assistantSidebarFor, groupSidebarFor } from "./topics.ts";
+import { assistantSidebarFor, groupSidebarFor, listsTopics } from "./topics.ts";
 import { useLayerMotion, useLeave } from "./motion.ts";
 import { applyUpdate } from "./pwa.ts";
 import { gonePages, layerList, pageKey, panelAssistant, panelDesk, type GonePage } from "./panel-stack.ts";
@@ -35,7 +36,6 @@ import { closeDesktopFullscreen, closeGroupCreate, useDesktopFullscreen, useGrou
 import { useDesktopScreens } from "./desktop-screens.ts";
 import { Avatar, AvatarSeriesProvider } from "./sprites.tsx";
 
-const LoginDesktop = lazy(() => import("./components/DesktopView.tsx").then((module) => ({ default: module.DesktopView })));
 
 /** 右栏的页一层层盖上去：新页从右边滑进来，下面的页不动也不隐藏；退掉的页滑出去以后再卸。换了助手直接换，不滑。退场页锁定退出前的精确像素宽度避免重排。 */
 function useLayers(stack: PanelPage[], owner: string | null, panelWidth: number) {
@@ -225,7 +225,7 @@ function AppShell() {
   // 打开页面时就在群或助手二级页：直接在那，不播推入
   const sideStill = useRef(hasSecondarySide);
   if (!groupSide.mounted) sideStill.current = false;
-  const mobileAssistant = !s.gsel && s.sel ? s.assistants.find((a) => a.id === s.sel && Boolean(a.topics)) : undefined;
+  const mobileAssistant = !s.gsel && listsTopics(s) ? s.assistants.find((a) => a.id === s.sel) : undefined;
   const topicsPane = useLeave(s.mobile !== "list" && Boolean(s.gsel || mobileAssistant), 180);
   const topicsTarget = useRef<{ kind: "group" | "assistant"; id: string } | undefined>(undefined);
   const topicsSelected = useRef<string | null>(null);
@@ -260,7 +260,7 @@ function AppShell() {
   // 电脑上登录视图在右栏展开里（Panel），这里只管手机的全屏
   const loginOverlay = narrow && s.desktopLogin && loginApprovalId && loginApproval?.status === "pending" && loginProfile ? (
     <Suspense fallback={null}>
-      <LoginDesktop
+      <Desktop
         key={`${loginApprovalId}:${loginProfile}`}
         initialScreen={loginProfile}
         takeOver
@@ -276,7 +276,7 @@ function AppShell() {
       {groupCreate.open ? <NewGroupDialog onClose={() => closeGroupCreate(false)} /> : null}
       {desktopFullscreen ? (
         <Suspense fallback={null}>
-          <LoginDesktop
+          <Desktop
             key={`fs:${desktopFullscreen.screenId}:${desktopFullscreen.mode}`}
             initialScreen={desktopFullscreen.screenId}
             takeOver={desktopFullscreen.mode === "take"}
@@ -524,7 +524,13 @@ function AppShell() {
       ) : null}
       {s.page === "stars" ? <Stars narrow={narrow} /> : null}
       {s.page === "apps" ? <Apps narrow={narrow} /> : null}
-      {s.page === "feed" ? (s.feedWatchOpen ? <FeedWatchPage narrow={narrow} /> : <FeedPage full={!narrow} standalone={narrow} />) : null}
+      {s.page === "feed" ? (
+        <>
+          {s.feedWatchOpen ? <FeedWatchPage narrow={narrow} /> : <FeedPage full={!narrow} standalone={narrow} />}
+          {/* 动态里「替你做了」的文件点开预览，要盖在动态页上面 */}
+          {narrow ? mobileLayers : <FilePreviewOverlay />}
+        </>
+      ) : null}
       {plugins.mounted ? <Plugins narrow={narrow} leaving={plugins.leaving} /> : null}
       {knowledge.mounted ? (
         <>
@@ -654,7 +660,7 @@ function AppShell() {
       </div>
       {overlays}
       <AssistantMenu />
-      {s.offline ? <div className="toast">{s.offline}</div> : null}
+      {s.offline ? <div className="toast offline">{s.offline}</div> : null}
       {showDrop ? drop : null}
       {toast}
       {loginOverlay}

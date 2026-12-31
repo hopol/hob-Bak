@@ -257,20 +257,20 @@ describe("Thinking 单聊进行中状态行", () => {
     expect(activityRowLabel({ state: "tool", label: "Reading: downloads" }, 75_000)).toBe("Reading: downloads");
   });
 
-  it("压缩态照实显示「正在压缩上下文…」，不换轮换说法", () => {
+  it("压缩态照实显示「正在整理前面的对话…」，不换轮换说法", () => {
     state.assistants[0]!.activity = {
       state: "compacting",
-      label: "正在压缩上下文…",
+      label: "正在整理前面的对话…",
       startedAt: "2026-11-27T09:00:00.000Z",
     };
     const html = renderToStaticMarkup(<Chat />);
-    expect(html).toContain("正在压缩上下文…");
+    expect(html).toContain("正在整理前面的对话…");
     expect(html).toContain("1:19");
     expect(thinkingPhraseList().every((phrase) => !html!.includes(phrase))).toBe(true);
 
-    expect(activityRowLabel({ state: "compacting", label: "正在压缩上下文…" }, 90_000)).toBe("正在压缩上下文…");
-    expect(activityRowLabel({ state: "compacting", label: "" }, 0)).toBe("正在压缩上下文…");
+    expect(activityRowLabel({ state: "compacting", label: "正在整理前面的对话…" }, 90_000)).toBe("正在整理前面的对话…");
+    expect(activityRowLabel({ state: "compacting", label: "" }, 0)).toBe("正在整理前面的对话…");
     setLocale("en");
-    expect(activityRowLabel({ state: "compacting", label: "Compacting context…" }, 90_000)).toBe("Compacting context…");
+    expect(activityRowLabel({ state: "compacting", label: "Organizing earlier messages…" }, 90_000)).toBe("Organizing earlier messages…");
   });
 });

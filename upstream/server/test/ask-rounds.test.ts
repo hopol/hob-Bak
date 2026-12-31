@@ -171,15 +171,28 @@ describe("一张卡问几个问题", () => {
     }
   });
 
-  it("回答：缺一个问题的答案就报 400 并说第几个；答完的事件一行一个问题", async () => {
+  it("回答：只答一部分也收，没答的如实写（没填）", async () => {
+    const hob = makeHob({}, { memory: "off" });
+    try {
+      await run(hob, { title: "出发前确认", questions: [{ title: "几个人去？", input: "number" }, ...questions] });
+      const approval = hob.runtime.store.approvals()[0]!;
+      hob.faux.setResponses([text("好。")]);
+      expect((await answerApproval(hob.runtime, approval.id, { answers: [{ text: "" }, { key: "B" }] })).status).toBe(200);
+      await hob.runtime.router.waitIdle("hob");
+      expect(hob.runtime.store.approval(approval.id)).toMatchObject({ status: "answered", answers: [{}, { key: "B" }, {}] });
+      expect(events(join(hob.home, "assistants", "hob", "router.jsonl")).at(-1)).toBe(
+        ["用户回答了「出发前确认」：", "1. 几个人去？：（没填）", "2. 筛选放在哪？：选了 B：页面上（推荐的是 A）", "3. 默认导出哪段？：（没填）"].join("\n"),
+      );
+    } finally {
+      hob.close();
+    }
+  });
+
+  it("回答：选了没有的选项报 400；答完的事件一行一个问题", async () => {
     const hob = makeHob({}, { memory: "off" });
     try {
       await run(hob, { title: "导出加筛选，几处定一下", questions });
       const approval = hob.runtime.store.approvals()[0]!;
-
-      const missing = await answerApproval(hob.runtime, approval.id, { answers: [{ key: "A" }] });
-      expect(missing.status).toBe(400);
-      expect(missing.body).toEqual({ error: "第 2 个问题还没答：「默认导出哪段？」要选一个选项，或者自己写一句。" });
 
       const unknown = await answerApproval(hob.runtime, approval.id, { answers: [{ key: "A" }, { key: "D" as never }] });
       expect(unknown.status).toBe(400);
@@ -344,9 +357,6 @@ describe("填空题", () => {
         { text: "14:30" },
       ];
 
-      // 空白 text / multiline
-      expect((await answerApproval(hob.runtime, approval.id, { answers: valid.map((a, i) => (i === 1 ? { text: "   " } : a)) })).status).toBe(400);
-      expect((await answerApproval(hob.runtime, approval.id, { answers: valid.map((a, i) => (i === 2 ? { text: "\n  " } : a)) })).status).toBe(400);
       // 超过 MAX_ANSWER_TEXT
       expect((await answerApproval(hob.runtime, approval.id, { answers: valid.map((a, i) => (i === 1 ? { text: "字".repeat(MAX_ANSWER_TEXT + 1) } : a)) })).status).toBe(400);
       // 非法 number（文本、Infinity）
@@ -434,7 +444,7 @@ describe("填空题", () => {
         "在对话里出一张提问卡，用户答完，答案会回到对话。问题可以是选择题（2 到 3 个选项），也可以是填空题（一行字、一段话、数字、日期、时间）。",
       );
       expect(tool.parameters.properties.questions.description).toBe(
-        "可选，一次问几个问题时用。每个问题写 `title`（问题）、`why`（为什么要问它）；选择题写 `options`（2 到 3 个选项）和 `recommended`（推荐哪个选项），填空题不写 `options`，写 `input`（`text` 一行字、`multiline` 一段话、`number` 数字、`date` 日期、`time` 时间）和可选的 `placeholder`。用户答完，答案一起回来。",
+        "可选，一次问几个问题时用。每个问题写 `title`（问题）、`why`（为什么要问它）；选择题写 `options`（2 到 3 个选项）和 `recommended`（推荐哪个选项），填空题不写 `options`，写 `input`（`text` 一行字、`multiline` 一段话、`number` 数字、`date` 日期、`time` 时间）和可选的 `placeholder`。用户提交后，答案一起回来；用户可以只答一部分，没答的写「（没填）」。",
       );
       const qProps = tool.parameters.properties.questions.items.properties;
       expect(qProps.input.description).toBe("填空题的类型：text 一行字、multiline 一段话、number 数字、date 日期、time 时间。不写 options 时必填。");
@@ -460,7 +470,7 @@ describe.skipIf(!doc)("工具说明和设计稿逐字一致", () => {
     try {
       const tool = buildRouterTools(hob.runtime, "hob").find((item) => item.name === "ask_user")!;
       expect(tool.parameters.properties.questions.description).toBe(
-        "可选，一次问几个问题时用。每个问题写 `title`（问题）、`why`（为什么要问它）；选择题写 `options`（2 到 3 个选项）和 `recommended`（推荐哪个选项），填空题不写 `options`，写 `input`（`text` 一行字、`multiline` 一段话、`number` 数字、`date` 日期、`time` 时间）和可选的 `placeholder`。用户答完，答案一起回来。",
+        "可选，一次问几个问题时用。每个问题写 `title`（问题）、`why`（为什么要问它）；选择题写 `options`（2 到 3 个选项）和 `recommended`（推荐哪个选项），填空题不写 `options`，写 `input`（`text` 一行字、`multiline` 一段话、`number` 数字、`date` 日期、`time` 时间）和可选的 `placeholder`。用户提交后，答案一起回来；用户可以只答一部分，没答的写「（没填）」。",
       );
     } finally {
       hob.close();

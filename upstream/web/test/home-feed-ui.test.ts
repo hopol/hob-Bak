@@ -10,7 +10,6 @@ type Probe = {
   columns: () => { main: string[]; side: string[] };
   askIds: () => string[];
   approvalStatus: (id: string) => string | undefined;
-  suggestions: () => string[];
   draft: () => string;
   target: () => string;
   sentTo: (assistantId: string, text: string) => boolean;
@@ -62,9 +61,9 @@ async function fixture(scene: string, keep = false, extra = "") {
   if (!address || typeof address === "string") throw new Error("测试服务器没有端口");
   await page.goto(`http://127.0.0.1:${address.port}/test/home-feed-fixture.html?mock=1&scene=${scene}${keep ? "&keep=1" : ""}${extra ? `&${extra}` : ""}`);
   await page.waitForFunction(() => Boolean((window as unknown as { __homeFeed?: Probe }).__homeFeed));
-  // 首页头部总在；等待 HomeBoard 下一帧挂载完成再探针（含首次上手和闲时继续上次）
+  // 首页头部总在；等待 HomeBoard 下一帧挂载完成再探针（含首次上手和闲时继续上次）；只有动态时下面没有模块，等「发现」那一块
   await page.waitForFunction(
-    () => Boolean(document.querySelector(".home-head")) && Boolean(document.querySelector(".hboard")),
+    () => Boolean(document.querySelector(".home-head")) && Boolean(document.querySelector(".hboard, .home-disc, .hs-starter")),
   );
 }
 
@@ -78,9 +77,10 @@ describe("电脑首页的模块", () => {
     // 点开头三个方块去下面的模块
     expect(await page.locator(".hs-tile").count()).toBe(4);
     expect(await page.locator(".hs-tile.hot .hs-l").first().innerText()).toBe("等你处理");
-    // 胶囊在输入框正下方、模块上面，最多四颗
-    expect(await page.locator(".home-ask + .home-sug .sg").count()).toBeGreaterThan(0);
-    expect(await page.locator(".sg").count()).toBeLessThanOrEqual(4);
+    // 「发现」在输入框正下方、模块上面：两条灵感、两条动态
+    await page.waitForSelector(".home-ask + .home-disc [data-feed-preview]");
+    expect(await page.locator(".home-disc [data-idea]").count()).toBe(2);
+    expect(await page.locator(".home-disc [data-feed-preview]").count()).toBe(2);
   }, BROWSER_TEST_TIMEOUT);
 
   it("四格数字：前三格滚到对应的模块，0 件的格子不能点", async () => {
@@ -135,40 +135,30 @@ describe("电脑首页的模块", () => {
     expect(geo.scrollWidth).toBeGreaterThan(geo.width);
   }, BROWSER_TEST_TIMEOUT);
 
-  it("完全无历史时展示具体可点击的上手建议，不重复通用胶囊、不覆盖已有草稿、不自动发送", async () => {
+  it("还没说过话时只摆三件事，点一下就发给主助手，写了一半的草稿不动", async () => {
     await fixture("home-empty");
     expect(await probe((p) => p.columns())).toEqual({ main: [], side: [] });
-    expect(await page.locator(".hs-tiles").count()).toBe(0);
-    expect(await page.locator(".sg").count()).toBe(0);
-    expect(await page.locator("main.home").innerText()).not.toContain("今天暂无待办事项");
-    expect(await page.locator(".hs-starter").count()).toBe(4);
-
-    // 点第一条上手建议：只预填到输入框，不自动发送、不跳走
-    const firstPrompt = (await page.locator(".hs-starter .hs-starter-p").first().innerText()).trim();
-    expect(firstPrompt.length).toBeGreaterThan(0);
-    await page.locator(".hs-starter").first().click();
-    expect(await probe((p) => p.draft())).toBe(firstPrompt);
-    expect(await probe((p) => p.sel())).toBeNull();
-    expect(await page.evaluate((body) => (window as unknown as { __homeFeed: Probe }).__homeFeed.sentTo("hob", body), firstPrompt)).toBe(false);
-
-    // 输入框已有草稿时再点另一条：绝不覆盖原草稿，给出轻提示
+    expect(await page.locator(".home-disc, .hs-tiles").count()).toBe(0);
+    expect(await page.locator(".hs-starter").count()).toBe(3);
     await page.locator(".home-ask textarea").fill("我自己的草稿");
-    await page.locator(".hs-starter").nth(1).click();
+    const prompt = (await page.locator(".hs-starter .hs-starter-p").first().innerText()).trim();
+    await page.locator(".hs-starter").first().click();
+    await expect.poll(() => page.evaluate((body) => (window as unknown as { __homeFeed: Probe }).__homeFeed.sentTo("hob", body), prompt)).toBe(true);
+    expect(await probe((p) => p.sel())).toBe("hob");
     expect(await probe((p) => p.draft())).toBe("我自己的草稿");
-    expect(await probe((p) => p.notice())).toBe("输入框已有内容，未覆盖草稿");
   }, BROWSER_TEST_TIMEOUT);
 
   it("纯闲时有历史：展示继续上次与动态预览、过滤隐藏助手和不感兴趣项、不改未读数，点击跳动态定位", async () => {
     await fixture("home-idle");
     // 冷启动按需加载动态预览
-    await page.waitForSelector('[data-home-idle="feed"] .hs-feed-card');
+    await page.waitForSelector(".home-disc [data-feed-preview]");
     expect(await probe((p) => p.columns())).toEqual({ main: [], side: [] });
     expect(await page.locator('[data-home-idle="resume"]').count()).toBe(1);
-    expect(await page.locator('[data-home-idle="feed"]').count()).toBe(1);
+    expect(await page.locator(".home-disc").count()).toBe(1);
     // 有动态预览时「继续上次」自动收紧到 3 条，动态展示 2 条
     expect(await page.locator(".hs-resume-row").count()).toBe(3);
-    expect(await page.locator(".hs-feed-card").count()).toBe(2);
-    const previewIds = await page.locator(".hs-feed-card").evaluateAll((els) => els.map((el) => el.getAttribute("data-feed-preview")));
+    expect(await page.locator(".home-disc [data-feed-preview]").count()).toBe(2);
+    const previewIds = await page.locator(".home-disc [data-feed-preview]").evaluateAll((els) => els.map((el) => el.getAttribute("data-feed-preview")));
     expect(previewIds).toEqual(["feed-fish", "feed-retrieval"]);
 
     const unreadBefore = await probe((p) => p.feedUnreadCount());
@@ -190,10 +180,10 @@ describe("电脑首页的模块", () => {
     // 首页预览不触发 seenFeed，未读数不变
     expect(await probe((p) => p.feedUnreadCount())).toBe(unreadBefore);
 
-    // 点已完成任务直达任务详情面板，不切会话
+    // 点已完成任务进它的对话，不开详情
     await page.locator(".hs-resume-row", { hasText: "整理季度复盘提纲" }).click();
-    expect(await probe((p) => p.panelTop())).toEqual({ kind: "job", id: "t-idle-report" });
-    expect(await probe((p) => p.sel())).toBeNull();
+    await expect.poll(() => probe((p) => p.sel())).toBe("page");
+    expect(await probe((p) => p.panelTop())).toBeNull();
     expect(await probe((p) => p.gsel())).toBeNull();
 
     // 点开放群话题准确回到该话题
@@ -202,8 +192,8 @@ describe("电脑首页的模块", () => {
 
     // 重进后点单条动态预览：打开动态页并记录定位目标，不发消息、不改未读数
     await fixture("home-idle");
-    await page.waitForSelector('[data-home-idle="feed"] .hs-feed-card');
-    await page.locator('.hs-feed-card[data-feed-preview="feed-fish"]').click();
+    await page.waitForSelector(".home-disc [data-feed-preview]");
+    await page.locator('.home-disc [data-feed-preview="feed-fish"]').click();
     expect(await probe((p) => p.page())).toBe("feed");
     expect(await probe((p) => p.feedFocusId())).toBe("feed-fish");
     expect(await probe((p) => p.feedUnreadCount())).toBe(unreadBefore);
@@ -211,8 +201,8 @@ describe("电脑首页的模块", () => {
 
     // 点「全部」进入动态页且不强加定位目标
     await fixture("home-idle");
-    await page.waitForSelector('[data-home-idle="feed"] .hs-link');
-    await page.locator('[data-home-idle="feed"] .hs-link').click();
+    await page.waitForSelector(".home-disc .hs-link");
+    await page.locator(".home-disc .hs-link").click();
     expect(await probe((p) => p.page())).toBe("feed");
     expect(await probe((p) => p.feedFocusId())).toBeNull();
   }, BROWSER_TEST_TIMEOUT);
@@ -221,24 +211,24 @@ describe("电脑首页的模块", () => {
     for (const mode of ["feed=off", "feed=empty", "feed=error"]) {
       await fixture("home-idle", false, mode);
       await page.waitForTimeout(150);
-      expect(await page.locator('[data-home-idle="feed"]').count()).toBe(0);
+      expect(await page.locator(".home-disc").count()).toBe(0);
       expect(await page.locator('[data-home-idle="resume"] .hs-resume-row').count()).toBe(4);
     }
 
     // 仅有动态、没有历史任务/对话时：展示动态，不误退回「可以这样开始」
     await fixture("home-feed-only");
-    await page.waitForSelector('[data-home-idle="feed"] .hs-feed-card');
+    await page.waitForSelector(".home-disc [data-feed-preview]");
     expect(await page.locator('[data-home-idle="resume"]').count()).toBe(0);
     expect(await page.locator('[data-home-idle="starters"]').count()).toBe(0);
-    expect(await page.locator('[data-home-idle="feed"] .hs-feed-card').count()).toBe(2);
+    expect(await page.locator(".home-disc [data-feed-preview]").count()).toBe(2);
   }, BROWSER_TEST_TIMEOUT);
 
   it("闲时有今天日程和应用：保留右栏模块，编辑与隐藏两块主模块均被尊重", async () => {
     await fixture("home-idle-day");
-    await page.waitForSelector('[data-home-idle="feed"] .hs-feed-card');
+    await page.waitForSelector(".home-disc [data-feed-preview]");
     expect(await probe((p) => p.columns())).toEqual({ main: [], side: ["today", "apps"] });
     expect(await page.locator('.hcol-main [data-home-idle="resume"]').count()).toBe(1);
-    expect(await page.locator('.hcol-main [data-home-idle="feed"]').count()).toBe(1);
+    expect(await page.locator(".home-in > .home-disc").count()).toBe(1);
     expect((await page.locator(".hs-calm-prefix").innerText()).trim()).toBe("暂无待处理");
 
     // 进编辑模式：照常列出 4 个真实模块，不受闲时主区干扰
@@ -261,10 +251,10 @@ describe("电脑首页的模块", () => {
     expect(await page.locator("[data-home-idle]").count()).toBe(0);
 
     await page.locator(".hs-ask .hs-opt").first().click();
-    await page.waitForFunction(() => document.querySelectorAll(".hs-ask").length === 0 && document.querySelectorAll('[data-home-idle="feed"] .hs-feed-card').length === 2);
+    await page.waitForFunction(() => document.querySelectorAll(".hs-ask").length === 0 && document.querySelectorAll(".home-disc [data-feed-preview]").length === 2);
     expect(await probe((p) => p.columns())).toEqual({ main: [], side: ["today", "apps"] });
     expect(await page.locator('[data-home-idle="resume"] .hs-resume-row').count()).toBe(3);
-    expect(await page.locator('[data-home-idle="feed"] .hs-feed-card').count()).toBe(2);
+    expect(await page.locator(".home-disc [data-feed-preview]").count()).toBe(2);
   }, BROWSER_TEST_TIMEOUT);
 
   it("输入框左上角换了助手，这句话就发给那个助手", async () => {

@@ -14,7 +14,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { PiHost } from "../src/pi.ts";
-import { resolveUpkeepSummaryModelRef } from "../src/models.ts";
+import { compactionSummaryOptions } from "../src/models.ts";
 import { compactionLogPath } from "../src/compaction/record.ts";
 import {
   buildCompactionHandoffPrefix,
@@ -565,34 +565,23 @@ describe("Hob 压缩摘要模板、预算、采样与确定性段落（480）", 
 });
 
 describe("整理摘要模型选择与失败回退当前会话模型（A21、A45）", () => {
-  it("resolveUpkeepSummaryModelRef 优先用 upkeep 配置，未配或不可用时退回 undefined（当前会话模型）", () => {
-    const catalog = {
-      current: (ref: string) =>
-        ref === "p/upkeep" || ref === "p/main"
-          ? ({ ref, provider: "p", id: ref.slice(2), name: ref, reasoning: false, thinkingLevels: ["off"], input: ["text"], contextWindow: 64_000, maxTokens: 8_192, cost: { input: 0, output: 0 } })
-          : undefined,
-      all: () => [],
-    };
-    const base = {
-      roster: [{ ref: "p/main", note: "" }, { ref: "p/upkeep", note: "" }],
-      conversation: { ref: "p/main", thinking: "off" as const },
-      work: { ref: "p/main", thinking: "off" as const },
-    };
-
-    expect(resolveUpkeepSummaryModelRef(base, catalog)).toBeUndefined();
-    expect(
-      resolveUpkeepSummaryModelRef({ ...base, background: { upkeep: { ref: "p/upkeep", thinking: "off" } } }, catalog),
-    ).toBe("p/upkeep");
-
-    const warn = vi.fn();
-    expect(
-      resolveUpkeepSummaryModelRef(
-        { ...base, background: { upkeep: { ref: "p/missing", thinking: "off" } } },
-        catalog,
-        { warn },
-      ),
-    ).toBeUndefined();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("整理"));
+  it("没单独选时用任务执行模型和中档思考；单独选了按所选的来；一个都用不了时用当前会话模型", async () => {
+    const info = (id: string, thinkingLevels: string[]) => ({ ref: `p/${id}`, provider: "p", id, name: id, reasoning: thinkingLevels.length > 1, thinkingLevels, input: ["text"], contextWindow: 64_000, maxTokens: 8_192, cost: { input: 0, output: 0 } });
+    const list = [info("work", ["off", "low", "medium", "high"]), info("upkeep", ["off", "high"]), info("plain", ["off"])];
+    const find = (ref: string) => list.find((item) => item.ref === ref);
+    const options = (models: object) => compactionSummaryOptions({
+      settings: { settings: { models: { roster: list.map(({ ref }) => ({ ref, note: "" })), conversation: { ref: "p/plain", thinking: "off" }, work: { ref: "p/work", thinking: "high" }, ...models } as never, general: {} } },
+      models: { find, current: find } as never,
+      pi: { model: async (ref: string) => ({ provider: "p", id: ref.slice(2) }) },
+    });
+    const session = { provider: "p", id: "plain" };
+    const followed = options({});
+    const model = await followed.resolveSummaryModel(session);
+    expect([model.id, followed.summaryThinking(model), followed.summaryThinking(session)]).toEqual(["work", "medium", "off"]);
+    const chosen = options({ background: { upkeep: { ref: "p/upkeep", thinking: "high" } } });
+    const upkeep = await chosen.resolveSummaryModel(session);
+    expect([upkeep.id, chosen.summaryThinking(upkeep)]).toEqual(["upkeep", "high"]);
+    expect(await options({ roster: [], work: { ref: "", thinking: "off" } }).resolveSummaryModel(session)).toBe(session);
   });
 
   it("端到端：单独指定整理模型时优先使用它，整理模型失败时退回会话模型重试一次", async () => {
@@ -602,7 +591,7 @@ describe("整理摘要模型选择与失败回退当前会话模型（A21、A45�
         provider: "hob-faux",
         models: [
           { id: "session-128k", contextWindow: 128_000, maxTokens: 16_384 },
-          { id: "upkeep-64k", contextWindow: 64_000, maxTokens: 4_096 },
+          { id: "upkeep-64k", reasoning: true, contextWindow: 64_000, maxTokens: 4_096 },
         ],
         tokensPerSecond: -1,
       });
@@ -624,14 +613,17 @@ describe("整理摘要模型选择与失败回退当前会话模型（A21、A45�
         tools: [],
         customTools: [],
         resolveSummaryModel: () => upkeepModel,
+        summaryThinking: () => "medium",
         getTimezone: () => "Asia/Shanghai",
       });
 
       const seenCompactModels: string[] = [];
+      const seenThinking: unknown[] = [];
       const origStream = opened.session.agent.streamFunction;
       opened.session.agent.streamFunction = (reqModel, ctx, req) => {
         if (opened.session.isCompacting) {
           seenCompactModels.push(`${reqModel.provider}/${reqModel.id}`);
+          seenThinking.push(req?.reasoning);
         }
         return origStream(reqModel, ctx, req);
       };
@@ -647,6 +639,7 @@ describe("整理摘要模型选择与失败回退当前会话模型（A21、A45�
       faux.setResponses([() => fauxAssistantMessage("## 目标与当前状态\n由整理模型完成摘要")]);
       const first = await opened.session.compact();
       expect(seenCompactModels).toEqual(["hob-faux/upkeep-64k"]);
+      expect(seenThinking).toEqual(["medium"]);
       expect(first.summary.startsWith(noToolsPrefix)).toBe(true);
       expect(first.summary).not.toContain("read_tool_output");
       expect(first.summary).not.toContain("search_history");

@@ -21,12 +21,12 @@ export interface DesktopContainer {
   remove(atOnce: boolean): Promise<string | undefined>;
 }
 
-/** 开桌面要带的：令牌，和这个人用的时区、语言（没带就用部署时定的） */
-export interface DesktopOpening { token: string; timezone?: string; lang?: string }
+/** 开桌面要带的：令牌，这个人用的时区、语言，和要开的桌面镜像版本（没带就用部署时定的） */
+export interface DesktopOpening { token: string; timezone?: string; lang?: string; version?: string }
 
 export interface DesktopRuntime {
   /** 镜像在不在。不在就开始下载，答 false；下载失败抛错 */
-  prepare(): Promise<boolean>;
+  prepare(version?: string): Promise<boolean>;
   start(home: string, opening: DesktopOpening): Promise<DesktopContainer>;
   /** 删掉这个人的桌面数据。里面有桌面里的 root 建的文件，Hob 自己删不了 */
   clear(home: string): Promise<void>;
@@ -94,7 +94,7 @@ export class Desktops {
     await this.checked;
     const { max } = this, { runtime } = this.options;
     if (max <= 0) throw refuse(DESKTOP_REFUSED.none);
-    if (!(await runtime.prepare())) throw refuse(DESKTOP_REFUSED.preparing);
+    if (!(await runtime.prepare(opening.version))) throw refuse(DESKTOP_REFUSED.preparing);
     // 先来的先得：排在前面的已经占满，就看有没有闲着的能让
     const beyond = () => [...this.items.values()].indexOf(item) >= max;
     if (beyond()) await this.yieldOne();

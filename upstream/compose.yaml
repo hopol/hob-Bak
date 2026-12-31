@@ -2,7 +2,7 @@
 # 首次启动前在同目录 .env 里写 HOB_PASSWORD=...；密码会以哈希存进数据卷，之后不再需要这个变量。
 services:
   hob:
-    image: ghcr.io/ffattiger/hob:latest
+    image: ghcr.io/hob-bot/hob:latest
     build: .
     restart: unless-stopped
     environment:
@@ -36,7 +36,7 @@ services:
 
   desktop:
     profiles: [desktop]
-    image: ghcr.io/ffattiger/hob-desktop:latest
+    image: ghcr.io/hob-bot/hob-desktop:latest
     build: ./desktop
     restart: unless-stopped
     shm_size: 1gb
@@ -46,6 +46,7 @@ services:
       # TZ 是 IANA 名（默认 UTC），DESKTOP_LANG 是 BCP 47 标签（默认 zh-CN）。分辨率另用 DESKTOP_RESOLUTION（默认 1280x800）。
       TZ: ${TZ:-UTC}
       DESKTOP_LANG: ${DESKTOP_LANG:-zh-CN}
+      DESKTOP_RESOLUTION: ${DESKTOP_RESOLUTION:-1280x800}
       # 完全开放云电脑模式：容器内默认 uid 1000（hob）+ 免密 sudo，安全边界由 Docker 容器与宿主机隔离承担；
       # 请勿加 --privileged 或挂载宿主机敏感目录。设为 0 可关闭免密 sudo 并在降权时加 --no-new-privs：
       # DESKTOP_ALLOW_SUDO: 1
@@ -54,6 +55,17 @@ services:
     volumes:
       - hob-desktop-data:/data
       - hob-shared:/shared
+    # 可选：宿主机有 Intel/AMD 显卡时把它接进来，浏览器会自动改用硬件渲染（没有显卡不用管）。
+    # devices:
+    #   - "/dev/dri:/dev/dri"
+    #
+    # 可选：启用容器内 Chrome 原生内核沙箱（避免降级 --no-sandbox）：
+    # 需宿主机内核允许 unprivileged user namespaces（sysctl kernel.unprivileged_userns_clone），
+    # Ubuntu 24.04+ 还需注意 kernel.apparmor_restrict_unprivileged_userns（建议安装专用 AppArmor profile）；
+    # 同时挂载仅放行 clone/unshare/setns 等必需调用的最小自定义 seccomp 策略文件。
+    # 验证方式：容器内 ps -ef | grep chrome 确认命令行不含 --no-sandbox。切勿使用 --privileged 或 seccomp=unconfined。
+    # security_opt:
+    #   - seccomp=/path/to/chrome-seccomp.json
 
 volumes:
   hob-data:

@@ -19,9 +19,10 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  open() {
+  open(sync: object = { replayed: false }) {
     this.readyState = FakeWebSocket.OPEN;
     this.onopen?.();
+    this.receive(JSON.stringify({ type: "synced", epoch: "e1", seq: 7, ...sync }));
   }
 
   receive(data: unknown) {
@@ -136,7 +137,7 @@ describe("全局实时连接（WebSocket 优先，不支持时退回 SSE）", ()
     );
 
     expect(FakeWebSocket.instances).toHaveLength(1);
-    expect(FakeWebSocket.instances[0].url).toBe("ws://192.168.100.50:30148/api/events/ws?clientId=tab-1");
+    expect(FakeWebSocket.instances[0].url).toBe("ws://192.168.100.50:30148/api/events/ws?clientId=tab-1&since=");
 
     FakeWebSocket.instances[0].open();
     FakeWebSocket.instances[0].receive(JSON.stringify({ type: "desktop-control", screen: "a-fjl7", taken: true }));
@@ -167,6 +168,44 @@ describe("全局实时连接（WebSocket 优先，不支持时退回 SSE）", ()
     expect(FakeWebSocket.instances).toHaveLength(3);
     // 连上过 WebSocket 就一直用它重连，不退回 SSE
     expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  it("断线重连时带上收到哪里了：漏掉的先补上再算接上，补不了才要求重新拉", async () => {
+    vi.useFakeTimers();
+    const seen: string[] = [];
+    const stop = apiMod.realApi.events(
+      {
+        onEvent: (ev) => seen.push(ev.type),
+        onOpen: () => seen.push("open"),
+        onReconnect: (missed) => seen.push(missed ? `caught up ${missed.jobs}` : "reload"),
+        onDown: () => seen.push("down"),
+      },
+      "tab-1",
+      "e1.5",
+    );
+    const last = () => FakeWebSocket.instances.at(-1)!;
+    const reconnect = async (sync?: object) => {
+      last().drop();
+      await vi.advanceTimersByTimeAsync(1000);
+      last().open(sync);
+    };
+    expect(last().url).toContain("&since=e1.5");
+    // 拉完快照到连上之间漏掉的也补
+    last().open({ replayed: true, events: [{ type: "rules" }] });
+    last().receive(JSON.stringify({ type: "stars", seq: 9 }));
+    expect(seen.splice(0)).toEqual(["rules", "open", "stars"]);
+
+    await reconnect({ seq: 12, replayed: true, events: [{ type: "knowledge" }, { type: "webhooks" }], jobs: ["t-1"] });
+    expect(last().url).toContain("&since=e1.9");
+    expect(seen.splice(0)).toEqual(["down", "knowledge", "webhooks", "caught up t-1"]);
+
+    // 服务重启过
+    await reconnect({ epoch: "e2", seq: 3 });
+    expect(last().url).toContain("&since=e1.12");
+    expect(seen.splice(0)).toEqual(["down", "reload"]);
+    await reconnect({ epoch: "e2", seq: 3, replayed: true, events: [] });
+    expect(last().url).toContain("&since=e2.3");
+    stop();
   });
 
   it("反代不转发 WebSocket 升级时退回一条 SSE，事件照常送达", async () => {

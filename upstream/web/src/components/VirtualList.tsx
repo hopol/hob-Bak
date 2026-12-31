@@ -22,6 +22,11 @@ export interface VirtualViewportProps {
 const OVERSCAN_PX = 900;
 const HYSTERESIS_PX = 350;
 const INITIAL_PX = 2400;
+/** 这么久没有滚动就算停下了 */
+const REST_MS = 120;
+
+/** 每个滚动容器顶部留白少留了多少（滚动途中的差值先记在这里，停下来再归位）；算「离顶还有多远」时要加上。 */
+export const heldAbove = new WeakMap<HTMLElement, number>();
 
 function computeOffsets(rows: readonly VirtualRow[], heights: Map<string, number>): Float64Array {
   const tops = new Float64Array(rows.length + 1);
@@ -72,6 +77,23 @@ function findPrependShift(rows: readonly VirtualRow[], prevFirstKey: string | un
 function getListStart(scrollEl: HTMLElement, topSpacer: HTMLElement | null): number {
   if (!topSpacer) return 0;
   return scrollEl.scrollTop + (topSpacer.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top);
+}
+
+interface Anchor {
+  id: string;
+  /** 在滚动内容里的位置（不是屏幕位置），这样中间又滚了一段也不影响比较 */
+  at: number;
+}
+
+const contentTop = (el: HTMLElement, node: HTMLElement) => node.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+
+/** 屏幕上最靠上的那条消息，它上面的内容怎么变，它都该待在原地。 */
+function findAnchor(el: HTMLElement): Anchor | null {
+  const top = el.getBoundingClientRect().top;
+  for (const node of el.querySelectorAll<HTMLElement>("[data-item-id]")) {
+    if (node.getBoundingClientRect().bottom > top) return { id: node.dataset.itemId!, at: contentTop(el, node) };
+  }
+  return null;
 }
 
 function clampRangeForView(rows: readonly VirtualRow[], tops: Float64Array, viewTop: number, viewBottom: number): { start: number; end: number } {
@@ -131,8 +153,11 @@ function VirtualizedBody({
     firstKey?: string;
     firstItemId?: string;
     appliedTargetNonce: number;
-    colWidth: number;
-  }>({ resetKey: "", len: 0, appliedTargetNonce: -1, colWidth: 0 });
+  }>({ resetKey: "", len: 0, appliedTargetNonce: -1 });
+  const anchorRef = useRef<Anchor | null>(null);
+  /** 顶部留白比算出来的多多少 */
+  const slackRef = useRef(0);
+  const movingRef = useRef(false);
 
   const tops = computeOffsets(rows, heightsRef.current);
   const targetIdx = findTargetIndex(rows, scrollTarget, targetKey);
@@ -144,7 +169,6 @@ function VirtualizedBody({
   const prev = metaRef.current;
   let curStart = Math.max(0, Math.min(range.start, rows.length));
   let curEnd = Math.max(curStart, Math.min(range.end, rows.length));
-  let prependShift = 0;
   let nextAppliedTargetNonce = prev.appliedTargetNonce;
 
   if (prev.resetKey !== resetKey) {
@@ -160,7 +184,7 @@ function VirtualizedBody({
     curEnd = next.end;
     nextAppliedTargetNonce = scrollTarget.nonce;
   } else {
-    prependShift = findPrependShift(rows, prev.firstKey, prev.firstItemId);
+    const prependShift = findPrependShift(rows, prev.firstKey, prev.firstItemId);
     if (prependShift > 0) {
       curStart = Math.max(0, curStart + prependShift - (curStart === 0 ? 12 : 0));
       curEnd = Math.min(rows.length, Math.max(curEnd + prependShift, curStart + 1));
@@ -170,11 +194,13 @@ function VirtualizedBody({
   }
 
   // 让 ResizeObserver / scroll 回调永远拿到最新的 rows 与区间
-  const latestRef = useRef({ rows, curStart, curEnd });
-  latestRef.current = { rows, curStart, curEnd };
-
   const activeTops = prev.resetKey !== resetKey ? computeOffsets(rows, heightsRef.current) : tops;
   const topPad = activeTops[curStart] ?? 0;
+  const latestRef = useRef({ rows, curStart, curEnd, topPad });
+  latestRef.current = { rows, curStart, curEnd, topPad };
+  // 换了会话、跳到某条消息时位置由别处定，旧锚点和记着的差值作废
+  const moved = prev.resetKey !== resetKey || prev.appliedTargetNonce !== nextAppliedTargetNonce;
+  const topHeight = curStart === 0 || moved ? topPad : Math.max(0, topPad + slackRef.current);
   const bottomPad = Math.max(0, (activeTops[rows.length] ?? 0) - (activeTops[curEnd] ?? 0));
 
   const syncRangeFromScroll = () => {
@@ -184,7 +210,7 @@ function VirtualizedBody({
     if (!el || !n) return;
     const curTops = computeOffsets(curRows, heightsRef.current);
     const listStart = getListStart(el, topSpacerRef.current);
-    const viewTop = el.scrollTop - listStart;
+    const viewTop = el.scrollTop - listStart - slackRef.current;
     const viewBottom = viewTop + el.clientHeight;
     const needTop = s > 0 && curTops[s]! > viewTop - (OVERSCAN_PX - HYSTERESIS_PX);
     const needBottom = e < n && curTops[e]! < viewBottom + (OVERSCAN_PX - HYSTERESIS_PX);
@@ -200,79 +226,86 @@ function VirtualizedBody({
   const observerRef = useRef<ResizeObserver | null>(null);
   const observedRef = useRef<Set<HTMLDivElement>>(new Set());
 
+  // 上面的内容变高变矮（新挂上的消息量出真实高度、图片晚到、前面插进一页、栏宽变了），把滚动位置让回去，正在看的那条不动。
+  // 贴底时不管，由 Chat 的 useStickToBottom 跟到底。
+  // 滚动途中不碰滚动位置，iPhone 上一碰惯性就断：差值先从顶部留白里扣，留白不够或者停下来了才真的让位。
+  const setTopPad = (height: number) => {
+    if (topSpacerRef.current) topSpacerRef.current.style.height = `${height}px`;
+    slackRef.current = height - latestRef.current.topPad;
+    if (scrollRef.current) heldAbove.set(scrollRef.current, -slackRef.current);
+  };
+  const holdRef = useRef(() => {});
+  holdRef.current = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const anchor = anchorRef.current;
+    if (anchor && !pinnedRef?.current) {
+      const node = el.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(anchor.id)}"]`);
+      const shift = node ? contentTop(el, node) - anchor.at : 0;
+      if (Math.abs(shift) >= 0.5) {
+        const pad = latestRef.current.topPad + slackRef.current;
+        if (movingRef.current && latestRef.current.curStart > 0 && pad >= shift) setTopPad(pad - shift);
+        else {
+          el.scrollTop += shift;
+          if (expectRef) expectRef.current = el.scrollTop;
+        }
+      }
+    }
+    anchorRef.current = findAnchor(el);
+  };
+
+  const restRef = useRef(() => {});
+  restRef.current = () => {
+    movingRef.current = false;
+    const el = scrollRef.current;
+    const slack = slackRef.current;
+    if (!el || !slack) return;
+    setTopPad(latestRef.current.topPad);
+    el.scrollTop -= slack;
+    if (expectRef) expectRef.current = el.scrollTop;
+    anchorRef.current = findAnchor(el);
+  };
+
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const colEl = topSpacerRef.current?.parentElement ?? null;
-    const pendingNodes = new Set<HTMLDivElement>();
-    let rafId = 0;
-
-    const flushResize = () => {
-      rafId = 0;
-      const { rows: curRows, curStart: s, curEnd: e } = latestRef.current;
-      const curEl = scrollRef.current;
-      if (!curEl || !curRows.length) {
-        pendingNodes.clear();
-        return;
-      }
-      let colResized = false;
-      if (colEl) {
-        const w = colEl.clientWidth;
-        if (w > 0) {
-          if (metaRef.current.colWidth > 0 && Math.abs(w - metaRef.current.colWidth) > 2) {
-            heightsRef.current.clear();
-            colResized = true;
-          }
-          metaRef.current.colWidth = w;
-        }
-      }
-      const indexByKey = new Map<string, number>();
-      for (let i = s; i < e && i < curRows.length; i++) indexByKey.set(curRows[i]!.key, i);
-      const topsBefore = computeOffsets(curRows, heightsRef.current);
-      const listStart = getListStart(curEl, topSpacerRef.current);
-      const viewTop = curEl.scrollTop - listStart;
-      let aboveDelta = 0;
-      let anyChanged = colResized;
-      for (const node of pendingNodes) {
-        const key = node.dataset.vkey;
-        if (!key) continue;
-        const idx = indexByKey.get(key);
-        if (idx === undefined) continue;
-        const newH = node.getBoundingClientRect().height;
-        if (newH <= 0) continue;
-        const oldH = heightsRef.current.get(key) ?? curRows[idx]!.estHeight;
-        const delta = newH - oldH;
-        if (Math.abs(delta) < 0.5) continue;
-        anyChanged = true;
-        if (!colResized && !pinnedRef?.current && topsBefore[idx]! + oldH <= viewTop + 8) {
-          aboveDelta += delta;
-        }
-        heightsRef.current.set(key, newH);
-      }
-      pendingNodes.clear();
-      if (!anyChanged) return;
-      if (aboveDelta !== 0 && !pinnedRef?.current) {
-        curEl.scrollTop += aboveDelta;
-        if (expectRef) expectRef.current = curEl.scrollTop;
-      }
-      syncRef.current();
-    };
-
+    // 回调在排版之后、绘制之前跑，在这里让位画面上看不到跳
     const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) pendingNodes.add(entry.target as HTMLDivElement);
-      if (!rafId) rafId = window.requestAnimationFrame(flushResize);
+      for (const { target } of entries) {
+        const key = (target as HTMLElement).dataset.vkey;
+        const height = target.getBoundingClientRect().height;
+        if (key && height > 0) heightsRef.current.set(key, height);
+      }
+      holdRef.current();
+      syncRef.current();
     });
     observerRef.current = ro;
     for (const node of rowNodesRef.current.values()) {
       ro.observe(node);
       observedRef.current.add(node);
     }
-    const onScroll = () => syncRef.current();
+    let touching = false;
+    let timer = 0;
+    const waitForRest = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => { if (!touching) restRef.current(); }, REST_MS);
+    };
+    const onScroll = () => {
+      movingRef.current = true;
+      anchorRef.current = findAnchor(el);
+      syncRef.current();
+      waitForRest();
+    };
+    const onTouch = (event: TouchEvent) => {
+      touching = event.touches.length > 0;
+      if (!touching) waitForRest();
+    };
     el.addEventListener("scroll", onScroll, { passive: true });
+    for (const type of ["touchstart", "touchend", "touchcancel"] as const) el.addEventListener(type, onTouch, { passive: true });
     return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      pendingNodes.clear();
+      window.clearTimeout(timer);
       el.removeEventListener("scroll", onScroll);
+      for (const type of ["touchstart", "touchend", "touchcancel"] as const) el.removeEventListener(type, onTouch);
       ro.disconnect();
       observedRef.current.clear();
       observerRef.current = null;
@@ -280,7 +313,10 @@ function VirtualizedBody({
   }, [scrollRef, expectRef, pinnedRef]);
 
   useLayoutEffect(() => {
-    const el = scrollRef.current;
+    // 留白先对上再量别的：总高度一旦短一截，浏览器会把滚动位置压回去
+    if (moved) anchorRef.current = null;
+    setTopPad(topHeight);
+
     // 测量当前挂在 DOM 上的每行真实高度，供后续滚动/翻页计算精确使用
     const activeNodes = new Set<HTMLDivElement>();
     for (let i = curStart; i < curEnd && i < rows.length; i++) {
@@ -306,17 +342,8 @@ function VirtualizedBody({
         }
       }
     }
-    const colEl = topSpacerRef.current?.parentElement;
-    if (colEl) metaRef.current.colWidth = colEl.clientWidth;
 
-    if (el && prependShift > 0) {
-      const measuredTops = computeOffsets(rows, heightsRef.current);
-      const added = measuredTops[prependShift] ?? 0;
-      if (added > 0) {
-        el.scrollTop += added;
-        if (expectRef) expectRef.current = el.scrollTop;
-      }
-    }
+    holdRef.current();
 
     // 清理已经不在当前会话里的缓存，防止长期切换对话无限增长
     if (heightsRef.current.size > rows.length + 120) {
@@ -330,7 +357,6 @@ function VirtualizedBody({
       firstKey: rows[0]?.key,
       firstItemId: rows[0]?.itemIds[0],
       appliedTargetNonce: nextAppliedTargetNonce,
-      colWidth: colEl?.clientWidth ?? metaRef.current.colWidth,
     };
 
     if (range.start !== curStart || range.end !== curEnd) {
@@ -358,7 +384,7 @@ function VirtualizedBody({
 
   return (
     <>
-      <div ref={topSpacerRef} className="vspacer" aria-hidden="true" style={{ height: topPad }} />
+      <div ref={topSpacerRef} className="vspacer" aria-hidden="true" style={{ height: topHeight }} />
       {visible}
       <div ref={bottomSpacerRef} className="vspacer" aria-hidden="true" style={{ height: bottomPad }} />
     </>

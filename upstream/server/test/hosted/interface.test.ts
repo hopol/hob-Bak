@@ -95,7 +95,7 @@ it("relay 包住一次请求：原样问主人那边，它抛的话和放进 err
     expect(await call()).toMatchObject({ provider: SHARED_PROVIDER, errorMessage: "这次先停在这里。" });
     mode = "pass";
     faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Acme Relay: not for org-31415" })]);
-    expect((await call()).errorMessage).toContain("共用模型出错");
+    expect((await call()).errorMessage).toContain("模型暂不可用");
     expect(raw).toContain("org-31415");
     expect(logged.mock.calls.join(" ")).not.toContain("org-31415");
   } finally { delete fake.sharing.relay; logged.mockRestore(); }

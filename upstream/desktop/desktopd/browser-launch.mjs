@@ -38,13 +38,29 @@ export function hasHardwareGpu({
 }
 
 /**
- * Return minimal GPU/WebGL flags for Chrome/Chromium:
- * - Hardware GPU present: pass no software-rendering overrides.
- * - Software-only container: enable SwiftShader fallback without forcing Mesa/X.org llvmpipe
- *   or --ignore-gpu-blocklist.
+ * Return GPU/WebGL flags for Chrome/Chromium. Xtigervnc has no DRI, so Chrome never finds a driver by itself:
+ * - Hardware GPU present: reach it through Vulkan.
+ * - Software-only container: Mesa llvmpipe, the renderer an ordinary Linux desktop without a GPU uses.
+ *   SwiftShader stays as the fallback only: it is slower, and sites such as Cloudflare keep asking a person
+ *   to verify again and again when they see it. Pages are composited on the CPU: doing that through llvmpipe
+ *   gains nothing, and under gVisor it loses the WebGL context right after a page creates one.
  */
 export function gpuLaunchArgs({ hasGpu = false } = {}) {
-  return hasGpu ? [] : ["--enable-unsafe-swiftshader"];
+  return hasGpu
+    ? ["--use-angle=vulkan", "--ignore-gpu-blocklist"]
+    : ["--use-angle=gl-egl", "--ignore-gpu-blocklist", "--disable-gpu-compositing", "--enable-unsafe-swiftshader"];
+}
+
+/**
+ * Return Blink media-feature overrides so Xtigervnc reports a normal desktop pointer/hover
+ * device instead of pointer: none / hover: none.
+ * Chromium evaluates --blink-settings with last-wins semantics; keep exactly one
+ * --blink-settings= argument across the entire Chromium command line.
+ */
+export function pointerLaunchArgs() {
+  return [
+    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+  ];
 }
 
 /**

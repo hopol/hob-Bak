@@ -79,6 +79,19 @@ describe("plugin sources", () => {
     expect(sources.catalog()).toHaveLength(3);
   });
 
+  it("读 `more` 里旧版本用不了的插件，同一个以它为准；要的能力这一版没有的说要更新，社区投稿带上提供者", async () => {
+    const plugin = (name: string, version: string, hob = {}) => JSON.stringify({ name, version, extensions: { "com.hob.plugins": hob } }), files: Record<string, string> = {
+      "/index.json": JSON.stringify({ name: "示例源", plugins: [{ id: "one", path: "one" }, { id: "two", path: "old-two" }], more: [{ id: "two", path: "two" }, { id: "three", path: "three", community: { publisher: "example", verified: true, contact: "https://example.com", other: 1 } }] }),
+    };
+    for (const [path, manifest] of Object.entries({ one: plugin("one", "1.0.0"), "old-two": plugin("two", "1.0.0"), two: plugin("two", "2.0.0", { requires: ["client-metadata"] }), three: plugin("three", "1.0.0", { requires: ["client-metadata", "later"] }) })) {
+      files[`/${path}/plugin.json`] = manifest; files[`/${path}/mcp.json`] = JSON.stringify({ mcpServers: {} });
+    }
+    const sources = new PluginSources(temp(), undefined, "file:///missing");
+    await sources.add(`${await http(files)}/index.json`);
+    expect(sources.catalog().map(({ id, version, error }) => [id, version, error])).toEqual([["one", "1.0.0", undefined], ["two", "2.0.0", undefined], ["three", "", "需要更新 Hob 后才能使用"]]);
+    expect(sources.catalog()[2]!.community).toEqual({ publisher: "example", verified: true, contact: "https://example.com" });
+  });
+
   it("rejects traversal, oversized files and git symbolic links without replacing the previous snapshot", async () => {
     const repo = repository(), home = temp();
     const sources = new PluginSources(home, undefined, pathToFileURL(repo).href);

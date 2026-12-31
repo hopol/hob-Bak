@@ -79,6 +79,24 @@ export function registerChannelRoutes(app: Hono, { channels }: HobRuntime): void
       headers: { ...(type ? { "content-type": type } : {}), "content-security-policy": "sandbox; default-src 'none'", "x-content-type-options": "nosniff" },
     });
   };
+  // 平台来下载 Hob 要发的那一个文件（temp-files.ts）：不看登录，编号猜不出来，过期就没有
+  const noStore = { "cache-control": "no-store" };
+  app.get(`${CHANNEL_HOOK_PATH}:id/_file/:token`, (c) => {
+    const file = channels.tempFiles.get(c.req.param("id")!, c.req.param("token")!);
+    if (!file) return new Response(null, { status: 404, headers: noStore });
+    const mime = /^image\/(png|jpeg|webp|gif)$/.test(file.mime) ? file.mime : "application/octet-stream";
+    return new Response(file.data as Uint8Array<ArrayBuffer>, {
+      status: 200,
+      headers: {
+        "content-type": mime,
+        "content-security-policy": "sandbox; default-src 'none'",
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, no-store",
+      },
+    });
+  });
+  app.all(`${CHANNEL_HOOK_PATH}:id/_file/*`, () => new Response(null, { status: 404, headers: noStore }));
+
   app.all(`${CHANNEL_HOOK_PATH}:id/*`, limit, hook);
   app.all(`${CHANNEL_HOOK_PATH}:id`, limit, hook);
 }

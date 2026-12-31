@@ -175,12 +175,15 @@ describe("空、加载、出错三种状态（浏览器集成）", () => {
     await page.unroute(pattern);
   }, TIMEOUT);
 
-  it("右栏技能：接口慢 1 秒显示骨架不闪空状态；500 显示错误和重试并可恢复", async () => {
+  it("右栏技能：接口慢时显示骨架不闪空状态；500 显示错误和重试并可恢复", async () => {
     let mode: "slow" | "error" | "ok" = "slow";
+    // 看到骨架以后才放行：定时放行的话，机器慢一点就错过这个画面
+    let release = () => {};
+    const seen = new Promise<void>((done) => { release = done; });
     const pattern = "**/api/assistants/hob/skills";
     await page.route(pattern, async (route) => {
       if (mode === "slow") {
-        await new Promise((r) => setTimeout(r, 1000));
+        await seen;
         await route.continue();
       } else if (mode === "error") {
         await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "模拟技能失败" }) });
@@ -195,6 +198,7 @@ describe("空、加载、出错三种状态（浏览器集成）", () => {
     await page.locator(".panel button", { hasText: "技能" }).click({ force: true });
     await page.waitForSelector(".sidebar-page-skills .hob-sk-list", { timeout: 5000 });
     expect(await page.locator(".sidebar-page-skills .hob-empty-state").count()).toBe(0);
+    release();
     await page.waitForSelector(".sidebar-page-skills .hob-empty-state", { timeout: 5000 });
     expect(await page.locator(".sidebar-page-skills .hob-empty-state").innerText()).toContain("暂无技能");
 

@@ -77,6 +77,7 @@ describe("市场页应用所需配置展示", () => {
 describe("应用运行页右侧环境变量与更新补填", () => {
   it("健康市场应用默认收起、展开后支持声明与敏感配置保留/清空校验、保存并重启刷新 iframe", async () => {
     await visit("/?mock=1&lang=zh-CN&scene=app-env-demo#/apps/uptime-watch", 1440, 900);
+    await page.locator(".app-open-detail").click();
     await page.waitForSelector(".app-env-card");
 
     // 默认收起
@@ -128,10 +129,10 @@ describe("应用运行页右侧环境变量与更新补填", () => {
 
   it("缺必填应用在列表显示待配置、打开自动展开、点启动拦截标红、填齐保存后可启动", async () => {
     await visit("/?mock=1&lang=zh-CN&scene=app-env-demo#/apps", 1440, 900);
-    await page.waitForSelector(".apps-list .app-row");
+    await page.waitForSelector(".apps-nav-row");
 
-    const missingRow = page.locator(".apps-list .app-row", { hasText: "告警中继" });
-    expect(await missingRow.locator(".app-need-config").textContent()).toBe("待配置");
+    const missingRow = page.locator(".apps-nav-row", { hasText: "告警中继" });
+    expect(await missingRow.locator(".app-need").textContent()).toBe("待配置");
 
     await missingRow.click();
     await page.waitForSelector(".app-env-card");
@@ -140,7 +141,7 @@ describe("应用运行页右侧环境变量与更新补填", () => {
     expect(await toggle.getAttribute("aria-expanded")).toBe("true");
     expect(await toggle.textContent()).toContain("缺 2 项必填");
 
-    // 点顶栏「启动」触发拦截并标红缺项
+    // 点「启动」触发拦截并标红缺项
     await page.locator(".app-open-ctl", { hasText: "启动" }).click();
     expect(await page.locator(".app-env-field-err", { hasText: "此项为必填" }).count()).toBe(2);
 
@@ -155,12 +156,14 @@ describe("应用运行页右侧环境变量与更新补填", () => {
     await page.waitForFunction(() => !document.querySelector(".app-env-count-missing"));
 
     await page.locator(".app-open-ctl", { hasText: "启动" }).click();
-    await page.waitForFunction(() => document.querySelector(".app-open-ctl")?.textContent?.includes("重启"));
+    // 能跑了就直接打开给人用
+    await page.waitForSelector(".app-body.use iframe");
   });
 
   it("本地无 app.json 应用仅显示自定义环境变量并拦截禁止键，更新弹窗支持补填新必填项，手机 390px 无横向溢出", async () => {
     // 本地自制应用 daka
     await visit("/?mock=1&lang=zh-CN&scene=app-env-demo#/apps/daka", 390, 844);
+    await page.locator(".app-open-detail").click();
     await page.waitForSelector(".app-env-card");
     await page.locator(".app-env-disclosure > .disclosure-row").click();
     await page.waitForSelector(".app-cenv-add");
@@ -180,6 +183,7 @@ describe("应用运行页右侧环境变量与更新补填", () => {
 
     // 更新新增必填项弹窗（metric-sync）
     await visit("/?mock=1&lang=zh-CN&scene=app-env-demo#/apps/metric-sync", 1440, 900);
+    await page.locator(".app-open-detail").click();
     await page.waitForSelector(".app-update-card");
     expect(await page.locator(".app-update-missing").textContent()).toContain("SIGNING_SECRET");
     expect(await page.locator(".app-update-missing").textContent()).toContain("REGION");

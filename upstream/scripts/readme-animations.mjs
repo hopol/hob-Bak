@@ -1,8 +1,6 @@
 // Run after `npm run build`: serves dist/web, opens the browser-only demo scenes (?mock=1)
 // and records one flow per scene as timed screenshots; ffmpeg turns them into animated WebP
-// files for the README. The mouse pointer and the click ripple are injected here only, and
-// the cloud-desktop scene swaps the mock screenshot for a page rendered by this script, so
-// the "browser" on screen moves and takes the typed text.
+// files for the README. The mouse pointer and the click ripple are injected here only.
 //
 // Every clip is the whole Hob window (1440 × 900), laid on the light stage from readme-stage.mjs:
 // gradient background, 4% margin, rounded corners and a soft shadow. Frames are captured at
@@ -23,7 +21,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { marked } from "marked";
 import { tmpdir } from "node:os";
 import { extname, join, relative, resolve, sep } from "node:path";
-import { renderStage, windowBox } from "./readme-stage.mjs";
+import { MORNING, renderStage, windowBox } from "./readme-stage.mjs";
 
 const chrome = process.env.CHROME_PATH;
 if (!chrome) throw new Error("Set CHROME_PATH to the Chrome or Chromium executable.");
@@ -54,34 +52,28 @@ const LADDER = [
 /** 每段动图：等什么出现、怎么演。四段都录整个窗口。 */
 const SCENES = {
   assistant: {
-    scene: "readme-assistant",
+    scene: "readme-site-live",
     ready: async (page) => { await page.locator("textarea").first().waitFor(); },
     play: assistant,
   },
   cards: {
-    scene: "readme-interactive-cards",
-    alt: { zh: "在对话里的提问卡上点选、填空、提交，助手接着回复", en: "Answering a question card in the chat: choose, fill in, submit, and the assistant replies" },
-    ready: async (page, lang) => { await page.getByText(lang === "en" ? "A few details before the weekend release" : "周末上线前，定一下这几项", { exact: true }).first().waitFor(); },
+    scene: "readme-site-cards",
+    ready: async (page, lang) => { await page.getByText(label(lang, "订位前确认三项", "Three things before I book"), { exact: true }).first().waitFor(); },
     play: cards,
   },
   apps: {
     scene: "readme-apps",
-    alt: { zh: "对话里的应用卡，打开应用页看访问数据，把「谁能打开」换成凭密钥并复制链接", en: "The app card in the chat, then the app page with its visit data, switching who can open it to the access key and copying the link" },
     ready: async (page, lang) => { await page.getByText(lang === "en" ? "Daily check-in" : "每日打卡", { exact: true }).first().waitFor(); },
     play: apps,
   },
   desktop: {
-    scene: "readme-desktop",
+    scene: "readme-site-desktop",
     query: "&desktop=ready",
-    alt: { zh: "右栏里助手的浏览器在动，点「接管」右栏原地展开、吃掉对话列的一半，在页面上点一下、输入几个字，再点「交还」", en: "The assistant's browser moves in the side panel; Take over expands the panel in place over half the chat, the user clicks and types on the page, then hands it back" },
     ready: async (page) => { await page.locator(".now-screen .desktop-shot").waitFor(); },
     prepare: desktopPrepare,
     play: desktop,
   },
 };
-
-/** 云桌面场景在录制开始前要做的事：换上脚本渲染的页面，盖住抓取区里不属于右栏的那一条。 */
-const deskState = {};
 
 const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2", ".woff": "font/woff" };
 
@@ -180,46 +172,46 @@ function actions(page) {
   return { pointer, wait, click, type };
 }
 
-/** 主助手：用户一句话交给它 → 回一句并出任务卡 → 右栏实时过程在滚动 → 做完结果回到对话。推进在 mock 的 sendMessage 里。 */
+/** 主助手：用户一句话交给它 → 回一句并出任务卡 → 右栏实时过程在滚动 → 结果和要确认的问题回到对话 → 点「发送」。推进在 mock 的 sendMessage 里。 */
 async function assistant({ page, lang }) {
   const { click, wait, type } = actions(page);
   const composer = page.locator("textarea").first();
   await wait(400);
   await click(composer);
   await wait(150);
-  await type(label(lang, "帮我核对这周的报销单，汇总成一张表。", "Check this week's receipts and make one table."), lang === "en" ? 15 : 40);
+  await type(label(lang, "三家摄影师的报价都在邮箱里，帮我比较一下，选一家。", "Three photography quotes are in my inbox. Compare them and pick one."), lang === "en" ? 15 : 40);
   await wait(200);
   await page.keyboard.press("Enter");
-  // mock: 0.7s 回复和任务卡，之后每 0.52s 一行过程（6 行），做完 0.6s 后结果回来；留够读结果的时间再循环
-  await wait(7400);
+  const send = page.getByRole("button", { name: label(lang, "发送", "Send"), exact: true }).last();
+  await page.getByText(label(lang, "回信草稿已写好，你同意后才会发送。", "The reply is drafted. It goes out only after you approve.")).first().waitFor();
+  await wait(1800);
+  await click(send);
+  await wait(3000);
 }
 
-/** 对话里的卡片：点选、填空打字、提交，助手接着回复（票 334 的那段）。 */
+/** 对话里的卡片：点选、填空打字、提交，助手接着回复。 */
 async function cards({ page, lang }) {
   const { click, wait } = actions(page);
-  const optionB = page.getByRole("button", { name: label(lang, "直接全量切换", "Switch all traffic at once") });
-  const optionA = page.getByRole("button", { name: label(lang, "先灰度 10%，观察半小时再全量", "Canary 10% for 30 min, then full rollout") });
-  const title = page.getByPlaceholder(label(lang, "例如：v2.1 首页改版上线", "e.g. v2.1 homepage refresh"));
-  const date = page.locator(".hc-date");
-  const submit = page.getByRole("button", { name: label(lang, "提交", "Submit") });
-  await wait(500);
+  const optionB = page.getByRole("radio", { name: label(lang, "云麓小馆，菜式更多", "The Garden Room: bigger menu") });
+  const optionA = page.getByRole("radio", { name: label(lang, "南巷家常菜，近，有包间", "Oak & Olive: close by, private room") });
+  await wait(900);
   // A 本来就预选，点 B 再点回 A，才看得出选择在动
   await click(optionB);
   await wait(400);
   await click(optionA);
   await wait(350);
-  await click(title);
+  await click(page.getByPlaceholder(label(lang, "例如：两位吃素", "e.g. two vegetarians")));
   await wait(150);
-  await page.keyboard.type(label(lang, "v2.1 首页改版上线", "v2.1 homepage refresh"), { delay: 42 });
+  await page.keyboard.type(label(lang, "两位吃素，靠窗更好", "Two vegetarians, near a window if possible"), { delay: lang === "en" ? 28 : 60 });
   await wait(250);
-  await click(date);
+  await click(page.locator(".hc-date"));
   await wait(200);
   await page.keyboard.press("Escape");
   await wait(150);
-  await page.keyboard.type("11252026", { delay: 70 });
+  await page.keyboard.type("01152027", { delay: 70 });
   await wait(250);
-  await click(submit);
-  await wait(2300);
+  await click(page.getByRole("button", { name: label(lang, "提交", "Submit") }));
+  await wait(2600);
 }
 
 /** 应用：点对话里的应用卡打开应用页，看到访问数据，「谁能打开」切到凭密钥，复制带密钥的链接。 */
@@ -234,132 +226,40 @@ async function apps({ page, lang }) {
   await wait(2600);
 }
 
-/**
- * 云桌面：mock 里屏幕是一张静态截图，这里换成脚本自己渲染的一页「小店后台」，换滚动位置就是浏览器在动；
- * 接管后在搜索框上点一下、打几个字，字用一层和页面同字体的浮层显示在搜索框里。
- */
-async function desktopPrepare({ page, lang, browser }) {
-  const shop = await renderShop(browser, lang);
-  deskState.shop = shop;
-  deskState.show = (shot) => page.evaluate((src) => { for (const img of document.querySelectorAll(".desktop-shot")) img.src = src; }, shop.shots[shot]);
-  await deskState.show(0);
-  // 展开那一下要现加载云桌面那一块代码，第一次会空一拍（面板里什么都没有），
-  // 先演一遍再交还，录的时候就不会闪空白
-  await page.locator(".now-acts .now-btn.txt").click();
-  await page.locator(".desktop-overlay .desktop-frame").waitFor();
-  await page.locator(".desktop-bar .hob-icon-btn").click();
-  // 关掉以后右栏还停在大屏上，收回去才和开录时一样
-  await page.locator(".focus-head .hob-icon-btn").first().click();
-  await page.locator(".now-acts .now-btn.txt").waitFor();
-  await page.waitForTimeout(400);
-  await deskState.show(0);
+/** 云桌面：右侧先放大，助手一行行点下载；接管以后页面停住，看一眼再交还，助手接着做。画面是 mock 里的账单页。 */
+async function desktopPrepare({ page }) {
+  await page.locator(".now-hit").first().hover();
+  await page.locator(".now-acts .now-btn").first().click();
+  await page.waitForTimeout(700);
+  // 展开那一下要现加载云桌面那一块代码，第一次会空一拍，先演一遍再交还
+  await take(page).click();
+  await page.locator(".desktop-overlay .desktop-shot").waitFor();
+  await page.locator(".desktop-bar .desktop-primary-btn").click();
+  await page.locator(".desktop-bar .desktop-close-btn").click();
+  await page.locator(".desktop-overlay").waitFor({ state: "detached" });
+  await page.waitForTimeout(500);
 }
+const take = (page) => page.locator("button", { hasText: /^(接管|Take over)$/ }).first();
 
-async function desktop({ page, lang }) {
-  const { click, wait } = actions(page);
-  const { show } = deskState;
+async function desktop({ page }) {
+  const { click, wait, pointer } = actions(page);
+  await wait(3600);
+  const at = await centre(take(page));
+  await glide(page, { x: at.x - 260, y: at.y + 260 }, pointer, 420);
+  await click(take(page));
+  await page.locator(".desktop-overlay .desktop-shot").waitFor();
   await wait(700);
-  await show(1);
-  await wait(550);
-  await show(2);
-  await wait(550);
-  await show(3);
-  await wait(400);
-  // 先让指针从对话那边游过去，再点「接管」：展开时看得出来对话被让开
-  const at = await centre(page.locator(".now-acts .now-btn.txt"));
-  await glide(page, at, { x: at.x - 330, y: at.y + 300 }, 500);
-  await wait(120);
-  await page.mouse.down();
-  await page.mouse.up();
-  await wait(700);
-  await show(3);
-  await wait(250);
-  // 刚挂上去的图换掉以后，面板的灰底上会留一层上一屏的残影（headless 连续截图时的合成残留），只影响背景、不影响屏幕
-  await show(3);
-  // 展开后的画面：搜索框在 1280×800 的页面里的位置，按画面实际宽度换算成页面坐标
-  const frame = page.locator(".desktop-overlay .desktop-frame");
-  const field = await frame.evaluate((element, box) => {
-    const rect = element.getBoundingClientRect();
-    const scale = rect.width / 1280;
-    return { x: rect.left + (box.x + box.width / 2) * scale, y: rect.top + (box.y + box.height / 2) * scale, scale };
-  }, deskState.shop.field);
-  await wait(500);
-  await click(null, { x: field.x, y: field.y });
-  // 开始输入就把占位文字隐掉（真页面上也会这样），字从左边的放大镜后面开始
-  await show("typed");
-  await frame.evaluate((element, box) => {
-    const rect = element.getBoundingClientRect();
-    const scale = rect.width / 1280;
-    const text = document.createElement("div");
-    text.id = "anim-typed";
-    text.style.cssText = `position:absolute;left:${box.labelX * scale}px;top:${box.y * scale}px;height:${box.height * scale}px;line-height:${box.height * scale}px;font-family:-apple-system,'PingFang SC','Noto Sans SC',sans-serif;font-size:${13.5 * scale}px;color:#1f1f1f;white-space:pre;z-index:3;pointer-events:none`;
-    element.append(text);
-  }, deskState.shop.field);
-  for (const character of label(lang, "周三", "wednes")) {
-    await page.keyboard.type(character);
-    await page.evaluate((value) => { document.getElementById("anim-typed")?.append(value); }, character);
-    await wait(160);
-  }
-  await wait(600);
-  await click(page.locator(".desktop-bar .hob-btn-primary"));
-  await wait(1900);
-}
-
-/** 渲染「小店后台」这一页：1280×800，浏览器外框仿 Chromium，下面是后台页面；截 4 个滚动位置，返回搜索框的位置。 */
-async function renderShop(browser, lang) {
-  const L = (zh, en) => (lang === "en" ? en : zh);
-  const orders = [
-    ["#2144", "42", L("数据线", "USB-C cable")], ["#2143", "760", L("显示器", "Monitor")], ["#2142", "86", L("手机壳", "Phone case")],
-    ["#2141", "128", L("蓝牙耳机", "Earbuds")], ["#2140", "312", L("键盘", "Keyboard")], ["#2139", "96", L("充电器", "Charger")],
-    ["#2138", "1,280", L("笔记本", "Laptop")], ["#2137", "58", L("手机膜", "Screen protector")], ["#2136", "216", L("鼠标", "Mouse")],
-    ["#2135", "480", L("固态硬盘", "SSD")], ["#2134", "36", L("收纳包", "Pouch")], ["#2133", "150", L("摄像头", "Webcam")],
-  ];
-  const row = ([id, amount, name], index) => `<tr><td>${id}</td><td>${name}</td><td>${String(9 + index).padStart(2, "0")}:${String((index * 17) % 60).padStart(2, "0")}</td><td>1</td><td>¥${amount}</td><td class="up">${L("已发货", "Shipped")}</td></tr>`;
-  const html = `<!doctype html><meta charset="utf-8"><style>
-*{box-sizing:border-box}html{background:#fff}body{margin:0;width:1280px;color:#1f1f1f;font:14px/1.45 -apple-system,"Segoe UI","PingFang SC","Noto Sans SC",sans-serif}
-.tabs{height:40px;background:#dee1e6;display:flex;align-items:flex-end;padding:0 12px;gap:6px}
-.tab{background:#fff;border-radius:8px 8px 0 0;padding:0 14px;height:32px;display:flex;align-items:center;gap:8px;font-size:12.5px;min-width:230px;color:#5f6368}
-.tab b{color:#202124;font-weight:500}.tab span{margin-left:auto;color:#5f6368}.plus{color:#5f6368;font-size:20px;padding:0 10px 6px}
-.bar{height:40px;background:#fff;display:flex;align-items:center;gap:16px;padding:0 16px;border-bottom:1px solid #e5e5e5}
-.nav{display:flex;gap:16px;color:#5f6368;font-size:17px}.url{flex:1;height:28px;border-radius:14px;background:#f1f3f4;display:flex;align-items:center;padding:0 14px;color:#202124;font-size:13px;gap:8px}.dots{color:#5f6368;font-size:18px}
-main{padding:24px 40px}h1{font-size:22px;margin:0 0 4px}.sub{color:#70757a;font-size:13px}
-.top{display:flex;align-items:flex-end;gap:14px;margin-bottom:18px}.top h1{margin:0}
-#q{margin-left:auto;width:300px;height:34px;border:1px solid #dadce0;border-radius:8px;padding:0 12px;display:flex;align-items:center;gap:8px;color:#9aa0a6;font-size:13.5px}
-.cards{display:flex;gap:14px;margin-bottom:20px}.card{flex:1;background:#f8f9fa;border-radius:12px;padding:14px 18px}.card small{color:#70757a}.card b{display:block;font-size:22px;margin-top:2px}
-table{width:100%;border-collapse:collapse}th{text-align:left;color:#70757a;font-weight:500;font-size:12.5px;padding:8px 10px;border-bottom:1px solid #e5e5e5}td{padding:9px 10px;border-bottom:1px solid #f1f3f4}
-.up{color:#188038}
-</style>
-<div class="tabs"><div class="tab">🏪 <b>${L("小店后台", "Shop admin")}</b><span>✕</span></div><div class="plus">+</div></div>
-<div class="bar"><div class="nav"><span>←</span><span>→</span><span>⟳</span></div><div class="url">🔒 ${L("shop.example.com/admin", "shop.example.com/admin")}</div><div class="dots">⋮</div></div>
-<main><div class="top"><div><h1>${L("小店后台", "Shop admin")}</h1><div class="sub">${L("昨天 · 11 月 23 日 · 全部渠道", "Yesterday · Nov 23 · all channels")}</div></div><div id="q"><span>🔍</span><span id="q-text">${L("搜索订单号、商品", "Search orders, products")}</span></div></div>
-<div class="cards"><div class="card"><small>${L("订单", "Orders")}</small><b>12</b></div><div class="card"><small>${L("销售额", "Sales")}</small><b>¥3,433</b></div><div class="card"><small>${L("退款", "Refunds")}</small><b>0</b></div><div class="card"><small>${L("待发货", "To ship")}</small><b>3</b></div></div>
-<table><tr><th>#</th><th>${L("商品", "Product")}</th><th>${L("时间", "Time")}</th><th>${L("数量", "Qty")}</th><th>${L("金额", "Amount")}</th><th>${L("状态", "Status")}</th></tr>${orders.map(row).join("")}</table></main>`;
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1.5 });
-  await page.setContent(html);
-  await page.evaluate(() => document.fonts.ready);
-  // 搜索框整个框（点它用）和框里占位文字的位置（打的字就要从这里开头）
-  const field = await page.evaluate(() => {
-    const { x, y, width, height } = document.getElementById("q").getBoundingClientRect();
-    const text = document.getElementById("q-text").getBoundingClientRect();
-    return { x, y, width, height, labelX: text.x };
-  });
-  const shots = {};
-  for (const top of [0, 120, 240, 360]) {
-    await page.evaluate((value) => window.scrollTo(0, value), top);
-    await page.waitForTimeout(80);
-    shots[top / 120] = `data:image/png;base64,${(await page.screenshot({ type: "png" })).toString("base64")}`;
-  }
-  // 开始输入以后占位文字没了（真页面上也是），同一个滚动位置再截一张，打的字才不压在占位文字上
-  await page.evaluate(() => { document.getElementById("q-text").textContent = ""; });
-  await page.waitForTimeout(80);
-  shots.typed = `data:image/png;base64,${(await page.screenshot({ type: "png" })).toString("base64")}`;
-  await page.close();
-  return { shots, field };
+  const shot = await page.locator(".desktop-overlay .desktop-shot").boundingBox();
+  await glide(page, { x: shot.x + shot.width * 0.3, y: shot.y + shot.height * 0.55 }, pointer, 700);
+  await wait(900);
+  await click(page.locator(".desktop-bar .desktop-primary-btn"));
+  await glide(page, { x: shot.x + shot.width * 0.5, y: shot.y + shot.height + 60 }, pointer, 500);
+  await wait(3600);
 }
 
 async function record(browser, base, lang, name) {
   const spec = SCENES[name];
-  const context = await browser.newContext({ viewport: VIEW, deviceScaleFactor: SCALE, locale: lang === "en" ? "en-US" : "zh-CN" });
+  const context = await browser.newContext({ viewport: VIEW, deviceScaleFactor: SCALE, timezoneId: MORNING, locale: lang === "en" ? "en-US" : "zh-CN" });
   await context.addInitScript(() => localStorage.setItem("hob.push-prompt-dismissed", "1"));
   await context.grantPermissions(["clipboard-read", "clipboard-write"]).catch(() => undefined);
   const page = await context.newPage();
@@ -467,21 +367,22 @@ async function freezeFrames(browser, base, src, prefix) {
 }
 
 /** 用 marked 把两份 README 渲染成 HTML，1000px 整页截一张，看图片引用和新画面配不配。 */
-async function renderReadmes(browser) {
+async function renderReadmes(browser, base) {
   const page = await browser.newPage({ viewport: { width: CHECK_WIDTH, height: 1200 }, deviceScaleFactor: 1 });
   for (const [file, name] of [["README.zh-CN.md", "readme-zh"], ["README.md", "readme-en"]]) {
     const source = await readFile(resolve(file), "utf8");
     const body = await marked.parse(source);
-    await page.setContent(`<!doctype html><meta charset="utf-8"><style>
+    await page.setContent(`<!doctype html><meta charset="utf-8"><base href="${base}"><style>
       body { margin: 0; padding: 24px 0; width: ${CHECK_WIDTH}px; font: 16px/1.65 -apple-system,"Segoe UI","PingFang SC","Noto Sans SC",sans-serif; color: #1f2328; }
       .markdown-body { padding: 0 24px; }
       img { max-width: 100%; display: block; height: auto; }
+      [align="center"] img { display: inline-block; vertical-align: middle; }
       h1,h2,h3 { line-height: 1.3; } table { border-collapse: collapse; } th,td { border: 1px solid #d1d9e0; padding: 4px 10px; }
       code { background: #f6f8fa; padding: .2em .4em; border-radius: 6px; font-size: 85%; }
       pre code { display: block; padding: 12px; overflow: auto; }
       blockquote { margin: 0; padding: 0 1em; color: #59636e; border-left: .25em solid #d1d9e0; }
       [align="center"] { text-align: center; }
-    </style><div class="markdown-body">${body}</div>`);
+    </style><div class="markdown-body">${body}</div>`, { waitUntil: "networkidle" });
     await page.evaluate(async () => {
       await Promise.all([...document.images].map((img) => img.decode().catch(() => undefined)));
       // 远程徽章可能连不上，别等太久
@@ -508,7 +409,7 @@ try {
   try {
     browser = await chromium.launch({ executablePath: chrome, args: ["--no-sandbox", "--disable-gpu"] });
     if (readme) {
-      await renderReadmes(browser);
+      await renderReadmes(browser, base);
       names.length = 0;
     }
     let stage = null;

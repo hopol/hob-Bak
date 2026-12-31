@@ -101,7 +101,7 @@ export class SandboxService {
 
   private async serve(socket: Socket): Promise<void> {
     const line = await firstLine(socket);
-    const { action, home, memoryMb, ...rest } = JSON.parse(line) as { action?: string; home?: string; memoryMb?: number; token?: string; timezone?: string; lang?: string; watch?: boolean; remove?: boolean };
+    const { action, home, memoryMb, ...rest } = JSON.parse(line) as { action?: string; home?: string; memoryMb?: number; token?: string; timezone?: string; lang?: string; version?: string; watch?: boolean; remove?: boolean };
     const answer = (reply: object) => { socket.end(`${JSON.stringify(reply)}\n`); };
     if (action === "list") { socket.end(`${JSON.stringify({ sandboxes: await this.list(), max: this.options.max })}\n`); return; }
     if (action === "desktops") return answer({ desktops: await this.desktops?.list() ?? [], max: this.desktops?.max ?? 0, problem: this.desktops?.problem });
@@ -127,7 +127,7 @@ export class SandboxService {
     await turn.finally(() => { if (this.queue.get(place) === turn) this.queue.delete(place); });
   }
 
-  private async desktop(action: string, home: string, socket: Socket, { token, timezone, lang, watch, remove }: { token?: string; timezone?: string; lang?: string; watch?: boolean; remove?: boolean }, answer: (reply: object) => void): Promise<void> {
+  private async desktop(action: string, home: string, socket: Socket, { token, timezone, lang, version, watch, remove }: { token?: string; timezone?: string; lang?: string; version?: string; watch?: boolean; remove?: boolean }, answer: (reply: object) => void): Promise<void> {
     const { desktops } = this;
     if (!desktops && action === "desktop-stop") return answer({ ok: true });
     if (!desktops) throw Object.assign(new Error("没有云桌面"), { code: DESKTOP_REFUSED.none });
@@ -136,8 +136,13 @@ export class SandboxService {
     if (action === "desktop-size") return answer({ bytes: await desktops.size(home) });
     // 令牌要写进容器的环境，只收 Hob 自己生成的那种
     if (typeof token !== "string" || !/^[\w-]{32,}$/.test(token)) throw new Error("没有云桌面的令牌");
-    // 认不出的时区和语言会让桌面起不来，当没说
-    const opening = { token, timezone: zoneName(timezone), ...(lang === "zh-CN" || lang === "en-US" ? { lang } : {}) };
+    // 认不出的时区、语言和版本号当没说，避免从请求里带进任意镜像名
+    const opening = {
+      token,
+      timezone: zoneName(timezone),
+      ...(lang === "zh-CN" || lang === "en-US" ? { lang } : {}),
+      ...(typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version) ? { version } : {}),
+    };
     if (action === "desktop-open") { await desktops.wake(home, opening); return answer({ ok: true }); }
     if (action === "desktop-link") return desktops.link(home, opening, socket, watch === true);
     throw new Error("沙箱服务不认识这个请求");

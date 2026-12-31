@@ -141,4 +141,27 @@ describe("scripts/build-market.mjs", () => {
     );
     expect(() => execFileSync(process.execPath, [script, badRepo, tempDir()], { encoding: "utf8", stdio: "pipe" })).toThrow();
   });
+
+  it("另一个目录里的社区投稿并进 more 和 apps，带上提供者；没写提供者的、和官方重名的都不收", () => {
+    const repo = makeFixtureRepo(), community = tempDir("hob-market-community-");
+    for (const [dir, file, manifest] of [["trail", "plugin.json", { name: "trail", version: "1.0.0" }], ["apps/desk", "app.json", { id: "desk", version: "1.0.0", name: "Desk", description: "Reading list" }]] as const) {
+      mkdirSync(join(community, dir), { recursive: true });
+      writeFileSync(join(community, dir, file), JSON.stringify(manifest));
+    }
+    writeFileSync(join(community, "trail/mcp.json"), JSON.stringify({ mcpServers: {} }));
+    const build = (index: object) => {
+      writeFileSync(join(community, "index.json"), JSON.stringify(index));
+      const out = tempDir();
+      execFileSync(process.execPath, [script, repo, out, "--community", community], { encoding: "utf8", stdio: "pipe" });
+      return JSON.parse(readFileSync(join(out, "index.json"), "utf8"));
+    };
+    const by = { publisher: "Northwind", contact: "hello@northwind.example" };
+    const index = build({ more: [{ id: "trail", path: "trail", community: { ...by, verified: true } }], apps: [{ id: "desk", path: "apps/desk", community: by }] });
+    expect(index.plugins.map(({ id }: { id: string }) => id)).toEqual(["alpha"]);
+    expect(index.more).toMatchObject([{ id: "trail", community: { ...by, verified: true } }]);
+    expect(index.apps).toMatchObject([{ id: "notes" }, { id: "desk", community: by }]);
+    expect(index.apps[0].community).toBeUndefined();
+    expect(() => build({ more: [{ id: "trail", path: "trail" }] })).toThrow("没有写由谁提供");
+    expect(() => build({ more: [{ id: "alpha", path: "trail", community: by }] })).toThrow("重复的插件 id");
+  });
 });

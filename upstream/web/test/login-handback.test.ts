@@ -215,7 +215,6 @@ class FakeHobBackend {
         delegations: [],
         routines: [],
         approvals: [...this.approvals.values()],
-        homeSuggestions: [],
         settings: {
           revision: 1,
           settings: {
@@ -569,6 +568,27 @@ describe.skipIf(!CHROME)("前端登录卡交还逻辑（真实组件与延迟 HT
     }
   }, TIMEOUT);
 
+  it("电脑端：小屏、接管、「在浏览器打开」、关掉来回换，画面只连一次、不重复接管", async () => {
+    backend.reset();
+    const page = await openApp(DESKTOP);
+    const count = () => page.evaluate(() => (window as unknown as { __fakeRfbInstances?: unknown[] }).__fakeRfbInstances?.length ?? 0);
+    const calls = () => backend.controlCalls.map((call) => call.action);
+    try {
+      await page.locator(".now-btn.txt").click();
+      await page.locator(".desktop-overlay").getByRole("button", { name: "交还", exact: true }).waitFor();
+      await page.getByRole("button", { name: "在浏览器打开", exact: true }).click();
+      await page.locator(".desktop-overlay").getByRole("button", { name: "完成", exact: true }).waitFor();
+      expect([await count(), calls()]).toEqual([1, ["take"]]);
+      await page.locator(".desktop-close-btn").click();
+      await page.locator(".focus-head").waitFor();
+      await page.locator(".focus-take").click();
+      await page.locator(".desktop-overlay").getByRole("button", { name: "交还", exact: true }).waitFor();
+      expect([await count(), calls()]).toEqual([1, ["take", "release", "take"]]);
+    } finally {
+      await page.context().close();
+    }
+  }, 30_000);
+
   it("响应期间他人接管、VNC 断线或实时连接断开均不答卡且不自动抢控", async () => {
     // 1. 响应期间他人接管（POST release 返回 taken: true, mine: false）
     backend.reset();
@@ -611,11 +631,14 @@ describe.skipIf(!CHROME)("前端登录卡交还逻辑（真实组件与延迟 HT
       await primary.click();
       await expect.poll(() => backend.controlCalls.filter((c) => c.action === "release").length).toBe(1);
 
-      await page2.evaluate(() => {
+      const drop = () => page2.evaluate(() => {
         const list = (window as unknown as { __fakeRfbInstances?: Array<{ triggerDisconnect: () => void }> }).__fakeRfbInstances ?? [];
         list.at(-1)?.triggerDisconnect();
+        return list.length;
       });
-      await page2.locator(".desktop-overlay .desktop-msg .badline").waitFor();
+      const before = await drop();
+      // 断线自己重连，但这一次「完成」不算数
+      await page2.waitForFunction((n) => ((window as unknown as { __fakeRfbInstances?: unknown[] }).__fakeRfbInstances?.length ?? 0) > n, before);
 
       vncGate.resolve();
       await page2.waitForTimeout(150);
@@ -831,6 +854,35 @@ describe.skipIf(!CHROME)("前端登录卡交还逻辑（真实组件与延迟 HT
       expect(normalCalls.filter((c) => c.action === "take")).toHaveLength(1);
       expect(normalCalls.filter((c) => c.action === "release")).toHaveLength(1);
       expect(backend.answerCalls).toHaveLength(0);
+    } finally {
+      await page.context().close();
+    }
+  }, TIMEOUT);
+
+  it("展开、接管、交还、关闭、缩小都用同一条画面连接", async () => {
+    backend.reset();
+    const page = await openApp(DESKTOP);
+    try {
+      const links = () => page.evaluate(() => (window.__fakeRfbInstances ?? [])
+        .filter((link) => link.screen === "sc-login").map((link) => !link.disconnected));
+      const primary = page.locator(".desktop-overlay .desktop-primary-btn");
+      await page.locator(".now-screen .now-hit").click();
+      await page.locator(".focus-head .focus-take").waitFor();
+      await expect.poll(links).toEqual([true]);
+      for (let round = 0; round < 2; round++) {
+        await page.locator(".focus-head .focus-take").click();
+        await expect.poll(() => primary.textContent()).toBe("交还");
+        expect(await page.locator(".desktop-overlay .desktop-msg").count()).toBe(0);
+        await primary.click();
+        await expect.poll(() => primary.textContent()).toBe("接管");
+        await page.locator(".desktop-overlay .desktop-close-btn").click();
+        await page.locator(".focus-head .focus-take").waitFor();
+        expect(await page.locator(".now-screen .now-msg").count()).toBe(0);
+      }
+      await page.locator(".focus-head button", { has: page.locator("svg") }).first().click();
+      await page.locator(".now-screen .now-hit").waitFor();
+      await page.waitForTimeout(800);
+      expect(await links()).toEqual([true]);
     } finally {
       await page.context().close();
     }

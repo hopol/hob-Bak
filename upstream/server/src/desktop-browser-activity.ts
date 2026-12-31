@@ -141,7 +141,7 @@ export class BrowserAgentObserver {
         action = history && target >= 0 && target !== history.currentIndex ? (target > history.currentIndex ? "forward" : "back") : "navigate";
         if (history && target >= 0) page.history = { ...history, currentIndex: target };
       } else if (["Input.insertText", "Input.dispatchKeyEvent", "DOM.focus"].includes(message.method!)) action = "type";
-      if (message.id !== undefined && ["Input.insertText", "Input.dispatchKeyEvent", "DOM.focus", "Runtime.callFunctionOn", "Runtime.evaluate"].includes(message.method!)) {
+      if (message.id !== undefined && ["Input.insertText", "Input.dispatchKeyEvent", "DOM.focus"].includes(message.method!)) {
         this.completions.set(message.id, { session, sequence });
       }
       if (!page.geometry) await this.geometry(session);
