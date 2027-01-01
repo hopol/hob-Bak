@@ -289,7 +289,7 @@ describe("505 T7 表单校验与搜索重置", () => {
       // 2. 兼容接口服务地址
       await page.goto(`${server.url}/?mock=1&lang=zh-CN#/settings/providers`, { waitUntil: "load" });
       await page.getByRole("button", { name: "添加服务商" }).click();
-      await page.getByRole("button", { name: /兼容接口/ }).first().click();
+      await page.getByRole("button", { name: "手动设置协议和模型" }).click();
       const compatUrl = page.locator('input[placeholder="http://127.0.0.1:8080/v1"]');
       await compatUrl.waitFor({ state: "visible" });
       expect(await compatUrl.getAttribute("inputmode")).toBe("url");

@@ -565,6 +565,7 @@ export interface ModelInfo {
   provider: string;
   id: string;
   name: string; // 显示名，注册表里没有名字时等于 id
+  providerName?: string; // 服务商叫什么，选模型时按它分组
   reasoning: boolean; // 会推理（有思考档）
   thinkingLevels: ThinkingLevel[]; // 这个模型能用的思考档（Hob 按设置里的自定义档位 / 默认规则算出来的）
   input: ("text" | "image")[]; // 能吃什么；含 image 才能看图
@@ -807,6 +808,23 @@ export interface ModelThinkingSaved {
 /** POST /api/providers/discover：从兼容接口拉到的模型列表。 */
 export interface DiscoveredModels {
   models: { id: string; name?: string }[];
+}
+
+/** POST /api/providers/connect：接一个模型服务。内置的给 id，其余给地址；接口列不出模型时（code 是 needs_models）再带上 models。 */
+export interface ProviderConnect {
+  id?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  models?: string[];
+}
+
+/** 接好了：服务商和它的模型已经存下，added 是这次加进可用模型的数量，conversation 是刚选好的默认对话模型（原来就有的不给）。 */
+export interface ProviderConnected {
+  view: ProvidersView;
+  id: string;
+  name: string;
+  added: number;
+  conversation?: string;
 }
 
 /** 导入时 Key / 凭据怎么来：字面值 / 环境变量 / 命令（不执行）/ OAuth 登录 / 没有。 */
@@ -2445,7 +2463,7 @@ export interface FeedSettings {
  * 每个开关在调用模型之前判断，关掉就一次都不调；旧设置缺的字段按「开」补（见 shared/background.ts）。
  */
 export interface BackgroundSettings {
-  /** 推荐提问：每轮结束后输入框上方那几句 */
+  /** 推荐提问：每轮结束后最后一条回复下方那几句 */
   followUp: boolean;
   /** 灵感：每天最多整理一次，摆在首页和「灵感」页 */
   ideas: boolean;

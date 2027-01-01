@@ -32,7 +32,7 @@ async function measureSendDownwardJump(
   await page.clock.setFixedTime(FIXED_TIME);
   try {
     await page.goto(url, { waitUntil: "networkidle" });
-    await page.waitForSelector(`${msgSel} .followup-strip .hob-chip`, { timeout: 15_000 });
+    await page.waitForSelector(`${msgSel} .followup-ask`, { timeout: 15_000 });
     await page.waitForTimeout(250);
 
     await page.evaluate((sel) => {
@@ -62,7 +62,7 @@ async function measureSendDownwardJump(
       await page.fill(taSel, "好");
       await page.click(sendSel);
     } else {
-      await page.click(`${msgSel} .followup-strip .hob-chip`);
+      await page.click(`${msgSel} .followup-ask`);
     }
     await page.waitForTimeout(300);
 

@@ -6,7 +6,7 @@ import { replyHistoryText } from "simple-intelligent-ui";
 import { completeWithUsage } from "./background-usage.ts";
 
 /** 给推荐提问模型的固定系统提示词。 */
-export const FOLLOW_UP_SYSTEM_PROMPT = `你在给一段对话想「用户接下来可能会说的话」。这些话会显示在输入框上方，用户点一下就原样发给助手，所以每一句都要是用户自己会说的话：用用户的口吻，简短，具体到这段对话里的事，发出去以后助手能直接接着做。
+export const FOLLOW_UP_SYSTEM_PROMPT = `你在给一段对话想「用户接下来可能会说的话」。这些话会显示在最后一条回复下面，用户点一下就原样发给助手，所以每一句都要是用户自己会说的话：用用户的口吻，简短，具体到这段对话里的事，发出去以后助手能直接接着做。
 
 每一句是按钮上的一个短语，扫一眼就看完：只说一件事，几个词就够，像「换成每周跑一次」。推荐的用处是省掉用户打字；写成带好几个要求的长句，用户读它的工夫已经够自己打一句了，就不会去点。想说的细节多，挑最可能的那一个方向，细节留给助手接着问，或者用户自己补。
 
@@ -209,9 +209,11 @@ export function historyText(turns: readonly FollowUpTurn[]): string {
   return turns.map(formatTurn).join("\n");
 }
 
-/** 推荐提问最多带的对话总字数（直接按字数控制，避免中文按字符/4 估算低估）。 */
-export const MAX_FOLLOW_UP_HISTORY_CHARS = 6_000;
-const MAX_SUMMARY_CHARS = 1_500;
+/**
+ * 推荐提问最多带的对话总字数，约最近一到三轮（直接按字数控制，避免中文按字符/4 估算低估）。
+ * 下一句话由最后这几轮决定，带得更多不会想得更准，只是每轮都多花 token。
+ */
+export const MAX_FOLLOW_UP_HISTORY_CHARS = 2_000;
 
 function charCount(text: string): number {
   return [...text].length;
@@ -250,7 +252,7 @@ export function trimHistory(turns: readonly FollowUpTurn[], contextWindow: numbe
   let remaining = budget;
   if (turns[0]?.summary) {
     rest = turns.slice(1);
-    const summaryCap = rest.length ? Math.min(MAX_SUMMARY_CHARS, Math.floor(budget / 3)) : budget;
+    const summaryCap = rest.length ? Math.floor(budget / 3) : budget;
     keptSummary = clipHead(turns[0], summaryCap);
     if (keptSummary) remaining = Math.max(0, budget - charCount(formatTurn(keptSummary)) - (rest.length ? 1 : 0));
   }

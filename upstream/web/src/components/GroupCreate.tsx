@@ -9,7 +9,7 @@ import type { AssistantSummary, Group } from "../../../shared/types.ts";
 import { useMenu } from "./use-menu.ts";
 import { Icon } from "../icons.tsx";
 import { Avatar } from "../sprites.tsx";
-import { createGroup, newAssistant, useApp } from "../store.ts";
+import { createGroup, openMake, useApp } from "../store.ts";
 import { closeGroupCreate, isGroupCreateDirty, openGroupCreate, updateGroupCreate, useGroupCreateState } from "../ui-state.ts";
 import { t } from "../../../shared/i18n.ts";
 
@@ -29,7 +29,7 @@ export function PlusButton({ size = 18 }: { size?: number }) {
       </button>
       {menu.menu ? createPortal(
         <div className="amenu" ref={menu.box} role="menu">
-          <button role="menuitem" onClick={() => { menu.close(); newAssistant(); }}>{t("新建助手")}</button>
+          <button role="menuitem" onClick={() => { menu.close(); openMake("assistant"); }}>{t("新建助手")}</button>
           <button role="menuitem" onClick={() => { const anchor = menu.menu?.anchor; menu.close(); anchor?.focus(); openGroupCreate(); }}>{t("建群")}</button>
         </div>,
         document.body,

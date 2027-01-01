@@ -86,7 +86,7 @@ describe("服务商详情", () => {
     await page.getByRole("button", { name: "添加服务商" }).click();
     expect(await page.getByText("提供完整的模型目录").count()).toBe(0);
     expect(await page.getByText("填写服务地址、协议与模型").count()).toBe(0);
-    await page.getByRole("button", { name: /兼容接口/ }).click();
+    await page.getByRole("button", { name: "手动设置协议和模型" }).click();
     const formOrder = await page.evaluate(() => {
       const modelsLbl = [...document.querySelectorAll(".setmain .lbl")].find((el) => el.textContent?.trim() === "模型");
       const saveBtn = [...document.querySelectorAll(".setmain button")].find((el) => el.textContent?.trim() === "保存");
@@ -105,7 +105,7 @@ describe("服务商详情", () => {
   it("添加兼容接口只有一块模型列表，开关能加能去，新建隐藏标识、保存按名称生成、编辑时显示标识", async () => {
     await page.goto(`${server.url}/?mock=1&lang=zh-CN#/settings/providers`);
     await page.getByRole("button", { name: "添加服务商" }).click();
-    await page.getByRole("button", { name: /兼容接口/ }).click();
+    await page.getByRole("button", { name: "手动设置协议和模型" }).click();
 
     // 新建时不显示标识，更多收起着
     expect(await page.locator(".provider-heading").innerText()).not.toContain("标识");

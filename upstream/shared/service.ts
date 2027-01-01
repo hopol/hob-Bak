@@ -12,3 +12,5 @@ export const sharedName = (): string => t("内置模型");
  * OpenAI 的条款不允许对外提供的商业服务接入用户用 ChatGPT 账号登录的 Codex；自己部署的 Hob 可以用。
  */
 export const codexWithChatGpt = true;
+/** 还没有模型时，主对话里带他添加服务商、配置模型。模型由服务方提供的不需要。 */
+export const setupGuide = true;

@@ -13,8 +13,9 @@ import { Icon } from "../icons.tsx";
 import { listsTopics } from "../topics.ts";
 import { fmtWhen, sendName } from "../util.ts";
 import { Avatar } from "../sprites.tsx";
-import { hasConfiguredChatModel, homeStarters } from "../home.ts";
+import { hasConfiguredChatModel } from "../home.ts";
 import { SetupModelCard } from "./HomeBits.tsx";
+import { Welcome } from "./Welcome.tsx";
 import { applyMention, filterMembers, groupSuggestionPrefix, isImeCompositionEvent, mentionAt, stepPick } from "../mention.ts";
 import { pendingItem } from "../outbox.ts";
 import { sideHiddenOf } from "../side-fit.ts";
@@ -282,10 +283,11 @@ function useStickToBottom(
       expect.current = el.scrollTop;
       return;
     }
-    if (last.key !== resetKey || len < last.len) {
-      pinned.current = true;
+    if (last.key !== resetKey || len < last.len || (!last.len && len)) {
+      // 还没说过话时是引导，从头看
+      pinned.current = len > 0;
       setStuck(true);
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = len ? el.scrollHeight : 0;
       expect.current = el.scrollTop;
     } else if (!last.hasMoreAfter && len > last.len && last.firstId === firstId && (pinned.current || mineLast)) {
       pinned.current = true;
@@ -536,41 +538,16 @@ const ChatHead = memo(function ChatHead({
   );
 });
 
-/** 交给主助手的几类事，点一下填进输入框（不直接发送）。首页什么都没有时也用这几条。 */
-export function examples(): string[] {
-  return homeStarters().map((starter) => starter.prompt);
-}
-
-/**
- * 还没有任何消息时：说明这个助手做什么。还没配模型就先引导去设置，否则发出去只会得到一行报错。
- */
+/** 还没有任何消息时：主助手引导他开始，其他助手说明自己做什么。还没配模型就先引导去设置，否则发出去只会得到一行报错。 */
 function EmptyChat({ a }: { a: AssistantSummary }) {
   const ready = useAppSelect((s) => hasConfiguredChatModel(s.settings?.settings?.models, s.me));
+  if (a.primary) return <Welcome a={a} />;
   return (
     <div className="hello">
       <Avatar assistantId={a.id} sprite={a.sprite} size={88} free motion="home" />
-      <div className="t">{a.primary ? t("我是{assistant}，你的主助手", { assistant: sendName(a.name, false) }) : t("我是{assistant}", { assistant: sendName(a.name, false) })}</div>
-      {!a.primary && a.duty ? <div className="d">{a.duty}</div> : null}
-      {ready ? (
-        a.primary ? (
-          <div className="ex">
-            {examples().map((text) => (
-              <button
-                key={text}
-                className="hob-btn"
-                onClick={() => {
-                  setText(text);
-                  focusComposer();
-                }}
-              >
-                {text}
-              </button>
-            ))}
-          </div>
-        ) : null
-      ) : (
-        <SetupModelCard />
-      )}
+      <div className="t">{t("我是{assistant}", { assistant: sendName(a.name, false) })}</div>
+      {a.duty ? <div className="d">{a.duty}</div> : null}
+      {ready ? null : <SetupModelCard />}
     </div>
   );
 }
@@ -981,7 +958,7 @@ function FollowUpStrip({ items, group, prefix, onPick }: { items?: string[]; gro
     <ul className={`followup-strip${group ? " in-group" : ""}`} aria-label={t("推荐提问")}>
       {items.map((item) => (
         <li key={item}>
-          <button type="button" className="hob-chip" onClick={() => onPick(`${prefix ?? ""}${item}`)}>{item}</button>
+          <button type="button" className="followup-ask" onClick={() => onPick(`${prefix ?? ""}${item}`)}><Icon name="follow" size={13} /><span>{item}</span></button>
         </li>
       ))}
     </ul>

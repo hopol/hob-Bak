@@ -8,6 +8,7 @@ import { Desktop } from "./components/Desktop.tsx";
 import { DropFiles } from "./components/DropFiles.tsx";
 import { FilePreviewOverlay } from "./components/FilePreview.tsx";
 import { NewGroupDialog } from "./components/GroupCreate.tsx";
+import { MakeDialog } from "./components/MakeDialog.tsx";
 import { JobOverlay } from "./components/JobDetail.tsx";
 import { TurnOverlay } from "./components/TurnDetail.tsx";
 import { Login } from "./components/Login.tsx";
@@ -153,6 +154,7 @@ function pickAvatarSeries(s: State) {
 function pickAppShell(s: State) {
   return {
     phase: s.phase,
+    making: s.making,
     error: s.error,
     notice: s.notice,
     notices: s.notices,
@@ -273,6 +275,7 @@ function AppShell() {
   // 跨 768 断点共享的建群对话框与全屏云桌面：放进两种布局共用的节点，缩放/转屏不卸载
   const sharedModals = (
     <>
+      {s.making ? <MakeDialog kind={s.making} /> : null}
       {groupCreate.open ? <NewGroupDialog onClose={() => closeGroupCreate(false)} /> : null}
       {desktopFullscreen ? (
         <Suspense fallback={null}>

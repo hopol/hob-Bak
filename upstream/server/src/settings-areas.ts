@@ -819,7 +819,7 @@ export async function updateProviderSetting(
   ctx: SettingsAreaContext,
   id: string,
   body: unknown,
-  options: { probeConversation?: boolean } = {},
+  options: { probeConversation?: boolean; only?: readonly string[] } = {},
 ): Promise<ProvidersView> {
   // 先统一校验分区、协议、目标与凭据资格，任何非法请求在触发任何探测前即直接拒绝
   const validated = await ctx.runtime.providers.validateProviderUpdate(id, body);
@@ -867,7 +867,7 @@ export async function updateProviderSetting(
       }
     }
   }
-  const view = await ctx.runtime.providers.put(id, body);
+  const view = await ctx.runtime.providers.put(id, body, options.only);
   ctx.releaseSessions();
   emitSettingsChanged(ctx);
   return view;

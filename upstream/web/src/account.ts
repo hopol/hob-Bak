@@ -148,9 +148,11 @@ export function clearAuthEntry(): void {
   history.replaceState(history.state, "", url);
 }
 
+/** 主对话里的引导关掉了 */
+export const WELCOME_CLOSED_KEY = "hob.welcome-closed";
 const LAST_USER_KEY = "hob.user";
 /** 按用户记的界面状态；同一个浏览器换了人登录就清掉。 */
-const PERSONAL_KEYS = ["hob.ui", "hob.groups.local", "hob.home.filter", "hob.home.order", "hob.push-prompt-dismissed"];
+const PERSONAL_KEYS = ["hob.ui", "hob.groups.local", "hob.home.filter", "hob.home.order", "hob.push-prompt-dismissed", WELCOME_CLOSED_KEY];
 
 export function forgetPreviousUser(userId: string): boolean {
   const last = localStorage.getItem(LAST_USER_KEY);

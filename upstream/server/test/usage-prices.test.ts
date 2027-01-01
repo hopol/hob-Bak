@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { indexLimits, indexPrices, UsagePrices } from "../src/usage-prices.ts";
+import { indexFacts, indexPrices, UsagePrices } from "../src/usage-prices.ts";
 
 /** models.dev 的 api.json 形状：服务商 id → { models: { 模型 id: { cost } } }，单价是美元 / 百万 token。 */
 const CATALOG = {
@@ -115,10 +115,13 @@ describe("价格表", () => {
   it("同一份数据记下每个模型的上下文和输出上限，厂商自己那家优先；旧文件没有上限时重拉一次补上", async () => {
     const withLimits = {
       someproxy: { models: { "big-model": { id: "big-model", limit: { context: 200_000, output: 8_000 } } } },
-      google: { models: { "big-model": { id: "big-model", limit: { context: 1_048_576, output: 65_536 }, cost: { input: 3, output: 15 } } } },
+      google: { models: { "big-model": { id: "big-model", limit: { context: 1_048_576, output: 65_536 }, cost: { input: 3, output: 15 }, modalities: { input: ["text", "image"], output: ["text"] }, reasoning: true, tool_call: true, release_date: "2026-10-01" } } },
       other: { models: { "no-output": { id: "no-output", limit: { context: 32_000 } }, "no-limit": { id: "no-limit" } } },
     };
-    expect(indexLimits(withLimits)).toEqual({ "big-model": { context: 1_048_576, output: 65_536 }, "no-output": { context: 32_000, output: 0 } });
+    expect(indexFacts(withLimits)).toEqual({
+      "big-model": { context: 1_048_576, output: 65_536, image: true, reasoning: true, chat: true, released: "2026-10-01", price: 15 },
+      "no-output": { context: 32_000, output: 0, image: false, reasoning: false, chat: false, released: "", price: 0 },
+    });
 
     const home = tempHome();
     try {
@@ -130,12 +133,15 @@ describe("价格表", () => {
       expect(table.limitsOf("big-model")).toBeUndefined();
       await table.ensure();
       expect(calls.n).toBe(1);
-      expect(table.limitsOf("big-model")).toEqual({ context: 1_048_576, output: 65_536 });
+      expect(table.limitsOf("big-model")).toMatchObject({ context: 1_048_576, output: 65_536 });
+      // 中转站的名字带着厂商前缀、日期和尾巴也认得
+      for (const id of ["google/big-model", "Big-Model-20261001", "vendor/big-model:free", "big-model-latest"]) expect(table.factsOf(id)?.price).toBe(15);
+      expect(table.factsOf("bigger-model")).toBeUndefined();
       // 重启后直接用存下来的，不再拉
       const again = new UsagePrices({ home, fetchImpl: okFetch(withLimits, calls), now: () => Date.parse("2026-11-01T02:00:00.000Z") });
       await again.ensure();
       expect(calls.n).toBe(1);
-      expect(again.limitsOf("big-model")).toEqual({ context: 1_048_576, output: 65_536 });
+      expect(again.limitsOf("big-model")).toMatchObject({ context: 1_048_576, output: 65_536 });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

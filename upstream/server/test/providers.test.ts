@@ -137,17 +137,8 @@ describe("服务商", () => {
       const models = (await (await app.request("/api/models", { headers: { cookie } })).json()) as ModelsView;
       expect(models.models.map((model) => model.ref)).toContain("my-proxy/gpt-x");
 
-      // 把它加进名单
-      const { revision } = hob.runtime.settings.get();
-      const patch = await app.request("/api/settings", {
-        method: "PUT",
-        headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({
-          revision,
-          patch: { models: { roster: [...hob.runtime.settings.settings.models.roster, { ref: "my-proxy/gpt-x", note: "" }] } },
-        }),
-      });
-      expect(patch.status).toBe(200);
+      // 接好就在可用模型里，不用再挑一遍
+      expect(hob.runtime.settings.settings.models.roster.map((entry) => entry.ref)).toEqual(["hob-faux/faux-1", "my-proxy/gpt-x"]);
 
       // 删掉服务商：Key 一起没了，名单里的模型变不可用但还在
       const removed = await app.request("/api/providers/my-proxy", { method: "DELETE", headers: { cookie } });
@@ -377,6 +368,7 @@ describe("拉模型列表", () => {
     const calls: { url: string; headers: Record<string, string> }[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
+      if (url.includes("models.dev")) return new Response("{}", { status: 404 });
       calls.push({ url, headers: { ...((init?.headers ?? {}) as Record<string, string>) } });
       if (url.includes("fail.test")) {
         return new Response(JSON.stringify({ error: { message: "bad token sk-put-header-secret" } }), { status: 401 });
@@ -567,7 +559,7 @@ describe("没有服务商", () => {
         expect(firstView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
         expect(firstView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "medium" });
 
-        // 已有可用模型和默认设置时，再加服务商不覆盖既有名单和默认模型
+        // 已有可用模型和默认设置时，再加服务商只追加它的模型，默认模型不动
         const second = await app.request("/api/providers/other-proxy", {
           method: "PUT",
           headers: { cookie, "content-type": "application/json" },
@@ -582,7 +574,7 @@ describe("没有服务商", () => {
         });
         expect(second.status).toBe(200);
         const secondView = (await second.json()) as ProvidersView;
-        expect(secondView.settings.settings.models.roster.map((entry) => entry.ref)).toEqual(["my-proxy/gpt-first", "my-proxy/gpt-second"]);
+        expect(secondView.settings.settings.models.roster.map((entry) => entry.ref)).toEqual(["my-proxy/gpt-first", "my-proxy/gpt-second", "other-proxy/other-model"]);
         expect(secondView.settings.settings.models.conversation).toEqual({ ref: "my-proxy/gpt-first", thinking: "high" });
         expect(secondView.settings.settings.models.work).toEqual({ ref: "my-proxy/gpt-first", thinking: "medium" });
       } finally {
@@ -593,7 +585,7 @@ describe("没有服务商", () => {
     }
   });
 
-  it("还没有可用模型时，保存内置服务商也会自动加入一个可用模型并设为默认", async () => {
+  it("还没有可用模型时，保存内置服务商也会把它的模型加进来并选好默认", async () => {
     const home = mkdtempSync(join(tmpdir(), "hob-builtin-first-"));
     try {
       const config: HobConfig = { passwordHash: hashPassword("test"), cookieSecret: "y", host: "127.0.0.1", port: 0 };
@@ -608,11 +600,11 @@ describe("没有服务商", () => {
         });
         expect(res.status).toBe(200);
         const view = (await res.json()) as ProvidersView;
-        expect(view.settings.settings.models.roster).toHaveLength(1);
-        const ref = view.settings.settings.models.roster[0]!.ref;
-        expect(ref.startsWith("deepseek/")).toBe(true);
-        expect(view.settings.settings.models.conversation.ref).toBe(ref);
-        expect(view.settings.settings.models.work.ref).toBe(ref);
+        const refs = view.settings.settings.models.roster.map((entry) => entry.ref);
+        expect(refs.length).toBeGreaterThan(0);
+        expect(refs.every((ref) => ref.startsWith("deepseek/"))).toBe(true);
+        expect(refs).toContain(view.settings.settings.models.conversation.ref);
+        expect(refs).toContain(view.settings.settings.models.work.ref);
       } finally {
         runtime.router.disposeAll();
       }
@@ -832,6 +824,7 @@ describe("P0-1 ~ P0-8 二轮补修核心回归", () => {
           headers[k.toLowerCase()] = v;
         }
       }
+      if (String(input).includes("models.dev")) return new Response("{}", { status: 404 });
       sent.push({ url: String(input), headers });
       return new Response(JSON.stringify({ data: [{ id: "m1" }] }), { status: 200 });
     }) as typeof fetch;

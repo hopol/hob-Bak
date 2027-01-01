@@ -287,11 +287,10 @@ export function createRuntime(options: CreateRuntimeOptions): HobRuntime {
     settings,
     pi: options.pi,
     catalog: models,
-    // 有的网关在模型名前面带上厂商。没拉过那份表就等一下，拉不到不耽误保存
-    outputLimit: async (id) => {
-      const find = () => prices.limitsOf(id) ?? prices.limitsOf(id.split("/").at(-1)!);
-      if (!find()) await Promise.race([prices.ensure(), sleep(3000, undefined, { ref: false })]);
-      return find()?.output || undefined;
+    // 没拉过那份表就等一下，拉不到不耽误保存
+    facts: async (id) => {
+      if (!prices.factsOf(id)) await Promise.race([prices.ensure(), sleep(6000, undefined, { ref: false })]);
+      return prices.factsOf(id);
     },
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
   });

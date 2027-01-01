@@ -205,8 +205,10 @@ describe("首次使用引导卡片", () => {
       expect(html).toContain("请稍后再试。如仍无法使用，请联系管理员。");
       expect(html).not.toMatch(/添加一个模型|添加服务商/);
     }
-    const inviting = (pages: string[]) => {
-      for (const html of pages) {
+    // 首页是一张卡片，对话里直接就是三步
+    const inviting = ([home, phone, chat]: string[]) => {
+      expect(chat).toMatch(/welcome-step[\s\S]*添加服务商[\s\S]*配置模型[\s\S]*开始对话/);
+      for (const html of [home, phone]) {
         expect(html).toMatch(/添加一个模型[\s\S]*填写自己的 API Key 后即可开始对话。[\s\S]*hob-btn-primary[^>]*>添加服务商/);
         expect(html).not.toContain("暂不可用");
       }
@@ -225,8 +227,7 @@ describe("首次使用引导卡片", () => {
   });
 
   it("对话页没配模型时发消息后，报错可点击且前往设置卡片仍保留", () => {
-    const emptyHtml = renderToStaticMarkup(<Chat />);
-    expect(emptyHtml).toContain("添加服务商");
+    expect(renderToStaticMarkup(<Chat />)).toMatch(/aria-current="step"[\s\S]*添加服务商/);
 
     state.items = {
       hob: [
@@ -247,5 +248,11 @@ describe("首次使用引导卡片", () => {
     const readyHtml = renderToStaticMarkup(<Chat />);
     expect(readyHtml).not.toContain("class=\"setup\"");
     expect(readyHtml).not.toContain("setup-stay");
+
+    // 模型已经有了、还没说过话：没有步骤，只有三件点了就开始的事
+    state.items = { hob: [] };
+    const freshHtml = renderToStaticMarkup(<Chat />);
+    expect(freshHtml).not.toContain("welcome-step");
+    expect(freshHtml.match(/class="opt welcome-start"/g)).toHaveLength(3);
   });
 });

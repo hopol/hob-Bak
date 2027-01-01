@@ -7,9 +7,10 @@ import { readGroupDefaultModel } from "../../../shared/group-models.ts";
 import type { AssistantSummary, AssistantTopicSummary, GroupSummary, ModelInfo, ModelPick, ModelSettings, TopicConfigView } from "../../../shared/types.ts";
 import { Icon } from "../icons.tsx";
 import { BrandIcon, brandForRef } from "../brand-icons.tsx";
-import { fitThinking, modelName, rosterOptions, usableRoster } from "../model-list.ts";
+import { fitThinking, modelName, pickGroups, usableRoster } from "../model-list.ts";
 import {
   assistantSessionKey,
+  ensureInRoster,
   loadAssistantTopicConfig,
   loadGroupProfile,
   loadModels,
@@ -87,7 +88,7 @@ export function composerModelHelper(params: {
       if (a?.models?.[role]) return t("跟随助手 · {model}", { model: nameOf(a.models[role]!.ref) });
       return t("跟随全局 · {model}", { model: nameOf(settings[role].ref) });
     }
-    return t("跟随全局（{name}）", { name: nameOf(settings[role].ref) });
+    return t("跟随全局 · {name}", { name: nameOf(settings[role].ref) });
   };
   const current = (role: Role): string => {
     const pick = own(role);
@@ -151,6 +152,8 @@ export function ComposerPlus({
   const [models, setModels] = useState<ModelInfo[] | null>(null);
   // 首页是照片、文件、对话模型、任务模型；点模型那行换成那一种的模型列表
   const [page, setPage] = useState<"main" | Role>("main");
+  const [query, setQuery] = useState("");
+  const [opened, setOpened] = useState<string[]>([]);
   const pageRef = useRef<"main" | Role>("main");
   pageRef.current = page;
   const menu = useMenu("left", {
@@ -186,7 +189,8 @@ export function ComposerPlus({
   }, [a?.id, topic?.id, g?.id]);
   const settings = s.settings.settings.models;
   const roster = usableRoster(settings.roster, models ?? undefined);
-  const switchable = Boolean(models && roster.length > 1 && (g || a));
+  const switchable = Boolean(models && models.length > 1 && (g || a));
+  const groups = pickGroups(roster, models ?? [], query, opened);
 
   const parentGroup = isGroupTopic ? s.groups.find((item) => item.id === g!.parentId) : undefined;
   const roles = g
@@ -204,6 +208,7 @@ export function ComposerPlus({
 
   const choose = async (role: Role, ref: string) => {
     menu.close();
+    if (!(await ensureInRoster(models?.find((model) => model.ref === ref)))) return;
     await save(role, ref, { patchGroup, patchAssistantTopicConfig, patchAssistant, loadGroupProfile, setNotice });
   };
   const pickFiles = () => { menu.close(); input.current?.click(); };
@@ -214,6 +219,17 @@ export function ComposerPlus({
     if (files.length) onFiles(files);
   };
 
+  const chosen = page === "main" ? "" : own(page)?.ref ?? "";
+  // 选着的那个后来停了：照实列在最后
+  const gone = chosen && models && !models.some((model) => model.ref === chosen) ? chosen : "";
+  const row = (ref: string, label: string, icon: string) => (
+    <button key={ref || "follow"} role="menuitemradio" aria-checked={ref === chosen} onClick={() => void choose(page as Role, ref)}>
+      <BrandIcon size={28} brand={brandForRef(icon, models ?? [], s.settings.settings.providers)} />
+      <span>{label}</span>
+      {ref === chosen ? <Icon name="check" size={17} /> : null}
+    </button>
+  );
+
   return (
     <>
       <button
@@ -222,7 +238,7 @@ export function ComposerPlus({
         title={switchable ? undefined : t("加文件（也可粘贴截图）")}
         aria-label={switchable ? t("更多") : t("加文件（也可粘贴截图）")}
         aria-expanded={switchable ? menu.menu !== null : undefined}
-        onClick={(event) => { if (!switchable) { pickFiles(); return; } setPage("main"); menu.toggle("plus", event.currentTarget); }}
+        onClick={(event) => { if (!switchable) { pickFiles(); return; } setPage("main"); setQuery(""); setOpened([]); menu.toggle("plus", event.currentTarget); }}
       >
         <Icon name="plus" size={19} />
       </button>
@@ -239,13 +255,19 @@ export function ComposerPlus({
           </> : <>
             <button role="menuitem" className="pm-back" onClick={() => setPage("main")}><span className="pm-ic"><Icon name="left" size={19} /></span><span>{roles.find(([role]) => role === page)![2]}</span></button>
             {/* 模型多了只滚列表，返回那行留在顶上 */}
-            <div className="pm-list">{[{ value: "", label: follow(page) }, ...rosterOptions(roster, own(page)?.ref, models ?? undefined)].map((option) => (
-              <button key={option.value || "follow"} role="menuitemradio" aria-checked={option.value === (own(page)?.ref ?? "")} onClick={() => void choose(page, option.value)}>
-                <BrandIcon size={28} brand={brandForRef(option.value || inheritedRef(page), models ?? [], s.settings.settings.providers)} />
-                <span>{option.label}</span>
-                {option.value === (own(page)?.ref ?? "") ? <Icon name="check" size={17} /> : null}
-              </button>
-            ))}</div>
+            {(models?.length ?? 0) > 8 ? <label className="pm-find"><Icon name="search" size={15} /><input value={query} placeholder={t("搜索模型")} onChange={(event) => setQuery(event.target.value)} /></label> : null}
+            <div className="pm-list">
+              {query.trim() ? null : row("", follow(page), inheritedRef(page))}
+              {groups.map((group) => (
+                <div key={group.provider} role="group" aria-label={group.name}>
+                  {groups.length > 1 ? <div className="pm-group">{group.name}</div> : null}
+                  {group.models.map((model) => row(model.ref, model.name, model.ref))}
+                  {group.more ? <button role="menuitem" className="pm-more" onClick={() => setOpened((list) => [...list, group.provider])}>{t("显示全部 {n} 个模型", { n: group.models.length + group.more })}</button> : null}
+                </div>
+              ))}
+              {gone && !query.trim() ? row(gone, modelName(gone, models ?? undefined), gone) : null}
+              {query.trim() && !groups.length ? <div className="pm-group">{t("没有匹配的模型。")}</div> : null}
+            </div>
           </>}
         </div>,
         document.body,

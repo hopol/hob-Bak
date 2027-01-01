@@ -151,7 +151,7 @@ describe.skipIf(!findChromeExecutable())("desktop agent theatrics in Chrome", ()
     } finally { await page.close(); }
   });
 
-  it("disables motion under reduced-motion, keeps ownership glow and hides on takeover", async () => {
+  it("disables motion under reduced-motion and hides on takeover", async () => {
     const page = await open();
     try {
       await page.emulateMedia({ reducedMotion: "reduce" });
@@ -159,7 +159,6 @@ describe.skipIf(!findChromeExecutable())("desktop agent theatrics in Chrome", ()
       await page.clock.runFor(4_000);
       expect(await page.locator(".desktop-agent-cursor").getAttribute("style")).toContain("translate(300px, 200px)");
       expect(await page.locator(".desktop-agent-cursor").evaluate((el) => getComputedStyle(el).transitionProperty)).toBe("opacity");
-      expect(await page.locator(".desktop-agent-glow-edge").evaluate((el) => getComputedStyle(el).animationName)).toBe("none");
       await emit(page, { type: "desktop-control", screen: "other", taken: true });
       await waitActive(page, true);
       await emit(page, { type: "desktop-control", screen: "desk", taken: true });

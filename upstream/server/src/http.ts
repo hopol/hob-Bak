@@ -28,6 +28,7 @@ import type {
   FileMeta,
   JobStatus,
   ModelThinkingPatch,
+  ProviderConnect,
   PluginModelOverridePatch,
   ModelsView,
   PushSubscriptionJson,
@@ -38,6 +39,7 @@ import type {
 } from "../../shared/types.ts";
 import { CARD_TICKET_PATH, openCardTicket, readCardPage } from "./card-page.ts";
 import { MAX_APP_CARD_ACTION_BODY_BYTES, MAX_CARD_ACTION_BODY_BYTES, MAX_CARD_VALUES_BODY_BYTES } from "./cards.ts";
+import { connectProvider } from "./provider-connect.ts";
 import { answerApproval, answerCard, archiveAssistant, retirePluginCards, createFromDraft, dismissDraft, enableAssistantTopics, saveCardValues, updateAssistant } from "./actions.ts";
 import { iconUploadExt } from "./app-icon.ts";
 import { AppMissingConfigError } from "./app-env.ts";
@@ -2134,6 +2136,15 @@ export function createApp(runtime: HobRuntime, options: { webDir?: string; home:
     try {
       await testProviderSetting(settingsCtx, body);
       return c.json({ ok: true });
+    } catch (error) {
+      return settingsErr(c, error);
+    }
+  });
+
+  // 接一个模型服务：只给地址和 Key，协议、模型和默认都由服务器认好
+  app.post("/api/providers/connect", async (c) => {
+    try {
+      return c.json(await connectProvider(settingsCtx, (await c.req.json().catch(() => ({}))) as ProviderConnect));
     } catch (error) {
       return settingsErr(c, error);
     }

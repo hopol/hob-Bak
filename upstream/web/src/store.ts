@@ -7,7 +7,7 @@ import { parseRoute, type SettingsSection } from "./route.ts";
 import { openDesktopFullscreen } from "./ui-state.ts";
 import { settingsAskPrompt } from "./settings-nav.ts";
 import { mergeCardList, mergeCardRecord } from "./card-merge.ts";
-import { homeLayout, sessionEndedMark, type HomeLayout } from "./home.ts";
+import { hasHomeHistory, homeLayout, sessionEndedMark, type HomeLayout } from "./home.ts";
 import { clampSideWidth, SIDE_WIDTH_MAX, SIDE_WIDTH_MIN } from "./sidebar-resize.ts";
 import { useRef, useSyncExternalStore } from "react";
 import { setGeneratedAvatarCharacters } from "../../shared/avatar-series.ts";
@@ -19,6 +19,7 @@ import { cleanupSettings } from "../../shared/cleanup.ts";
 import { feedSettings } from "../../shared/feed.ts";
 import { proactiveSettings } from "../../shared/proactive.ts";
 import { localMemoryIssueText } from "../../shared/local-memory.ts";
+import { rosterEntry } from "./model-list.ts";
 import { currentLocale, localeFromBrowser, setLocale as setSharedLocale, t, tIn, type Locale } from "../../shared/i18n.ts";
 import { conversationTarget } from "../../shared/push-target.ts";
 import type { AuthInfo, Me } from "../../shared/accounts.ts";
@@ -96,6 +97,9 @@ import type {
   ModelThinkingView,
   Profile,
   ProviderImportView,
+  ModelInfo,
+  ProviderConnect,
+  ProviderConnected,
   ProvidersView,
   PushView,
   Routine,
@@ -163,7 +167,7 @@ export type SettingsSub =
   | { kind: "model"; ref: string; title: string }
   | { kind: "addModels"; title: string }
   | { kind: "provider"; id: string; title: string }
-  | { kind: "addProvider"; title: string }
+  | { kind: "addProvider"; title: string; manual?: boolean }
   | { kind: "importProviders"; title: string; targetId?: string }
   | { kind: "skill"; key: string; title: string }
   | { kind: "importSkills"; title: string }
@@ -338,6 +342,7 @@ export interface State {
   /** 自己做的头像（预设的在前端代码里）：火苗下挑头像用，同时登记进 shared/faces 的表 */
   faces: Face[];
   knowledge: { category: string; q: string; kind: KnowledgeGroup | ""; assistantId: string; entries: (KnowledgeEntry & { snippet?: string })[]; collections: KnowledgeCollection[]; collectionsLoaded: boolean; hasMore: boolean; loading: boolean; error: string | null };
+  making: "assistant" | "app" | null; // 开着哪个「新建」小窗
   section: SettingsSection | null; // 设置页当前分栏；null = 手机上的列表（桌面当通用看）
   sub: SettingsSub | null; // 分栏里再进一层（模型详情、添加模型）；null = 分栏本身
   settingsAnchor: "backup" | "storage" | null; // #/settings/backup 或 #/settings/storage 的锚点定位
@@ -575,6 +580,7 @@ function initial(): State {
     routines: [],
     approvals: {},
     drafts: {},
+    making: null,
     ideas: [],
       cards: {},
     settings: { revision: 0, settings: EMPTY_SETTINGS },
@@ -1008,6 +1014,12 @@ async function writeSettings(patch: SettingsPatch, quiet = false): Promise<boole
   return ok;
 }
 
+/** 选了还不在可用模型里的：先加进去，再去选它。 */
+export function ensureInRoster(model: ModelInfo | undefined): Promise<boolean> {
+  if (!model || state.settings.settings.models.roster.some((entry) => entry.ref === model.ref)) return Promise.resolve(true);
+  return saveSettings((settings) => ({ models: { roster: [...settings.models.roster, rosterEntry(model)] } }));
+}
+
 export async function changePassword(old: string, next: string): Promise<string | null> {
   try {
     await api.changePassword(old, next);
@@ -1207,6 +1219,18 @@ export async function saveProvider(
     return { ok: true, view: await adoptProviders(await api.putProvider(id, body)) };
   } catch (e) {
     return { ok: false, error: errText(e) };
+  }
+}
+
+/** 接一个模型服务：只给地址和 Key。 */
+export async function connectProvider(body: ProviderConnect): Promise<{ ok: true; done: ProviderConnected } | { ok: false; error: string; code?: string }> {
+  try {
+    const done = await api.connectProvider(body);
+    await adoptProviders(done.view);
+    return { ok: true, done };
+  } catch (e) {
+    const code = e instanceof ApiError ? e.body?.code : undefined;
+    return { ok: false, error: errText(e), ...(typeof code === "string" ? { code } : {}) };
   }
 }
 
@@ -1954,6 +1978,9 @@ async function loadBootstrap(reconnect = false) {
       ...(typeof boot.feedUnreadCount === "number" ? { feedUnreadCount: boot.feedUnreadCount } : {}),
     });
     applyLocale(state.locale);
+    // 刚来的，地址里也没说去哪：直接进主对话，引导在那里
+    const primary = boot.assistants.find((a) => a.primary);
+    if (!reconnect && state.page === "main" && !state.sel && !state.gsel && /^#?\/?$/.test(location.hash) && primary && !boot.feedUnreadCount && !hasHomeHistory(state)) void select(primary.id);
     // 直接打开了某张登录卡的云桌面（手机应用内嵌的整页）
     const login = !reconnect && bootRoute.login ? state.approvals[bootRoute.login] : undefined;
     if (login?.status === "pending") openLoginDesktop(login.id, login.assistantId, login.browserHandoff?.screenId ?? login.login?.screenId, login.browserHandoff?.url, login.browserHandoff?.reload);
@@ -4928,14 +4955,9 @@ export function focusComposer() {
   set({ nonce: next, focusComposerNonce: next, mobile: "chat", sheet: false });
 }
 
-/** 新建助手：进主助手的对话，输入框写好开头（助手由主助手按对话创建）。 */
-export function newAssistant() {
-  const primary = state.assistants.find((a) => a.primary);
-  if (!primary) return;
-  void select(primary.id);
-  setText(t("我想创建一个专属助手，负责："));
-  focusComposer();
-}
+/** 新建助手、做一个应用：先问清楚要什么，再由主助手去做。 */
+export function openMake(making: "assistant" | "app") { set({ making }); }
+export function closeMake() { set({ making: null }); }
 
 /** 首次上手的例子：点一下就发给主助手，打开对话看它做；输入框里写了一半的不动。 */
 export function startWithPrimary(prompt: string) {
@@ -6038,13 +6060,13 @@ export function openSettings() {
   set({ page: "settings", section: null, sub: null, settingsAnchor: null, sheet: false, panelStack: [], scrollTarget: null, ...CLEAR_APP_STATE, ...CLEAR_FEED_STATE, settingsReturn: null, settingsOrigin });
 }
 
-/** 从首页或对话报错直接打开「添加服务商」表单。 */
-export function openAddProvider() {
+/** 从首页或对话报错直接打开「添加服务商」表单；manual 是自己定协议和模型的那张。 */
+export function openAddProvider(manual = false) {
   const settingsOrigin = captureSettingsOrigin();
   set({
     page: "settings",
     section: "providers",
-    sub: { kind: "addProvider", title: t("添加服务商") },
+    sub: { kind: "addProvider", title: t("添加服务商"), ...(manual ? { manual } : {}) },
     settingsAnchor: null,
     sheet: false,
     panelStack: [],

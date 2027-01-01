@@ -12,7 +12,7 @@ import { Icon } from "../icons.tsx";
 import { MOCK_HOST, mockAppHtml } from "../mock-apps.ts";
 import { Avatar } from "../sprites.tsx";
 import {
-  MOCK, closeApp, controlApp, deleteApp, exportAppZip, focusComposer, getAppsListScroll, goHome, lastApp, loadAppConfig, loadAppKey, loadApps, loadPluginCatalog, openApp, openNotificationUrl, openPlugins, openSettingsSection, probeApp, publishApp, resetAppKey, rollbackMarketApp, select, setAppAccess, setAppAutostart, setAppDetail, setAppIcon, setAppPinned, setAppsListScroll, setNotice, setText, shallow, showAppInChat, updateMarketApp, useApp, useAppSelect,
+  MOCK, closeApp, controlApp, deleteApp, exportAppZip, getAppsListScroll, goHome, lastApp, loadAppConfig, loadAppKey, loadApps, loadPluginCatalog, openApp, openMake, openNotificationUrl, openPlugins, openSettingsSection, probeApp, publishApp, resetAppKey, rollbackMarketApp, setAppAccess, setAppAutostart, setAppDetail, setAppIcon, setAppPinned, setAppsListScroll, setNotice, shallow, showAppInChat, updateMarketApp, useApp, useAppSelect,
   type AppsProbe,
 } from "../store.ts";
 import { clock, fmtWhen } from "../util.ts";
@@ -148,13 +148,7 @@ export function Apps({ narrow, tab }: { narrow: boolean; tab?: boolean }) {
       title={t("暂无应用")}
       action={{
         label: t("让 Hob 做一个"),
-        onClick: () => {
-          goHome();
-          void select("hob").then(() => {
-            setText(t("帮我做一个应用："));
-            focusComposer();
-          });
-        },
+        onClick: () => openMake("app"),
       }}
       secondaryAction={{ label: t("浏览市场"), onClick: () => openPlugins(null, "market") }}
     />

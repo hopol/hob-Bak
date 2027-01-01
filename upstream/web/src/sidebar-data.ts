@@ -13,7 +13,7 @@ export function followingModel(source: InheritedGroupModel["source"], name: stri
         : source === "global"
           ? t("全局")
           : t("助手");
-  return { text: t("跟随{label} · {name}", { label, name }), option: t("跟随{label}（{name}）", { label, name }) };
+  return { text: t("跟随{label} · {name}", { label, name }) };
 }
 
 export function nextRoutine(routines: Routine[], timezone: string, now = new Date()): { routine: Routine; at: Date } | undefined {

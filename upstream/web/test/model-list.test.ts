@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ModelInfo } from "../../shared/types.ts";
-import { filterModels, fitThinking, groupByProvider, thinkingLevels } from "../src/model-list.ts";
+import { filterModels, fitThinking, groupByProvider, pickGroups, thinkingLevels } from "../src/model-list.ts";
 
 function model(provider: string, id: string, name = id): ModelInfo {
   return {
@@ -71,5 +71,15 @@ describe("思考档按模型", () => {
     expect(fitThinking(capped, "max")).toBe("xhigh");
     expect(fitThinking(capped, "medium")).toBe("medium");
     expect(fitThinking(undefined, "max")).toBe("max");
+  });
+});
+
+describe("选模型时怎么列", () => {
+  const models = [model("a", "one"), model("a", "two"), model("b", "three"), model("b", "four")], roster = [{ ref: "b/four" }, { ref: "a/two" }];
+  const shape = (query = "", opened: string[] = []) => pickGroups(roster, models, query, opened).map((group) => [group.provider, group.models.map((one) => one.id), group.more]);
+  it("可用模型里靠前的那家排前面，其余的只数有几个", () => expect(shape()).toEqual([["b", ["four"], 1], ["a", ["two"], 1]]));
+  it("点了显示全部，或者在搜索，就都列出来", () => {
+    expect(shape("", ["b"])).toEqual([["b", ["four", "three"], 0], ["a", ["two"], 1]]);
+    expect(shape("one")).toEqual([["a", ["one"], 0]]);
   });
 });

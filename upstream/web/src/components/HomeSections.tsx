@@ -15,7 +15,7 @@ import { Icon } from "../icons.tsx";
 import { ChannelBadge } from "../channel-icons.tsx";
 import { Avatar, type AvatarMark } from "../sprites.tsx";
 import { useRows } from "../motion.ts";
-import { closePanelPages, jumpToJob, newAssistant, openAssistant, openAssistantTopic, openJobs, openRoutine, select, selectGroup, setHomeFilter, setHomeOrder, shallow, useAppSelect, type State } from "../store.ts";
+import { closePanelPages, jumpToJob, openMake, openAssistant, openAssistantTopic, openJobs, openRoutine, select, selectGroup, setHomeFilter, setHomeOrder, shallow, useAppSelect, type State } from "../store.ts";
 import { cronText, fmtElapsed, fmtList } from "../util.ts";
 import { useAssistantMenu } from "./AssistantMenu.tsx";
 import { useRowToPin, type PinDragTarget } from "./PinDrag.ts";
@@ -432,7 +432,7 @@ export const HomeSections = memo(function HomeSections({ size = 42, markSel = fa
       ) : null}
 
       {g.few && !g.searching && g.attention.length + g.rows.length + g.hidden.length === 1 ? (
-        <button className="list-row home-row home-add-row" onClick={newAssistant}>
+        <button className="list-row home-row home-add-row" onClick={() => openMake("assistant")}>
           <span className="home-add" style={{ width: size, height: size }}><Icon name="plus" size={18} /></span>
           <span className="main"><span className="nm">{t("添加助手")}</span><span className="pv">{t("负责一类事情，例如写作、理财、学习")}</span></span>
         </button>

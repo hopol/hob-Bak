@@ -65,7 +65,6 @@ async function resetHome() {
 
 describe("空、加载、出错三种状态（浏览器集成）", () => {
   it("对话页：接口慢 1 秒显示骨架不闪空状态；500 显示错误和重试并可恢复", async () => {
-    await resetHome();
     const slowPattern = "**/api/assistants/hob/items*";
     let mode: "slow" | "error" | "ok" = "slow";
     await page.route(slowPattern, async (route) => {
@@ -79,16 +78,16 @@ describe("空、加载、出错三种状态（浏览器集成）", () => {
       }
     });
 
+    // 刚装好的，打开就是主对话
     // 1) 1 秒延迟：>300ms 出现对话骨架，且期间不出现空状态
-    await page.locator(".pins .pin").first().click();
+    await resetHome();
     await page.waitForSelector(".hob-sk-chat", { timeout: 5000 });
-    expect(await page.locator(".hello").count()).toBe(0);
-    await page.waitForSelector(".hello", { timeout: 5000 });
+    expect(await page.locator(".welcome").count()).toBe(0);
+    await page.waitForSelector(".welcome", { timeout: 5000 });
 
     // 2) 重新打开并让接口返回 500：出现错误状态与重试按钮，顶栏和输入框保留
-    await resetHome();
     mode = "error";
-    await page.locator(".pins .pin").first().click();
+    await resetHome();
     await page.waitForSelector(".hob-error-state", { timeout: 5000 });
     expect(await page.locator(".chead").count()).toBe(1);
     expect(await page.locator(".comp").count()).toBe(1);
@@ -97,7 +96,7 @@ describe("空、加载、出错三种状态（浏览器集成）", () => {
     // 3) 点击重试恢复正常
     mode = "ok";
     await page.locator(".hob-error-state button", { hasText: "重试" }).click();
-    await page.waitForSelector(".hello", { timeout: 5000 });
+    await page.waitForSelector(".welcome", { timeout: 5000 });
     expect(await page.locator(".hob-error-state").count()).toBe(0);
     await page.unroute(slowPattern);
   }, TIMEOUT);
@@ -121,23 +120,23 @@ describe("空、加载、出错三种状态（浏览器集成）", () => {
     await page.waitForSelector(".rail-apps", { timeout: 5000 });
     await page.locator(".rail-apps").click();
     await page.waitForSelector(".hob-sk-cards", { timeout: 5000 });
-    expect(await page.locator(".hob-empty-state").count()).toBe(0);
-    await page.waitForSelector(".hob-empty-state", { timeout: 5000 });
-    expect(await page.locator(".hob-empty-state").innerText()).toContain("暂无应用");
-    expect(await page.locator(".hob-empty-state").innerText()).toContain("让 Hob 做一个");
+    expect(await page.locator(".apps-page .hob-empty-state").count()).toBe(0);
+    await page.waitForSelector(".apps-page .hob-empty-state", { timeout: 5000 });
+    expect(await page.locator(".apps-page .hob-empty-state").innerText()).toContain("暂无应用");
+    expect(await page.locator(".apps-page .hob-empty-state").innerText()).toContain("让 Hob 做一个");
 
     // 500 出错与重试恢复
     mode = "error";
     await page.goto(`${baseUrl}/`);
     await page.waitForSelector(".rail-apps", { timeout: 5000 });
     await page.locator(".rail-apps").click();
-    await page.waitForSelector(".hob-error-state", { timeout: 5000 });
-    expect(await page.locator(".hob-error-state").innerText()).toContain("模拟应用接口失败");
+    await page.waitForSelector(".apps-page .hob-error-state", { timeout: 5000 });
+    expect(await page.locator(".apps-page .hob-error-state").innerText()).toContain("模拟应用接口失败");
 
     mode = "ok";
-    await page.locator(".hob-error-state button", { hasText: "重试" }).click();
-    await page.waitForSelector(".hob-empty-state", { timeout: 5000 });
-    expect(await page.locator(".hob-empty-state").innerText()).toContain("暂无应用");
+    await page.locator(".apps-page .hob-error-state button", { hasText: "重试" }).click();
+    await page.waitForSelector(".apps-page .hob-empty-state", { timeout: 5000 });
+    expect(await page.locator(".apps-page .hob-empty-state").innerText()).toContain("暂无应用");
     await page.unroute(pattern);
   }, TIMEOUT);
 

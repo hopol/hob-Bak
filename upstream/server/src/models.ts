@@ -32,6 +32,7 @@ import {
 import { readGroupDefaultModel, readGroupMemberModel } from "../../shared/group-models.ts";
 import { t } from "../../shared/i18n.ts";
 import { contextText, scoresOf, scoreSummary } from "../../shared/model-note.ts";
+import { sharedName } from "../../shared/service.ts";
 import {
   THINKING_LEVELS,
   THINKING_TEXT,
@@ -211,7 +212,7 @@ export class ModelCatalog {
     const first = models.find((model) => model.provider === SHARED_PROVIDER);
     this.firstShared = first && `${first.provider}/${first.id}`;
     const nextList = models
-      .map((model) => infoOf(model, this.settings()))
+      .map((model) => ({ ...infoOf(model, this.settings()), providerName: model.provider === SHARED_PROVIDER ? sharedName() : runtime.getProvider?.(model.provider)?.name ?? model.provider }))
       .map((info) => { const { name, ...use } = this.sharedUses[info.ref] ?? {}; return { ...info, ...use, ...(name ? { name: t(name) } : {}) }; })
       .filter((model) => {
         const deadline = usability.get(model.provider);

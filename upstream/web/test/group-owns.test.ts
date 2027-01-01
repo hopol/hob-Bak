@@ -31,10 +31,10 @@ describe("群资源", () => {
   });
 
   it("继承模型文字按服务端来源显示", () => {
-    expect(followingModel("group", "模型甲")).toEqual({ text: "跟随本群 · 模型甲", option: "跟随本群（模型甲）" });
-    expect(followingModel("member", "模型戊")).toEqual({ text: "跟随本群 · 模型戊", option: "跟随本群（模型戊）" });
-    expect(followingModel("topic", "模型丁")).toEqual({ text: "跟随本话题默认 · 模型丁", option: "跟随本话题默认（模型丁）" });
-    expect(followingModel("assistant", "模型乙")).toEqual({ text: "跟随助手 · 模型乙", option: "跟随助手（模型乙）" });
+    expect(followingModel("group", "模型甲")).toEqual({ text: "跟随本群 · 模型甲" });
+    expect(followingModel("member", "模型戊")).toEqual({ text: "跟随本群 · 模型戊" });
+    expect(followingModel("topic", "模型丁")).toEqual({ text: "跟随本话题默认 · 模型丁" });
+    expect(followingModel("assistant", "模型乙")).toEqual({ text: "跟随助手 · 模型乙" });
     expect(followingModel("global", "模型丙").text).toBe("跟随全局 · 模型丙");
   });
 

@@ -396,7 +396,7 @@ function GroupPanel({ g, topic, mobile }: { g: GroupSummary; topic?: GroupSummar
                 options={[
                   {
                     value: "",
-                    label: follow?.option ?? t("跟随"),
+                    label: follow?.text ?? t("跟随"),
                     icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} />,
                   },
                   ...rosterOptions(settings.roster, isOwnOverride ? effective?.pick.ref : undefined, view?.models).map((option) => ({
@@ -921,7 +921,7 @@ function GroupMemberModels({ aid, groupId }: { aid: string; groupId: string }) {
       <Select aria-label={label} value={pick?.ref ?? ""} onChange={(ref) => {
         const thinking = fitThinking(view?.models.find((model) => model.ref === ref), settings.roster.find((entry) => entry.ref === ref)?.thinking ?? inherited?.pick.thinking ?? settings.conversation.thinking);
         void patchGroupMemberModels(target.id, aid, { model: ref ? { ref, thinking } : null }).then((failure) => { setError(failure ?? ""); if (!failure) void loadGroupProfile(target.id); });
-      }} options={[{ value: "", label: follow?.option ?? t("跟随"), icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> }, ...rosterOptions(settings.roster, pick?.ref, view?.models).map((option) => ({ ...option, icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} /> }))]} />
+      }} options={[{ value: "", label: follow?.text ?? t("跟随"), icon: <BrandIcon size={20} brand={brandForRef(inherited?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> }, ...rosterOptions(settings.roster, pick?.ref, view?.models).map((option) => ({ ...option, icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} /> }))]} />
     </label>
     {error ? <div className="badline">{t("保存失败：{error}", { error })}</div> : null}
   </div>;
@@ -1065,7 +1065,7 @@ function TopicModels({ groupId, assistantId, topicId }: { groupId?: string; assi
     const inherited = def?.source === "topic" ? def.inherited : def?.source === "group" ? { source: "group" as const, pick: def.pick } : undefined;
     const inheritedName = inherited ? nameOf(inherited.pick.ref) : "";
     const followText = inherited ? t("跟随群 · {model}", { model: inheritedName }) : t("跟随各成员");
-    const followOption = inherited ? t("跟随群（{name}）", { name: inheritedName }) : t("跟随各成员");
+    const followOption = inherited ? t("跟随群 · {name}", { name: inheritedName }) : t("跟随各成员");
     const shownPick = def && def.source !== "eachMember" ? def.pick : undefined;
     const saveGroupDefault = (ref: string | null) => {
       const thinking = ref
@@ -1137,7 +1137,7 @@ function TopicModels({ groupId, assistantId, topicId }: { groupId?: string; assi
                   displayIcon={effective ? <BrandIcon size={20} brand={brandForRef(effective.pick.ref, view?.models, s.settings.settings.providers)} /> : undefined}
                   onChange={(ref) => saveMember(m.id, ref || null)}
                   options={[
-                    { value: "", label: follow?.option ?? t("跟随"), icon: <BrandIcon size={20} brand={brandForRef(inheritedMember?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> },
+                    { value: "", label: follow?.text ?? t("跟随"), icon: <BrandIcon size={20} brand={brandForRef(inheritedMember?.pick.ref ?? "", view?.models, s.settings.settings.providers)} /> },
                     ...rosterOptions(settings.roster, isTopicMember ? effective?.pick.ref : undefined, view?.models).map((option) => ({
                       ...option,
                       icon: <BrandIcon size={20} brand={brandForRef(option.value, view?.models, s.settings.settings.providers)} />,
@@ -1180,8 +1180,8 @@ function TopicModels({ groupId, assistantId, topicId }: { groupId?: string; assi
             : t("跟随助手");
           const followOption = inherited
             ? inherited.source === "assistant"
-              ? t("跟随助手（{name}）", { name: inheritedName })
-              : t("跟随全局（{name}）", { name: inheritedName })
+              ? t("跟随助手 · {name}", { name: inheritedName })
+              : t("跟随全局 · {name}", { name: inheritedName })
             : t("跟随助手");
           const shownName = effective ? nameOf(effective.pick.ref) : "";
           const roster = key === "work" && assistant?.models?.allowed?.length
@@ -1740,7 +1740,7 @@ function AssistantPickPage({ field }: { field: AssistantPick }) {
   const key = field === "conversationModel" ? "conversation" : "work";
   const fallback = globals[key].thinking;
   const options = [
-    { ref: "", label: t("跟随全局（{name}）", { name: nameOf(globals[key].ref) }), icon: brandOf(globals[key].ref) },
+    { ref: "", label: t("跟随全局 · {name}", { name: nameOf(globals[key].ref) }), icon: brandOf(globals[key].ref) },
     ...rosterOptions(roster, models[key]?.ref, view?.models).map(({ value, label }) => ({ ref: value, label, icon: brandOf(value) })),
   ];
   const pick = (ref: string) => {
@@ -1787,7 +1787,7 @@ function AssistantModelRows({ aid }: { aid: string }) {
   const roleRow = (label: string, key: "conversation" | "work") => (
     <AttrRow
       label={label}
-      value={models[key]?.ref ? nameOf(models[key]!.ref) : t("跟随全局（{name}）", { name: nameOf(globals[key].ref) })}
+      value={models[key]?.ref ? nameOf(models[key]!.ref) : t("跟随全局 · {name}", { name: nameOf(globals[key].ref) })}
       onClick={() => openAssistantPick(key === "conversation" ? "conversationModel" : "workModel")}
     />
   );

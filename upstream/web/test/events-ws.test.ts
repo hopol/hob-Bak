@@ -390,7 +390,8 @@ describe("全局实时连接（WebSocket 优先，不支持时退回 SSE）", ()
     expect(statuses).toEqual(["open", "down", "reconnect"]);
     expect(store.liveConnected()).toBe(true);
     expect(store.getState().offline).toBeNull();
-    expect(visibility).toHaveBeenCalledWith(expect.any(String), true, null, undefined);
+    // 新账号打开就在主对话里，报的是它
+    expect(visibility).toHaveBeenCalledWith(expect.any(String), true, "assistant:a-fjl7", undefined);
     await vi.waitFor(() => expect(bootstrap.mock.calls.length).toBe(bootstraps + 1));
     expect(consoleError).toHaveBeenCalled();
 

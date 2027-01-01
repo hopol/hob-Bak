@@ -98,6 +98,8 @@ import type {
   OwnerNodeRef,
   PluginModelOverridePatch,
   ModelThinkingSaved,
+  ProviderConnect,
+  ProviderConnected,
   PluginAuthPromptView,
   PluginCliStatusView,
   PluginProviderModelView,
@@ -385,6 +387,7 @@ export interface HobApi {
   claude(): Promise<ClaudeCodeView>;
   saveClaude(revision: number, claude: ClaudeCodeSettings): Promise<ClaudeCodeView>;
   putProvider(id: string, body: unknown): Promise<ProvidersView>;
+  connectProvider(body: ProviderConnect): Promise<ProviderConnected>;
   putThinking(body: ModelThinkingPatch): Promise<ModelThinkingSaved>;
   deleteProvider(id: string): Promise<ProvidersView>;
   testProvider(body: { kind: "builtin" | "custom"; id?: string; api?: string; baseUrl?: string; apiKey?: string }): Promise<void>;
@@ -770,6 +773,7 @@ export const realApi: HobApi = {
   deleteApp: (id) => req<{ ok: true }>(`api/apps/${encodeURIComponent(id)}`, { method: "DELETE" }),
   searchHistory: (query) => req<HistorySearchResult>(`api/history/search?query=${encodeURIComponent(query)}`),
   putProvider: (id, body) => req<ProvidersView>(`api/providers/${encodeURIComponent(id)}`, json(body, "PUT")),
+  connectProvider: (body) => req<ProviderConnected>("api/providers/connect", json(body)),
   putThinking: (body) => req<ModelThinkingSaved>("api/models/thinking", json(body, "PUT")),
   deleteProvider: (id) => req<ProvidersView>(`api/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
   testProvider: (body) => req<void>("api/providers/test", json(body)),

@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   select: vi.fn(),
   openRoutine: vi.fn(),
   closePanelPages: vi.fn(),
-  newAssistant: vi.fn(),
+  openMake: vi.fn(),
   openStars: vi.fn(),
   openKnowledge: vi.fn(),
   openPlugins: vi.fn(),

@@ -159,7 +159,7 @@ async function installPushMock(page: Page) {
 }
 
 describe("全新安装首次配模型端到端", () => {
-  it("登录 → 首页卡片 → 添加服务商 → 自动回首页 → 发第一句话 → 收到回复后才弹通知", async () => {
+  it("登录 → 主对话里三步：添加服务商、配置模型、开始对话 → 收到回复后才弹通知", async () => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
     const page = await context.newPage();
     page.setDefaultTimeout(30_000);
@@ -169,42 +169,29 @@ describe("全新安装首次配模型端到端", () => {
       await page.locator('input[type="password"]').fill("testpass");
       await page.getByRole("button", { name: "登录" }).click();
 
-      // 1. 未配模型时，首页显示「添加一个模型」卡片，没有输入框、推荐、统计卡和通知弹窗
-      await page.waitForSelector(".home-setup");
-      expect(await page.locator(".home-setup-t").innerText()).toBe("添加一个模型");
-      expect(await page.locator(".home-ask").count()).toBe(0);
-      expect(await page.locator(".hs-tiles").count()).toBe(0);
+      // 1. 刚装好直接进主对话，三步的卡片在对话里，不用去设置页，也没有通知弹窗
+      await page.waitForSelector("main.chat .welcome");
+      expect(await page.locator(".welcome-step").allInnerTexts()).toEqual(["1\n添加服务商", "2\n配置模型", "3\n开始对话"].map((text) => expect.stringContaining(text.split("\n")[1]!)));
       expect(await page.locator(".push-prompt").count()).toBe(0);
 
-      // 2. 点卡片主按钮直接打开添加服务商表单（无多余说明句，新建不显示标识）
-      await page.locator(".home-setup button").click();
-      await page.getByRole("button", { name: /兼容接口/ }).click();
-      expect(await page.locator(".provider-heading").innerText()).not.toContain("标识");
-      const inputs = page.locator(".setmain .formcard input");
-      await inputs.nth(0).fill("本地演示");
-      await inputs.nth(1).fill(fakeOpenAi.url);
-      await inputs.nth(2).fill("sk-demo");
+      // 2. 填地址和 Key，点一下连接：不用选协议、挑模型，接着就是第二步，两个默认模型已经选好
+      await page.locator("#connect-url").fill(fakeOpenAi.url);
+      await page.locator("#connect-key").fill("sk-demo");
+      await page.getByRole("button", { name: "立即连接" }).click();
+      await page.waitForSelector(".welcome-model");
+      expect(await page.locator(".welcome-model .select-trigger").allInnerTexts()).toHaveLength(2);
+      expect((await page.locator(".welcome-model .select-trigger").allInnerTexts()).every((text) => text.trim() && !text.includes("不在可用模型里"))).toBe(true);
+      await page.getByRole("button", { name: "下一步" }).click();
 
-      // 获取模型并拨动开关添加（只有一块模型列表）
-      await page.getByRole("button", { name: "获取模型列表" }).click();
-      expect(await page.getByText("接口上的模型").count()).toBe(0);
-      const modelSwitch = page.locator(".provider-model").first().getByRole("button", { name: "加入模型" });
-      await modelSwitch.click();
-      await expect.poll(() => modelSwitch.getAttribute("aria-pressed")).toBe("true");
-      await expect.poll(() => page.locator(".provider-model").count()).toBe(1);
-
-      // 保存后自动回到首页，卡片消失、输入框和三件能马上开始的事出现，此时仍未收到回复，不弹通知
-      await page.getByRole("button", { name: "保存", exact: true }).click();
-      await page.waitForSelector("main.home .home-ask");
-      await page.waitForSelector("main.home .hs-starters");
-      expect(await page.locator(".home-setup").count()).toBe(0);
-      expect(await page.locator(".hs-tiles").count()).toBe(0);
+      // 第三步：三件点了就开始的事；还没收到回复，不弹通知
+      await expect.poll(() => page.locator(".welcome-start").count()).toBe(3);
+      expect(await page.locator(".past").count()).toBe(2);
       expect(await page.locator(".push-prompt").count()).toBe(0);
 
-      // 3. 在首页发第一句话 → 进对话 → 收到回复后通知弹窗才出现，且不遮挡页面标题
-      await page.locator(".home-ask textarea").fill("你好，请打个招呼");
-      await page.locator(".home-ask .sendbtn").click();
-      await page.waitForSelector("main.chat");
+      // 3. 也可以直接说第一句话 → 引导收起 → 收到回复后通知弹窗才出现，且不遮挡页面标题
+      await page.locator("main.chat textarea").first().fill("你好，请打个招呼");
+      await page.locator("main.chat .sendbtn").click();
+      await expect.poll(() => page.locator(".welcome").count()).toBe(0);
       await expect.poll(() => page.locator(".hov .b").allInnerTexts(), { timeout: 30_000 }).toEqual(
         expect.arrayContaining([expect.stringContaining("你好，我已经准备好协助你了。")]),
       );
@@ -228,6 +215,14 @@ describe("全新安装首次配模型端到端", () => {
       await page.locator(".sidepane.home .pin").filter({ hasText: "Hob" }).first().click();
       await page.waitForSelector("main.chat");
       expect(await page.locator(".push-prompt").count()).toBe(0);
+
+      // 5. 新建助手：写一句就发出去，输入框里不留东西
+      await page.getByTitle("新建助手或建群").click();
+      await page.getByRole("menuitem", { name: "新建助手" }).click();
+      await page.getByLabel("填写助手的职责").fill("整理读书笔记");
+      await page.getByRole("button", { name: "创建", exact: true }).click();
+      await page.getByText("我想创建一个专属助手，负责：整理读书笔记").first().waitFor();
+      expect(await page.locator("main.chat textarea").first().inputValue()).toBe("");
     } finally {
       await context.close();
     }
@@ -278,17 +273,13 @@ describe("全新安装首次配模型端到端", () => {
       await page.locator('input[type="password"]').fill("testpass");
       await page.getByRole("button", { name: "登录" }).click();
 
-      // 手机首页显示「添加一个模型」卡片，无输入入口、统计卡、空提示语和通知弹窗
-      await page.waitForSelector("main.ph .home-setup");
-      expect(await page.locator(".ph-say").count()).toBe(0);
-      expect(await page.locator(".hs-tiles").count()).toBe(0);
-      expect(await page.locator(".ph-quiet").count()).toBe(0);
+      // 打开就在主对话里，三步的卡片从头看得到，没有通知弹窗
+      await page.waitForSelector(".mpane.chat .welcome #connect-url");
+      const top = await page.evaluate(() => ({ card: document.querySelector(".welcome")!.getBoundingClientRect().top, head: document.querySelector(".chead.mobile")!.getBoundingClientRect().bottom }));
+      expect(top.card).toBeGreaterThanOrEqual(top.head - 1);
       expect(await page.locator(".push-prompt").count()).toBe(0);
 
-      // 切到对话页，发一条消息：报错可点，前往设置卡片不消失
-      await page.locator(".mtab", { hasText: "对话" }).click();
-      await page.locator(".mpins .pin").filter({ hasText: "Hob" }).first().click();
-      await page.waitForSelector(".mpane.chat .setup");
+      // 没配就先发一条消息：报错可点，前往设置卡片不消失
       await page.locator(".mcomp textarea").fill("先试着发一句");
       await page.locator(".mcomp .sendbtn").click();
       await page.waitForSelector(".sys-setup");
@@ -296,14 +287,9 @@ describe("全新安装首次配模型端到端", () => {
 
       // 点报错直接进入添加服务商，添加模型保存后回到对话页且卡片消失
       await page.locator(".sys-setup").click();
-      await page.getByRole("button", { name: /兼容接口/ }).click();
-      const inputs = page.locator(".setmain .formcard input");
-      await inputs.nth(0).fill("手机代理");
-      await inputs.nth(1).fill(fakeOpenAi.url);
-      await inputs.nth(2).fill("sk-mobile");
-      await page.getByRole("button", { name: "获取模型列表" }).click();
-      await page.locator(".provider-model").first().getByRole("button", { name: "加入模型" }).click();
-      await page.getByRole("button", { name: "保存", exact: true }).click();
+      await page.locator("#connect-url").fill(fakeOpenAi.url);
+      await page.locator("#connect-key").fill("sk-mobile");
+      await page.getByRole("button", { name: "立即连接" }).click();
 
       await page.waitForSelector(".setpage.settings-page", { state: "detached" });
       await page.waitForSelector(".mpane.chat .mmsgs");

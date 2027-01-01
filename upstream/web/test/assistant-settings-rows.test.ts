@@ -52,7 +52,7 @@ describe("助手设置的每一条都是同一种行", () => {
   it("选择类：模型那一行显示当前值，点开是选项列表，选完就回来", async () => {
     await open("page");
     await block().getByText("基本信息").waitFor();
-    expect(await value("对话模型").innerText()).toBe("跟随全局（Faux Fast）");
+    expect(await value("对话模型").innerText()).toBe("跟随全局 · Faux Fast");
 
     await row("对话模型").click();
     const picker = page.locator(".panel-layer:not(.leaving) .sidebar-page-assistantPick");
@@ -66,7 +66,7 @@ describe("助手设置的每一条都是同一种行", () => {
     await picker.locator(".pickrow").first().waitFor();
     expect(await picker.locator(".pickrow.on").innerText()).toContain("Faux Vision");
     await picker.locator(".pickrow", { hasText: "跟随全局" }).click();
-    await expect.poll(() => value("对话模型").innerText()).toBe("跟随全局（Faux Fast）");
+    await expect.poll(() => value("对话模型").innerText()).toBe("跟随全局 · Faux Fast");
   }, 30000);
 
   it("可分派的模型：点开是多选，选完留在这一页，返回后行里显示已选几个", async () => {

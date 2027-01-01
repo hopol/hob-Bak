@@ -21,6 +21,15 @@ export interface ModelLimits {
   output: number;
 }
 
+/** 接服务商时用来填能力、挑默认模型的那几样。chat：能对话、能用工具；price 是每百万输出的价格。 */
+export interface ModelFacts extends ModelLimits {
+  image: boolean;
+  reasoning: boolean;
+  chat: boolean;
+  released: string;
+  price: number;
+}
+
 /** HOB_HOME/cache/usage-prices.json：拉到的单价和模型上限 + 上次更新和上次尝试的时间。 */
 interface PriceFile {
   fetchedAt: string | null;
@@ -28,10 +37,10 @@ interface PriceFile {
   error: string | null;
   prices: Record<string, TokenPrice>;
   /** 旧版本存的文件没有这一项（null）：下次 ensure 重拉一次补上 */
-  limits: Record<string, ModelLimits> | null;
+  facts: Record<string, ModelFacts> | null;
 }
 
-const EMPTY: PriceFile = { fetchedAt: null, attemptAt: null, error: null, prices: {}, limits: null };
+const EMPTY: PriceFile = { fetchedAt: null, attemptAt: null, error: null, prices: {}, facts: null };
 
 function readFile(home: string): PriceFile {
   const path = join(cacheDir(home), FILE);
@@ -44,8 +53,8 @@ function readFile(home: string): PriceFile {
       attemptAt: typeof stored.attemptAt === "string" ? stored.attemptAt : null,
       error: typeof stored.error === "string" ? stored.error : null,
       prices: Object.fromEntries(Object.entries(prices).filter(([, price]) => isPrice(price))),
-      limits: stored.limits && typeof stored.limits === "object"
-        ? Object.fromEntries(Object.entries(stored.limits).filter(([, item]) => isLimits(item)))
+      facts: stored.facts && typeof stored.facts === "object"
+        ? Object.fromEntries(Object.entries(stored.facts).filter(([, item]) => isFacts(item)))
         : null,
     };
   } catch {
@@ -53,10 +62,10 @@ function readFile(home: string): PriceFile {
   }
 }
 
-function isLimits(value: unknown): value is ModelLimits {
+function isFacts(value: unknown): value is ModelFacts {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
-  return typeof item.context === "number" && item.context > 0 && typeof item.output === "number" && item.output >= 0;
+  return typeof item.context === "number" && item.context > 0 && typeof item.output === "number" && item.output >= 0 && typeof item.price === "number" && typeof item.released === "string";
 }
 
 function isPrice(value: unknown): value is TokenPrice {
@@ -121,27 +130,36 @@ export function indexPrices(raw: unknown): Record<string, TokenPrice> {
 }
 
 /**
- * models.dev 的整份数据 → 模型 id → 上下文窗口和单次最多输出。
+ * models.dev 的整份数据 → 模型 id → 上限和能力。
  * 和单价一样：同一个模型 id 在多个服务商里都有时，优先模型厂商自己那家。
  */
-export function indexLimits(raw: unknown): Record<string, ModelLimits> {
+export function indexFacts(raw: unknown): Record<string, ModelFacts> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const candidates = new Map<string, { vendor: boolean; limits: ModelLimits }[]>();
+  type Source = { limit?: { context?: unknown; output?: unknown }; cost?: { output?: unknown }; modalities?: { input?: unknown; output?: unknown }; reasoning?: unknown; tool_call?: unknown; release_date?: unknown; canonical_model_id?: unknown } | null;
+  const has = (list: unknown, kind: string) => Array.isArray(list) && list.includes(kind);
+  const positive = (value: unknown) => (typeof value === "number" && value > 0 ? value : 0);
+  const out: Record<string, { vendor: boolean; facts: ModelFacts }> = {};
   for (const [providerId, provider] of Object.entries(raw as Record<string, unknown>)) {
     const models = (provider as { models?: unknown } | null)?.models;
     if (!models || typeof models !== "object" || Array.isArray(models)) continue;
-    for (const [modelId, model] of Object.entries(models as Record<string, unknown>)) {
-      const limit = (model as { limit?: unknown } | null)?.limit as Record<string, unknown> | null | undefined;
-      if (!limit || typeof limit.context !== "number" || limit.context <= 0) continue;
-      const canonical = (model as { canonical_model_id?: unknown }).canonical_model_id;
+    for (const [modelId, model] of Object.entries(models as Record<string, Source>)) {
+      const context = positive(model?.limit?.context);
+      if (!model || !context) continue;
+      const canonical = model.canonical_model_id;
       const vendor = (typeof canonical === "string" && canonical.split("/")[0] === providerId) || VENDOR_PROVIDERS.has(providerId);
-      const output = typeof limit.output === "number" && limit.output > 0 ? limit.output : 0;
-      const list = candidates.get(modelId) ?? [];
-      list.push({ vendor, limits: { context: limit.context, output } });
-      candidates.set(modelId, list);
+      if (out[modelId] && (out[modelId].vendor || !vendor)) continue;
+      out[modelId] = { vendor, facts: {
+        context,
+        output: positive(model.limit?.output),
+        image: has(model.modalities?.input, "image"),
+        reasoning: model.reasoning === true,
+        chat: model.tool_call === true && (!model.modalities?.output || has(model.modalities.output, "text")),
+        released: typeof model.release_date === "string" ? model.release_date : "",
+        price: positive(model.cost?.output),
+      } };
     }
   }
-  return Object.fromEntries([...candidates].map(([modelId, list]) => [modelId, (list.find((item) => item.vendor) ?? list[0]).limits]));
+  return Object.fromEntries(Object.entries(out).map(([modelId, one]) => [modelId, one.facts]));
 }
 
 /**
@@ -170,7 +188,15 @@ export class UsagePrices {
 
   /** models.dev 上这个模型的上下文窗口和单次最多输出；没拉到或没有这个模型时 undefined。 */
   limitsOf(modelId: string): ModelLimits | undefined {
-    return this.file.limits?.[modelId];
+    return this.file.facts?.[modelId];
+  }
+
+  /** 中转站的名字常带厂商前缀、日期或 `:free` 这样的尾巴：先按原名找，找不到再去掉这些。 */
+  factsOf(modelId: string): ModelFacts | undefined {
+    const name = modelId.split("/").at(-1)!.toLowerCase();
+    const base = name.replace(/:.*$/, "").replace(/[-@](?:\d{8}|\d{4}-\d{2}-\d{2}|\d{4})$/, "").replace(/-(?:latest|preview)$/, "");
+    for (const id of [modelId, name, base, base.replace(/(\d)\.(\d)/g, "$1-$2")]) if (this.file.facts?.[id]) return this.file.facts[id];
+    return undefined;
   }
 
   /** 现在用的价格和上次更新的状态。 */
@@ -181,12 +207,12 @@ export class UsagePrices {
   private async refresh(): Promise<void> {
     const now = this.now;
     const fetchedAt = this.file.fetchedAt ? Date.parse(this.file.fetchedAt) : 0;
-    if (now - fetchedAt < DAY && this.file.limits) return;
+    if (now - fetchedAt < DAY && this.file.facts) return;
     const attemptAt = this.file.attemptAt ? Date.parse(this.file.attemptAt) : 0;
     if (attemptAt > fetchedAt && now - attemptAt < RETRY) return;
     try {
       const raw = await this.fetchSource();
-      this.file = { fetchedAt: new Date(now).toISOString(), attemptAt: new Date(now).toISOString(), error: null, prices: indexPrices(raw), limits: indexLimits(raw) };
+      this.file = { fetchedAt: new Date(now).toISOString(), attemptAt: new Date(now).toISOString(), error: null, prices: indexPrices(raw), facts: indexFacts(raw) };
     } catch (error) {
       this.file = { ...this.file, attemptAt: new Date(now).toISOString(), error: failureReason(error) };
     }

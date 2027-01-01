@@ -869,7 +869,7 @@ export function desktopMockKeepDelayMs(): number {
 }
 
 const DESKTOP_HEALTH = {
-  version: "2.0.11",
+  version: "2.0.12",
   display: { width: 1280, height: 800 },
   screens: [{ id: "hob", running: true, browserRunning: true, viewers: 0, lastActiveAt: null }],
   maxScreens: 6,
@@ -7269,6 +7269,11 @@ export function createMock(scene: SceneId = "s1"): HobApi {
     settings.search = defaultSearch();
     settings.models = { ...settings.models, roster: givenModels().map(({ ref }) => ({ ref: given(ref), note: "" })), conversation: { ref: NO_MODELS ? "" : given("faux/fast"), thinking: "off" }, work: { ref: NO_MODELS ? "" : given("faux/smart"), thinking: "high" } };
   }
+  if (NO_MODELS && !GIVEN) {
+    // 自己部署、刚装好：服务商和模型都还没有
+    db.settings.settings.providers = [];
+    db.settings.settings.models = { roster: [], conversation: { ref: "", thinking: "high" }, work: { ref: "", thinking: "medium" } };
+  }
   if (scene === "topic-panel") {
     const longClaude = "anthropic/claude-sonnet-4-6-20260901-enterprise-preview";
     const longCodex = "openai/gpt-5.3-codex-high-throughput-20261015";
@@ -8420,6 +8425,7 @@ export function createMock(scene: SceneId = "s1"): HobApi {
           : scene.startsWith("readme-")
             ? clone(MOCK_MODELS.models.slice(0, 2)).map((model, i) => ({ ...model, ref: i ? "anthropic/claude-sonnet" : "openai/gpt-5", name: i ? "Claude Sonnet" : "GPT-5" }))
             : clone(GIVEN ? givenModels() : MOCK_MODELS.models).map((model) => (GIVEN ? { ...model, ref: given(model.ref), provider: "hob-shared", id: `shared/${model.id}`, note: model.reasoning ? "Long documents and careful work" : "Everyday chats and quick jobs" } : model))),
+        ...(NO_MODELS && !GIVEN ? db.settings.settings.providers.flatMap((provider) => mockThinking(provider, undefined).map((model) => ({ ...MOCK_MODELS.models[0]!, ref: model.ref, id: model.id, name: model.name, provider: provider.id, reasoning: true }))) : []),
         ...clone(extraMockModels),
       ],
       roster: clone(db.settings.settings.models.roster),
@@ -8490,6 +8496,24 @@ export function createMock(scene: SceneId = "s1"): HobApi {
         settings: { ...db.settings.settings, providers: [...providers, next], models: nextModels },
       };
       return providersView();
+    },
+    connectProvider: async (body) => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      if (/bad/.test(body.apiKey ?? "")) throw new ApiError(400, "API Key 无效，请检查后重新填写。", { code: "auth" });
+      if (/nolist/.test(body.baseUrl ?? "") && !body.models?.length) throw new ApiError(400, "已连接到该地址，但它没有提供模型列表，请填写要使用的模型 ID。", { code: "needs_models" });
+      const had = new Set(db.settings.settings.models.roster.map((entry) => entry.ref)), first = !db.settings.settings.models.conversation.ref;
+      const host = /\/\/(?:api\.)?([\w-]+)/.exec(body.baseUrl ?? "")?.[1] ?? "relay", id = body.id || host, name = providersView().builtin.find((item) => item.id === id)?.name ?? host[0]!.toUpperCase() + host.slice(1);
+      const found = (body.models ?? ["gpt-6.2-sol", "gpt-6-luna", "claude-opus-5-6", "claude-sonnet-5-6", "gemini-4-neon", "gemini-helium", "glm-5.4", "deepseek-v4.1-flash", "kimi-k3.1-pro", "qwen4-35b-a3b"]).map((model) => ({ id: model, reasoning: true, input: ["text", "image"] as ("text" | "image")[], contextWindow: 400_000 }));
+      db.settings.settings.providers = [...db.settings.settings.providers.filter((item) => item.id !== id), (body.id ? { kind: "builtin", id } : { kind: "custom", id, name, api: "openai-completions", baseUrl: body.baseUrl, models: found }) as ProviderSettings];
+      keys.add(id);
+      const provider = db.settings.settings.providers.at(-1)!, list = mockThinking(provider, undefined).filter((item) => !had.has(item.ref));
+      const models = db.settings.settings.models;
+      db.settings = { revision: db.settings.revision + 1, settings: { ...db.settings.settings, models: {
+        ...models,
+        roster: [...models.roster, ...list.map((item) => ({ ref: item.ref, note: "", scores: guessModelScores({ id: item.id, name: item.name, reasoning: item.reasoning }), scoresConfirmed: false }))],
+        ...(first && list[0] ? { conversation: { ref: list[0].ref, thinking: "high" as const }, work: { ref: list[0].ref, thinking: "medium" as const } } : {}),
+      } } };
+      return { view: providersView(), id, name, added: list.length, ...(first && list[0] ? { conversation: list[0].name } : {}) };
     },
     deleteProvider: async (id: string) => {
       db.settings = {

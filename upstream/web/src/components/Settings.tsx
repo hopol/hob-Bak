@@ -82,8 +82,9 @@ import { thinkingText } from "../../../shared/thinking.ts";
 import { Icon, type IconName } from "../icons.tsx";
 import { Avatar } from "../sprites.tsx";
 import { hasConfiguredChatModel } from "../home.ts";
+import { connectedText, ConnectProvider } from "./ConnectProvider.tsx";
 import { BrandIcon, brandForRef, modelBrand, providerBrand } from "../brand-icons.tsx";
-import { filterModels, fitThinking, groupByProvider, isShared, modelName, SHARED_PROVIDER, thinkingLevels } from "../model-list.ts";
+import { filterModels, fitThinking, groupByProvider, isShared, modelName, rosterEntry, SHARED_PROVIDER, thinkingLevels } from "../model-list.ts";
 import { currentSubscription, pushSupportIssue } from "../push.ts";
 import { fmtWhen, sendName } from "../util.ts";
 import { skillOriginText } from "../skill-origin.ts";
@@ -154,6 +155,7 @@ import {
   useApp,
   type Theme,
   ensureFeedWatch,
+  setNotice as setAppNotice,
 } from "../store.ts";
 import { isNarrow } from "../theme.ts";
 import { PageHead, Group, PalettePicker, SaveRow, Seg, LinkRow, SetNavHead, SubBack, UpdateDot, availableVersion } from "./SettingsParts.tsx";
@@ -1836,6 +1838,7 @@ function ProvidersSection() {
   const done = (next: ProvidersView, message: string, becameReady = false) => {
     if (becameReady) {
       finishFirstModelSetup();
+      setAppNotice(message);
       return;
     }
     if (message.startsWith(t("已导入"))) setConnectionStatus({});
@@ -1867,7 +1870,7 @@ function ProvidersSection() {
     return (
       <ProviderDetail id={sub.id} view={view} onView={setView} onSaved={done} onThinking={thinkingSaved} onConnection={connectionSaved} connectionStatus={connectionStatus[sub.id]} />
     );
-  if (sub?.kind === "addProvider") return <AddProvider view={view} onSaved={done} onConnection={connectionSaved} />;
+  if (sub?.kind === "addProvider") return <AddProvider view={view} byHand={sub.manual} onSaved={done} onConnection={connectionSaved} />;
   if (sub?.kind === "importProviders") return <ImportProviders targetId={sub.targetId} onSaved={done} />;
   return <ProvidersHome view={view} notice={notice} connectionStatus={connectionStatus} />;
 }
@@ -2173,58 +2176,30 @@ export function ProviderDetail({
   );
 }
 
-/** 添加服务商：先选内置服务商或兼容接口，再填表。 */
+/** 添加服务商：贴上 Key 就能用；要自己定协议、请求头和模型的，走手动的表。 */
 function AddProvider({
   view,
+  byHand = false,
   onSaved,
   onConnection,
 }: {
   view: ProvidersView;
+  byHand?: boolean;
   onSaved: (view: ProvidersView, message: string, becameReady?: boolean) => void;
   onConnection: (id: string, status: "connected" | "failed") => void;
 }) {
-  const [kind, setKind] = useState<"builtin" | "custom" | null>(null);
-  const [builtinId, setBuiltinId] = useState<string | null>(null);
-  const available = view.builtin.filter((item) => !view.providers.some((provider) => provider.id === item.id));
-
-  if (kind === null) {
-    return (
-      <>
-        <SubBack label={t("服务商")} />
-        <PageHead title={t("添加服务商")} />
-        <Group>
-          <div className="group-card settings-card providers-list">
-            <button className="hob-row setting-row" onClick={() => setKind("builtin")}>
-              <span className="hob-row-ic"><Icon name="layers" size={17} /></span>
-              <span className="hob-row-main"><strong>{t("内置服务商")}</strong></span>
-              <span className="hob-row-value">{available.length ? t("{n} 家可选", { n: available.length }) : t("已全部添加")}</span>
-              <Icon name="chev" size={15} className="hob-row-chevron" />
-            </button>
-            <button className="hob-row setting-row" onClick={() => setKind("custom")}>
-              <span className="hob-row-ic"><Icon name="globe" size={17} /></span>
-              <span className="hob-row-main"><strong>{t("兼容接口")}</strong></span>
-              <span className="hob-row-value">OpenAI / Anthropic / Google</span>
-              <Icon name="chev" size={15} className="hob-row-chevron" />
-            </button>
-          </div>
-        </Group>
-      </>
-    );
-  }
-
-  if (kind === "builtin" && builtinId === null) {
-    return <><button className="subback" onClick={() => setKind(null)}><Icon name="left" size={15} />{t("添加服务商")}</button>
-      <PageHead title={t("选择内置服务商")} />
-      <Group><div className="group-card settings-card">{available.length ? available.map((item) => <button className="hob-row setting-row" key={item.id} onClick={() => setBuiltinId(item.id)}><BrandIcon brand={providerBrand(item.id, item.name)} /><span className="rmain"><span className="rname">{item.name}</span><span className="rprov">{t("内置服务商")}</span></span><Icon name="chev" size={14} /></button>) : <Empty>{t("所有内置服务商均已添加。")}</Empty>}</div></Group>
-    </>;
-  }
-
-  const initial: ProviderDraft =
-    kind === "builtin"
-      ? { kind: "builtin", isNew: true, id: builtinId ?? "", key: "" }
-      : { kind: "custom", isNew: true, id: "", name: "", api: "openai-completions", baseUrl: "", key: "", models: [] };
-
-  return <ProviderForm view={view} initial={initial} onSaved={onSaved} onConnection={onConnection} onThinking={() => undefined} />;
+  const [manual, setManual] = useState(byHand);
+  if (manual) return <ProviderForm view={view} initial={{ kind: "custom", isNew: true, id: "", name: "", api: "openai-completions", baseUrl: "", key: "", models: [] }} onSaved={onSaved} onConnection={onConnection} onThinking={() => undefined} />;
+  return (
+    <>
+      <SubBack label={t("服务商")} />
+      <PageHead title={t("添加服务商")} />
+      <ConnectProvider view={view} onManual={() => setManual(true)} onDone={(done) => {
+        onConnection(done.id, "connected");
+        onSaved(done.view, connectedText(done), Boolean(done.conversation));
+      }} />
+    </>
+  );
 }
 
 /** 从本机导入：读本机配置，列出能导入的服务商（不显示 Key，默认不自动全选，支持按目标服务商限定重导入）。 */
@@ -3896,7 +3871,7 @@ function AddModels({ view, providerNames = {} }: { view: ModelsView; providerNam
         ? models.roster.filter((entry) => entry.ref !== model.ref)
         : [
             ...models.roster,
-            { ref: model.ref, note: "", ...(isShared(model.ref) ? {} : { scores: guessModelScores(model), scoresConfirmed: false }), ...(model.reasoning ? { thinking: fitThinking(model, "medium") } : {}) },
+            rosterEntry(model),
           ],
     );
 
@@ -3935,6 +3910,11 @@ function AddModels({ view, providerNames = {} }: { view: ModelsView; providerNam
                   open={open}
                   onToggle={() => toggleGroup(group.provider)}
                 >
+                  {picked < group.models.length && group.models.length > 1 ? (
+                    <button className="madd madd-all" onClick={() => setRoster([...models.roster, ...group.models.filter((model) => !chosen.has(model.ref)).map(rosterEntry)])}>
+                      <span className="mname">{t("全部添加")}</span><Icon name="plus" size={16} className="mtog" />
+                    </button>
+                  ) : null}
                   {group.models.map((model) => {
                     const on = chosen.has(model.ref);
                     const locked = roles(model.ref).length > 0;
@@ -4229,7 +4209,7 @@ function BackgroundSection() {
           {featureRow(
             "follow-up",
             t("推荐提问"),
-            t("每轮结束后生成几条可能的后续提问，显示在输入框上方。每轮调用一次推荐提问模型。"),
+            t("每轮结束后生成几条可能的后续提问，显示在最后一条回复下方。每轮调用一次推荐提问模型。"),
             background.followUp,
             () => saveBackground({ followUp: !background.followUp }),
             "follow-up",

@@ -1,6 +1,9 @@
 import type { TranslationEntry } from "../../../../shared/i18n-en.ts";
 /** English translations for server text shown to users. */
 export const userFacingEn: Record<string, TranslationEntry> = {
+  "无法判断这个 Key 属于哪家服务商，请选择服务商，或填写服务地址。": "Couldn't tell which provider this key belongs to. Choose a provider or enter its URL.",
+  "已连接到该地址，但它没有提供模型列表，请填写要使用的模型 ID。": "Connected, but this address doesn't list its models. Enter the model ID to use.",
+  "API Key 无效，请检查后重新填写。": "The API key was rejected. Check it and try again.",
   "放进灵感": "Add to ideas",
   "这条灵感已经不在了": "This idea is no longer available.",
   "拍一张冰箱里的东西，我说说今晚能做什么。": "Send a photo of what's in your fridge and I'll suggest what to make tonight.",

@@ -78,11 +78,16 @@ describe("follow-up suggestion history", () => {
       { role: "user" as const, text: "甲".repeat(3_000) },
       { role: "assistant" as const, text: "乙".repeat(3_000) },
     ];
-    const model = { api: "openai-completions", provider: "fake", id: "mini", contextWindow: 4_000 } as Model<any>;
+    const model = { api: "openai-completions", provider: "fake", id: "mini", contextWindow: 2_000 } as Model<any>;
     const ctx = followUpContext(FOLLOW_UP_SYSTEM_PROMPT, longChinese, model);
     const historyChars = ctx.messages.slice(0, -1).reduce((sum, m) => sum + [...(typeof m.content === "string" ? m.content : (m.content[0] as { text: string }).text)].length, 0);
-    expect(historyChars).toBeLessThanOrEqual(2_000);
+    expect(historyChars).toBeLessThanOrEqual(1_000);
     expect(historyChars).toBeGreaterThan(0);
+    // 窗口再大也只带最近这点；回复长到占满时，用户最后那句话仍在结尾的请求里
+    const long = followUpContext(FOLLOW_UP_SYSTEM_PROMPT, longChinese, { ...model, contextWindow: 1_000_000 });
+    expect(long.messages).toHaveLength(2);
+    expect([...((long.messages[0]!.content as { text: string }[])[0]!.text)].length).toBeLessThanOrEqual(MAX_FOLLOW_UP_HISTORY_CHARS);
+    expect(long.messages[1]!.content).toContain("用户最后说的是：「甲甲");
   });
 
   it("starts from the latest compaction with summary at front and omits hundreds of earlier turns", () => {

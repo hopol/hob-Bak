@@ -172,14 +172,22 @@ describe("手机底部标签栏", () => {
     expect(await page.locator(".jd").count()).toBe(0);
   }, TIMEOUT);
 
-  it("还没说过话时手机首页只摆三件事，点一下就进对话并发出", async () => {
-    await openHome("home-empty");
-    await page.waitForSelector("main.ph .hs-starter");
-    expect(await page.locator("main.ph .hs-starter").count()).toBe(3);
-    expect(await page.locator("main.ph :is(.hs-tiles, .home-disc)").count()).toBe(0);
-    const prompt = (await page.locator("main.ph .hs-starter .hs-starter-p").first().innerText()).trim();
-    await page.locator("main.ph .hs-starter").first().click();
+  it("还没说过话时直接打开主对话，一张卡三句话，点一句就发出；关掉以后不再出现", async () => {
+    await page.goto(`${base}/?mock=1&scene=home-empty`);
+    await page.waitForSelector(".mpane.chat .welcome-start");
+    expect(await page.locator(".mpane.chat .welcome-start").count()).toBe(3);
+    await page.getByRole("button", { name: "关闭引导" }).click();
+    expect(await page.locator(".welcome").count()).toBe(0);
+    await page.reload();
+    await page.waitForSelector(".mpane.chat .hello");
+    expect(await page.locator(".welcome").count()).toBe(0);
+
+    await page.evaluate(() => localStorage.removeItem("hob.welcome-closed"));
+    await page.reload();
+    const line = page.locator(".mpane.chat .welcome-start").nth(1), prompt = (await line.innerText()).trim();
+    await line.click();
     await page.waitForSelector(".mpane.chat .hov.right");
     expect(await page.locator(".mpane.chat .hov.right").first().innerText()).toContain(prompt);
+    expect(await page.locator(".welcome").count()).toBe(0);
   }, TIMEOUT);
 });

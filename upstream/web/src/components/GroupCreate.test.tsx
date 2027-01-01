@@ -9,7 +9,7 @@ vi.mock("../store.ts", () => ({
   useAppSelect: (pick: (s: unknown) => unknown) => pick({ computers: [] }),
   loadComputers: async () => undefined,
   createGroup: async () => null,
-  newAssistant: () => undefined,
+  openMake: () => undefined,
 }));
 vi.mock("./use-menu.ts", () => ({ useMenu: () => ({ menu: null, box: null, toggle: () => undefined, close: () => undefined }) }));
 // 对话框用 portal 挂到 body 上；服务端渲染没有 document，直接渲染在原位

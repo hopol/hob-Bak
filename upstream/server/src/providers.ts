@@ -43,6 +43,7 @@ import { sharedName } from "../../shared/service.ts";
 import { thinkingPlan } from "../../shared/thinking.ts";
 import { fitThinking, givenModels, SHARED_PROVIDER, type ModelCatalog } from "./models.ts";
 import { ownKeysOf } from "./quota.ts";
+import type { ModelFacts } from "./usage-prices.ts";
 import { isHostHome } from "./user-context.ts";
 import {
   BLOCKED_SUBSCRIPTION_OAUTH_PROVIDERS,
@@ -723,6 +724,29 @@ export function engineModels(
   });
 }
 
+const ROSTER_ALL = 20, ROSTER_SOME = 12, HALF_YEAR = 182 * 24 * 3600 * 1000;
+/** 专门做某一类事的、试用的，不拿来当默认 */
+const SPECIAL = /healthcare|legal|vision|image|audio|live|exp\b|preview|code|highspeed|search|research|guard|safety|roleplay|character/i;
+
+/**
+ * 新接来的一批模型，哪些加进可用模型、默认用哪个。
+ * 价格大致反映能力：默认只在最近半年出的通用模型里挑，对话用中等价位里最强的，任务可以更贵一档；都不认识就用排在最前的。
+ */
+export function pickModels<T extends { id: string }>(models: T[], factsOf: (model: T) => ModelFacts | undefined): { list: T[]; conversation: T; work: T } {
+  const facts = new Map(models.map((model) => [model, factsOf(model)]));
+  const at = (model: T) => Date.parse(facts.get(model)?.released ?? "") || 0;
+  const newest = [...models].sort((a, b) => at(b) - at(a));
+  const good = newest.filter((model) => facts.get(model)?.chat && at(model) >= at(newest[0]!) - HALF_YEAR && !SPECIAL.test(model.id));
+  const best = (limit: number) => {
+    const affordable = good.filter((model) => facts.get(model)!.price <= limit);
+    const price = (model: T) => facts.get(model)!.price;
+    return affordable.sort((a, b) => price(b) - price(a) || at(b) - at(a))[0] ?? [...good].sort((a, b) => price(a) - price(b))[0] ?? models[0]!;
+  };
+  const conversation = best(10), work = best(25);
+  const some = models.length <= ROSTER_ALL ? models : [...new Set([conversation, work, ...newest])].slice(0, ROSTER_SOME);
+  return { list: models.filter((model) => some.includes(model)), conversation, work };
+}
+
 /** 从接口返回里挑出模型列表（OpenAI 和 Anthropic 都是 data[]，也认 models[]），并过滤可能回显已知敏感值的模型 ID/名称。 */
 export function discoveredModels(
   body: unknown,
@@ -754,6 +778,11 @@ export function discoveredModels(
     out.push({ id, ...(name ? { name } : {}) });
   }
   return out;
+}
+
+/** 没取到模型列表。auth：Key 不对或没填；nolist：地址通，但这里没有模型列表；network：连不上。 */
+export class DiscoverError extends Error {
+  constructor(readonly reason: "auth" | "nolist" | "network", message: string) { super(message); }
 }
 
 /** 把网络/上游异常映射为安全本地化摘要（仅展示安全 origin，绝不透传完整路径、查询参数、上游原文或凭据）。 */
@@ -793,8 +822,8 @@ export interface ProviderServiceOptions {
   settings: SettingsStore;
   pi: PiHost;
   catalog: ModelCatalog;
-  /** models.dev 上这个模型单次最多能输出多少；不知道就是 undefined */
-  outputLimit?: (modelId: string) => Promise<number | undefined>;
+  /** models.dev 上这个模型的上限和能力；不知道就是 undefined */
+  facts?: (modelId: string) => Promise<ModelFacts | undefined>;
   /** 测试注入假服务器 */
   fetchImpl?: typeof fetch;
   /** 测试注入可控时钟（默认 Date.now） */
@@ -2298,16 +2327,22 @@ export class ProviderService {
     return rollbackIssues;
   }
 
-  /** 新加的、刚标上会推理的、把数清空的模型，没填「单次最多输出」就填一个起点，界面上看得到、能改。一直没填过的不动：有的服务商对超过上限的数直接报错。 */
-  private async withMaxTokens(next: ProviderSettings, existing: ProviderSettings | undefined): Promise<ProviderSettings> {
+  /**
+   * 新加的模型没说明能力的，按公开资料填上能不能看图、会不会推理、上下文多大。
+   * 新加的、刚标上会推理的、把数清空的模型，没填「单次最多输出」就填一个起点，界面上看得到、能改。一直没填过的不动：有的服务商对超过上限的数直接报错。
+   */
+  private async withFacts(next: ProviderSettings, existing: ProviderSettings | undefined): Promise<ProviderSettings> {
     if (next.kind !== "custom") return next;
     const before = new Map((existing?.kind === "custom" ? existing.models : []).map((model) => [model.id, model]));
     return {
       ...next,
-      models: await Promise.all(next.models.map(async (model) => {
-        const old = before.get(model.id);
+      models: await Promise.all(next.models.map(async (given) => {
+        const old = before.get(given.id);
+        const bare = !old && (given.input === undefined || given.reasoning === undefined || given.contextWindow === undefined);
+        const facts = bare ? await this.options.facts?.(given.id) : undefined;
+        const model = facts ? { ...given, input: given.input ?? (facts.image ? ["text", "image"] : ["text"]), reasoning: given.reasoning ?? facts.reasoning, contextWindow: given.contextWindow ?? facts.context } : given;
         if (model.maxTokens || (old && !old.maxTokens && (old.reasoning || !model.reasoning))) return model;
-        const maxTokens = startMaxTokens(model.reasoning, await this.options.outputLimit?.(model.id));
+        const maxTokens = startMaxTokens(model.reasoning, (facts ?? await this.options.facts?.(model.id))?.output || undefined);
         return maxTokens ? { ...model, maxTokens } : model;
       })),
     };
@@ -2321,10 +2356,10 @@ export class ProviderService {
    * - 无论该 ID 当前是否在 settings 中，若存在无有效绑定的孤儿秘密/auth 且本次未显式传新 Key 或清密，
    *   禁止为其签发有效绑定，保持隔离等待明确确认。
    */
-  async put(id: string, body: unknown): Promise<ProvidersView> {
+  async put(id: string, body: unknown, only?: readonly string[]): Promise<ProvidersView> {
     return this.runSerialized(async () => {
       const validated = await this.validateProviderUpdate(id, body);
-      const next = await this.withMaxTokens(validated.next, validated.existing);
+      const next = await this.withFacts(validated.next, validated.existing);
       const {
         existing,
         existingBinding,
@@ -2491,55 +2526,65 @@ export class ProviderService {
       }
 
       try {
-        await this.seedInitialRoster(next);
+        await this.addToRoster(next, existing, only);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(`服务商「${next.id}」已保存并生效，但初始化默认模型名单失败：${reason}`, { cause: error });
+        throw new Error(`服务商「${next.id}」已保存并生效，但加入可用模型失败：${reason}`, { cause: error });
       }
       return this.view();
     });
   }
 
-  /** 还没有任何可用模型时，把刚保存的服务商模型自动加进可用模型，并补上未设置的默认对话/任务模型。 */
-  private async seedInitialRoster(provider: ProviderSettings): Promise<void> {
+  /**
+   * 新接的服务商、给兼容接口新加的模型，直接加进可用模型，不用再去「模型」里一个个挑；默认模型还空着就顺便选好。
+   * 太多的（中转站常有几百个）只加最近发布的一些，其余的在选模型时能展开。only 是这个 Key 实际能用的那些。
+   */
+  private async addToRoster(provider: ProviderSettings, before: ProviderSettings | undefined, only?: readonly string[]): Promise<void> {
+    const catalogModels = await this.options.catalog.get();
     const current = this.settings.get();
     const prev = current.settings.models;
-    const catalogModels = await this.options.catalog.get();
-    const availableRefs = new Set(catalogModels.map((model) => model.ref));
-    if (prev.roster.some((entry) => availableRefs.has(entry.ref))) return;
+    const available = new Set(catalogModels.map((model) => model.ref));
+    // 早就接好的只管新加的模型；一个能用的都没有时全部重来
+    const old = prev.roster.some((entry) => available.has(entry.ref)) ? before : undefined;
+    if (old?.kind === "builtin") return;
+    const known = new Set(old?.models.map((model) => model.id));
+    const taken = new Set(prev.roster.map((entry) => entry.ref));
     const byId = new Map(catalogModels.filter((model) => model.provider === provider.id).map((model) => [model.id, model]));
-    let picked: ModelInfo[] = [];
-    if (provider.kind === "custom") {
-      picked = provider.models.map((model) => byId.get(model.id)).filter((model): model is ModelInfo => Boolean(model));
-    } else {
-      const runtime = await this.options.pi.runtime();
-      const first = this.modelsOf(provider, runtime)
-        .map((model) => byId.get(model.id))
-        .find((model): model is ModelInfo => Boolean(model));
-      if (first) picked = [first];
-    }
-    if (!picked.length) return;
-    const existingRefs = new Set(prev.roster.map((entry) => entry.ref));
-    const added: RosterEntry[] = picked
-      .filter((info) => !existingRefs.has(info.ref))
-      .map((info) => ({
-        ref: info.ref,
-        note: "",
-        scores: guessModelScores(info),
-        scoresConfirmed: false,
-        ...(info.reasoning ? { thinking: fitThinking(info.thinkingLevels, "medium") } : {}),
-      }));
-    if (!added.length) return;
-    const roster = [...prev.roster, ...added];
-    const firstRef = added[0]!.ref;
-    const hasAvailable = (ref: string) => Boolean(ref) && availableRefs.has(ref);
+    const runtime = await this.options.pi.runtime();
+    let fresh = this.modelsOf(provider, runtime).map((model) => byId.get(model.id)).filter((model): model is ModelInfo => Boolean(model) && !known.has(model!.id) && !taken.has(model!.ref));
+    const usable = only && fresh.filter((model) => only.includes(model.id));
+    if (usable?.length) fresh = usable;
+    // 只有要挑的时候才去查资料
+    const pick = fresh.length > 1 && (fresh.length > ROSTER_ALL || !available.has(prev.conversation.ref) || !available.has(prev.work.ref));
+    const facts = new Map(await Promise.all((pick ? fresh : []).map(async (model) => [model.id, await this.options.facts?.(model.id)] as const)));
+    const ranked = pickModels(fresh, (model) => facts.get(model.id));
+    if (!ranked.list.length) return;
+    const roster = [...prev.roster, ...ranked.list.map((info): RosterEntry => ({
+      ref: info.ref,
+      note: "",
+      scores: guessModelScores(info),
+      scoresConfirmed: false,
+      ...(info.reasoning ? { thinking: fitThinking(info.thinkingLevels, "medium") } : {}),
+    }))];
     this.settings.patch(current.revision, {
       models: {
         roster,
-        conversation: hasAvailable(prev.conversation.ref) ? prev.conversation : { ref: firstRef, thinking: prev.conversation.thinking },
-        work: hasAvailable(prev.work.ref) ? prev.work : { ref: firstRef, thinking: prev.work.thinking },
+        conversation: available.has(prev.conversation.ref) ? prev.conversation : { ref: ranked.conversation.ref, thinking: prev.conversation.thinking },
+        work: available.has(prev.work.ref) ? prev.work : { ref: ranked.work.ref, thinking: prev.work.thinking },
       },
     });
+  }
+
+  factsOf(modelId: string): Promise<ModelFacts | undefined> { return Promise.resolve(this.options.facts?.(modelId)); }
+
+  /** 能填 Key 的内置服务商和它们的地址：连接时按地址认出是哪一家。 */
+  async builtinEndpoints(): Promise<{ id: string; name: string; endpoints: { api: string; baseUrl: string }[] }[]> {
+    const runtime = await this.options.pi.runtime();
+    return [...this.builtinCatalogMap(runtime).values()].filter((provider) => this.builtinSupportsApiKey(runtime, provider.id)).map((provider) => ({
+      id: provider.id,
+      name: provider.name,
+      endpoints: [...new Map(provider.getModels().map((model) => [`${model.api} ${model.baseUrl}`, { api: model.api, baseUrl: model.baseUrl }])).values()],
+    }));
   }
 
   private async scanLocalImports(
@@ -3423,7 +3468,7 @@ export class ProviderService {
         signal: AbortSignal.timeout(DISCOVER_TIMEOUT_MS),
       });
     } catch (error) {
-      throw new Error(mapNetworkError(safeOrigin, error));
+      throw new DiscoverError("network", mapNetworkError(safeOrigin, error));
     }
 
     // 读取响应体，但绝不在错误分支把上游原文直接透传给调用方
@@ -3436,24 +3481,24 @@ export class ProviderService {
 
     if (response.status === 401 || response.status === 403) {
       if (!hasAuth) {
-        throw new Error(`${safeOrigin} 需要认证（${response.status}），请填写 API Key 后重试。`);
+        throw new DiscoverError("auth", `${safeOrigin} 需要认证（${response.status}），请填写 API Key 后重试。`);
       }
-      throw new Error(`${safeOrigin} 拒绝该认证凭据（${response.status}），请检查 API Key 或重新导入凭据。`);
+      throw new DiscoverError("auth", `${safeOrigin} 拒绝该认证凭据（${response.status}），请检查 API Key 或重新导入凭据。`);
     }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
-      throw new Error(`${safeOrigin} 未提供模型列表接口（${response.status}）：请手动填写模型 ID。`);
+      throw new DiscoverError("nolist", `${safeOrigin} 未提供模型列表接口（${response.status}）：请手动填写模型 ID。`);
     }
     if (response.status === 429) {
       throw new Error(`${safeOrigin} 请求过于频繁（429），请稍后重试。`);
     }
     if (!response.ok) {
-      throw new Error(`${safeOrigin} 返回状态码 ${response.status}。`);
+      throw new DiscoverError("nolist", `${safeOrigin} 返回状态码 ${response.status}。`);
     }
     let body: unknown;
     try {
       body = JSON.parse(text);
     } catch {
-      throw new Error(`${safeOrigin} 返回的内容不是模型列表：请检查服务地址是否需要包含 /v1。`);
+      throw new DiscoverError("nolist", `${safeOrigin} 返回的内容不是模型列表：请检查服务地址是否需要包含 /v1。`);
     }
 
     // 收集本次请求与该服务商的已知秘密，过滤响应中可能回显秘密的模型 ID / 名称
@@ -3469,7 +3514,7 @@ export class ProviderService {
     const models = discoveredModels(body, knownSecrets).map((model) =>
       api === "google-generative-ai" ? { ...model, id: model.id.replace(/^models\//, "") } : model,
     );
-    if (!models.length) throw new Error(`${safeOrigin} 未返回可用模型：请手动填写模型 ID。`);
+    if (!models.length) throw new DiscoverError("nolist", `${safeOrigin} 未返回可用模型：请手动填写模型 ID。`);
     if (isOAuth && id) this.clearOAuthRefreshFailure(id, generation);
     return { models };
   }

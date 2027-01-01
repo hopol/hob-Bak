@@ -1,6 +1,7 @@
 // 设置 → 模型「添加模型」和思考档的纯函数：按名字 / ref 过滤，按服务商分组，按模型的档收思考档。界面直接用，测试单独跑。
 import { t } from "../../shared/i18n.ts";
-import type { ModelInfo, ThinkingLevel } from "../../shared/types.ts";
+import { guessModelScores } from "../../shared/model-note.ts";
+import type { ModelInfo, RosterEntry, ThinkingLevel } from "../../shared/types.ts";
 
 /** 思考档从低到高，和引擎的顺序一致（fitThinking 用）。 */
 export const THINKING_ORDER: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -51,6 +52,24 @@ export function modelName(ref: string, models: ModelInfo[] | undefined): string 
 /** 可用模型里现在真能用的。停了的共用模型还留在名单里等管理员放回来，但不能让人选：选了会改用别的模型。 */
 export function usableRoster<T extends { ref: string }>(roster: T[], models: ModelInfo[] | undefined): T[] {
   return models ? roster.filter((entry) => models.some((model) => model.ref === entry.ref)) : roster;
+}
+
+/** 加进可用模型时的样子：用途先按名字推测，思考强度取中。 */
+export function rosterEntry(model: ModelInfo): RosterEntry {
+  return { ref: model.ref, note: "", ...(isShared(model.ref) ? {} : { scores: guessModelScores(model), scoresConfirmed: false }), ...(model.reasoning ? { thinking: fitThinking(model, "medium") } : {}) };
+}
+
+/** 选模型时怎么列：按服务商分组，先列可用模型里的，其余的数一下有几个；搜索时全部都找，不分在不在可用模型里。 */
+export function pickGroups(roster: readonly { ref: string }[], models: ModelInfo[], query: string, opened: readonly string[]) {
+  const order = new Map(roster.map((entry, index) => [entry.ref, index]));
+  const at = (model: ModelInfo) => order.get(model.ref) ?? Number.POSITIVE_INFINITY;
+  return groupByProvider(filterModels(models, query))
+    .map(({ provider, models: all }) => {
+      const sorted = [...all].sort((a, b) => (at(a) === at(b) ? 0 : at(a) - at(b)));
+      const shown = query.trim() || opened.includes(provider) ? sorted : sorted.filter((model) => order.has(model.ref));
+      return { provider, name: all[0]!.providerName ?? provider, models: shown, more: sorted.length - shown.length, first: at(sorted[0]!) };
+    })
+    .sort((a, b) => (a.first === b.first ? 0 : a.first - b.first));
 }
 
 /** 模型下拉的选项：现在能用的；已经选了、后来用不了或者从可用模型里去掉的，照实列在最后，不显示成空。 */

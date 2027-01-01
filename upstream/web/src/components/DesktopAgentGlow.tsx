@@ -26,7 +26,7 @@ export function desktopAgentCursorSize(displayWidth: number, desktopWidth: numbe
   return Math.max(MIN_CURSOR_HEIGHT, SYSTEM_CURSOR_HEIGHT * displayWidth / desktopWidth);
 }
 
-/** The edge glow marks ownership, independently of whether a turn is active. */
+/** The assistant's pointer belongs to the screen until the user takes control. */
 export function desktopAgentGlowVisible(taken: boolean, controlTaken: boolean): boolean { return !taken && !controlTaken; }
 
 export function pointInFrame(point: CursorPoint, displayWidth: number, displayHeight: number): CursorPosition {
@@ -118,7 +118,6 @@ export function DesktopAgentGlow({ screen, taken }: DesktopAgentGlowProps) {
     return { "--agent-size": `${cursor.size}px`, transform: `translate(${cursor.x}px, ${cursor.y}px)` } as CSSProperties;
   };
   return <div ref={frameRef} className={`desktop-agent-glow${visible ? " is-active" : ""}${working ? " is-working" : ""}`} aria-hidden="true">
-    <div className="desktop-agent-glow-edge" />
     {visible && point ? <div className={`desktop-agent-cursor${typing ? " is-typing" : ""}`} style={style(point)} data-agent-action={point.action ?? "other"}>
       <svg className="desktop-agent-cursor-arrow" viewBox="0 0 24 32" aria-hidden="true">
         <path d="M2 2 21 20.5 12.2 21.2 16.4 29.2 12.7 31 8.5 22.7 2 29.2Z" />

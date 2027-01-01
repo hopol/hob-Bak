@@ -14,11 +14,11 @@ import {
   goHome,
   jumpToHistory,
   jumpToJob,
-  newAssistant,
   openAssistant,
   openAssistantTopic,
   openGroup,
   openKnowledge,
+  openMake,
   openPlugins,
   openRoutine,
   openSettings,
@@ -303,7 +303,7 @@ export function buildLocalPaletteItems(
       icon: <span className="cmdk-ico"><Icon name="plus" size={15} /></span>,
       run: () => {
         ensureMain();
-        newAssistant();
+        openMake("assistant");
       },
     },
     {

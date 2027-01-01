@@ -87,7 +87,7 @@ vi.mock("../store.ts", () => ({
   selectGroup: vi.fn(),
   goHome: vi.fn(),
   closePanelPages: vi.fn(),
-  newAssistant: vi.fn(),
+  openMake: vi.fn(),
   setTheme: vi.fn(),
   searchHistory: vi.fn(),
   jumpToHistory: vi.fn(),

@@ -39,7 +39,7 @@ export function mockComputers(emit: (event: HobEvent) => void, mode: MockCompute
     createdAt: "",
   };
   let list: ComputerView[] = resolved === "all" ? [
-    { id: "studio", name: "studio", hostname: "studio", platform: "linux", user: "me", home: "/home/me", online: true, createdAt: ago(200), lastSeenAt: ago(5), version: "2.0.11" },
+    { id: "studio", name: "studio", hostname: "studio", platform: "linux", user: "me", home: "/home/me", online: true, createdAt: ago(200), lastSeenAt: ago(5), version: "2.0.12" },
     { id: "macbook", name: "MacBook", hostname: "macbook.local", platform: "darwin", home: "/Users/me", online: false, createdAt: ago(90), lastSeenAt: ago(66), expiresAt: ago(66), assistants: ["planner"] },
   ] : [];
   const agentsByComputer: Record<string, ComputerAgent[]> = {
@@ -67,7 +67,7 @@ export function mockComputers(emit: (event: HobEvent) => void, mode: MockCompute
       day = Boolean(temporary);
       setTimeout(() => {
         if (list.some((item) => item.id === "homelab")) return;
-        list = [...list, { id: "homelab", name: "homelab", hostname: "homelab", platform: "linux", user: "me", home: "/home/me", online: true, createdAt: ago(0), version: "2.0.11", ...(day ? { expiresAt: ago(-24) } : {}) }];
+        list = [...list, { id: "homelab", name: "homelab", hostname: "homelab", platform: "linux", user: "me", home: "/home/me", online: true, createdAt: ago(0), version: "2.0.12", ...(day ? { expiresAt: ago(-24) } : {}) }];
         emit({ type: "computers" });
       }, 6000);
       return {
